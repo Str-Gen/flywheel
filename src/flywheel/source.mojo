@@ -5,7 +5,7 @@ from std.io import FileHandle, RawFileDescriptor
 from std.sys.info import CompilationTarget
 from max.gpu.host import DeviceContext
 from max.algorithm import parallelize
-from ._binding import Binding, Bytes
+from ._binding import Binding, Bytes, CAN_BIND
 from ._posix import Region, pread_all
 from ._ring import Ring
 
@@ -339,9 +339,16 @@ struct FileWindows(Movable):
         var region = Region(self._fd(), self.size)
         if self.method == "direct":
             _direct(self._fd(), False)
-        var ctx: Optional[DeviceContext[]] = None
-        if self._device:
-            ctx = self._device.value().ctx.copy()
+        comptime if CAN_BIND:
+            if self._device:
+                var ctx = self._device.value().ctx.copy()
+                self._replace_mapping(region^)
+                self.attach(ctx)
+                return
+        self._replace_mapping(region^)
+
+    def _replace_mapping(mut self, var region: Region):
+        # Drop all registrations before relinquishing the old backing.
         self._device = None
         self._ring = None
         self._spill = None
@@ -352,8 +359,6 @@ struct FileWindows(Movable):
         self._end = self.size
         self.limit = self.size
         self.method = "mmap"
-        if ctx:
-            self.attach(ctx.value())
 
     def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
         """Register staging pages, or share a host-addressable mapping."""
@@ -441,7 +446,11 @@ struct FileWindows(Movable):
         """Deliver all bytes once. No consumer sees overlap or EOF padding."""
         if not self._device:
             raise Error("Call attach before streaming to a device")
-        var ctx = self._device.value().ctx.copy()
+        var ctx: DeviceContext[]
+        comptime if CAN_BIND:
+            ctx = self._device.value().ctx.copy()
+        else:
+            raise Error("No accelerator target")
         try:
             var pos = 0
             while pos < self.size:

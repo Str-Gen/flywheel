@@ -1,12 +1,16 @@
 """A registration is borrowed by the accelerator until the stream drains."""
 
+from max.gpu.host.info import try_default_accelerator_succeeds
 from max.gpu.host import DeviceContext, DeviceBuffer
 
+comptime CAN_BIND = try_default_accelerator_succeeds()
 comptime Bytes = DeviceBuffer[DType.uint8]
 
 
 struct Binding(Movable):
-    var ctx: DeviceContext[]
+    # Optional[Binding] still instantiates its element destructor in a
+    # CPU-only build. Only an accelerator target ever holds a stream.
+    var ctx: DeviceContext[] if CAN_BIND else NoneType
     var pages: Optional[Bytes]
     var cache: Optional[Bytes]
     var shared: Bool
@@ -20,7 +24,10 @@ struct Binding(Movable):
         *,
         share: Bool,
     ) raises:
-        self.ctx = ctx.copy()
+        comptime if CAN_BIND:
+            self.ctx = ctx.copy()
+        else:
+            self.ctx = None
         self.pending = False
         self.cache = None
         self.pages = None
@@ -55,19 +62,24 @@ struct Binding(Movable):
         self.pending = True
         if self.shared and index >= 0:
             return self.pages.value().create_sub_buffer[.uint8](index, len(src))
-        var dst = self.ctx.enqueue_create_buffer[.uint8](len(src))
-        self.ctx.enqueue_copy(dst, src.unsafe_ptr())
-        return dst^
+        comptime if CAN_BIND:
+            var dst = self.ctx.enqueue_create_buffer[.uint8](len(src))
+            self.ctx.enqueue_copy(dst, src.unsafe_ptr())
+            return dst^
+        else:
+            raise Error("No accelerator target")
 
     def fence(mut self) raises:
-        if self.pending:
-            self.ctx.synchronize()
-            self.pending = False
+        comptime if CAN_BIND:
+            if self.pending:
+                self.ctx.synchronize()
+                self.pending = False
 
     def __deinit__(deinit self):
-        if self.pages or self.pending:
-            _ = self.pages^
-            try:
-                self.ctx.synchronize()
-            except:
-                pass
+        comptime if CAN_BIND:
+            if self.pages or self.pending:
+                _ = self.pages^
+                try:
+                    self.ctx.synchronize()
+                except:
+                    pass

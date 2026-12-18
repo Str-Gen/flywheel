@@ -8,6 +8,7 @@ interfaces directly. There is no dependency on a capture format or a vendor SDK.
 cd packages/flywheel
 pixi run --locked build
 pixi run --locked test
+pixi run --locked test-package
 pixi run --locked test-gpu
 # Also require Linux io_uring and a filesystem supporting O_DIRECT.
 pixi run --locked test-gpu --uring --direct
@@ -16,7 +17,9 @@ pixi run --locked bench /path/to/file gpu auto 8 5
 
 Include the `src` directory with `mojo build -I`, or use the `build` directory
 after precompiling with the same compiler. The source and Pixi environment
-here can be moved out of the parent project together.
+here can be moved out of the parent project together. CPU consumers can
+build with `--target-accelerator=none`. The accelerator binding checks the
+MAX target table before instantiating a GPU context.
 
 ## Read windows on a CPU
 

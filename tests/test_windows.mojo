@@ -4,13 +4,14 @@ from flywheel import FileWindows
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceContext
 from std.math import ceildiv
-from std.sys import argv, has_accelerator, get_defined_bool
+from max.gpu.host.info import try_default_accelerator_succeeds
+from std.sys import argv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_true, assert_raises
 
 comptime _WIDTH = 2 << 20
 comptime _SIZE = 3 * _WIDTH + 8191
-comptime _GPU = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
+comptime _GPU = try_default_accelerator_succeeds()
 
 
 def byte_at(i: Int) -> UInt8:

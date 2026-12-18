@@ -2,7 +2,8 @@
 
 from std.atomic import Atomic
 from std.math import ceildiv
-from std.sys import argv, get_defined_bool, has_accelerator, simd_width_of
+from max.gpu.host.info import try_default_accelerator_succeeds
+from std.sys import argv, simd_width_of
 from std.time import perf_counter
 from max.gpu import WARP_SIZE, global_idx, thread_idx
 from max.gpu.primitives import block
@@ -102,34 +103,39 @@ def main() raises:
         raise Error("Invalid window size or run count")
     var start = perf_counter()
     var file = FileWindows(args[1], method=method, window_bytes=width << 20)
-    var context: Optional[DeviceContext[]] = None
     if args[2] == "gpu":
-        comptime if has_accelerator() and not get_defined_bool["CPU_ONLY"]():
-            context = DeviceContext()
-            file.attach(context.value())
+        comptime if try_default_accelerator_succeeds():
+            var ctx = DeviceContext()
+            file.attach(ctx)
+            measure(file, ctx, runs, start)
         else:
             raise Error("No GPU in this build")
+    else:
+        measure(file, NoneType(), runs, start)
+
+
+def measure[
+    C: Movable & Deinitable, //
+](mut file: FileWindows, context: C, runs: Int, start: Float64) raises:
     var setup = perf_counter() - start
     var first: UInt32 = 0
     for i in range(runs):
         var t = perf_counter()
-        var value: UInt32 = 0
-        if context:
-            comptime if has_accelerator() and not get_defined_bool[
-                "CPU_ONLY"
-            ]():
-                var sink = Checksum(context.value())
-                file.stream(sink)
-                value = sink.read(context.value())
-        else:
+        var value: UInt32
+        comptime if C == NoneType:
             value = cpu(file)
+        else:
+            ref ctx = rebind[DeviceContext[]](context)
+            var sink = Checksum(ctx)
+            file.stream(sink)
+            value = sink.read(ctx)
         var elapsed = perf_counter() - t
         if i and value != first:
             raise Error("Checksum changed between reads")
         first = value
         print(
             "backend",
-            args[2],
+            "cpu" if C == NoneType else "gpu",
             "io",
             file.method,
             "transfer",

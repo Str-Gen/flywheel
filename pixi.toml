@@ -27,3 +27,8 @@ cmd = "mojo run -I src examples/throughput.mojo"
 [tasks.build-bench]
 description = "Build the checksum benchmark for repeated measurements"
 cmd = "mkdir -p build && mojo build -I src examples/throughput.mojo -o build/throughput"
+
+[tasks.test-package]
+description = "Check precompiled consumers with and without an accelerator target"
+cmd = "mojo run --target-accelerator=none -I build tests/test_windows.mojo && mojo run -I build tests/test_windows.mojo"
+depends-on = ["build"]
