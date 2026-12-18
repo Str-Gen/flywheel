@@ -32,11 +32,15 @@ def _can_map(ctx: DeviceContext[]) raises -> Bool:
         return False
 
 
-def _direct(fd: Int32) raises:
+def _direct(fd: Int32, enabled: Bool = True) raises:
     comptime if CompilationTarget.is_linux():
-        # F_SETFL. Linux arm64 inherits the ARM open flag layout.
-        comptime flag = 0o200000 if CompilationTarget.is_arm() else 0o40000
-        if external_call["fcntl", Int32](fd, Int32(4), Int32(flag)) < 0:
+        # F_GETFL / F_SETFL. Linux arm64 inherits the ARM open flag layout.
+        comptime flag = Int32(
+            0o200000 if CompilationTarget.is_arm() else 0o40000
+        )
+        var old = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
+        var flags = (old | flag) if enabled else (old & ~flag)
+        if old < 0 or external_call["fcntl", Int32](fd, Int32(4), flags) < 0:
             raise Error(String("O_DIRECT unavailable: ", get_errno()))
     else:
         raise Error("O_DIRECT requires Linux")
@@ -282,6 +286,36 @@ struct FileWindows(Movable):
             ),
             length=self._end - offset,
         )
+
+    def use_mapping(mut self) raises:
+        """Switch to sparse, mapped reads on the same open file.
+
+        Drains the current window and any lookahead. An attached device
+        is rebound to the new storage using its default transfer policy.
+        """
+        self._finish()
+        self.synchronize()
+        if self.method == "mmap":
+            # A selection at EOF may have narrowed the view to zero bytes.
+            self._start = 0
+            return
+        var region = Region(self._fd(), self.size)
+        if self.method == "direct":
+            _direct(self._fd(), False)
+        var ctx: Optional[DeviceContext[]] = None
+        if self._device:
+            ctx = self._device.value().ctx.copy()
+        self._device = None
+        self._ring = None
+        self._spill = None
+        self._storage = region^
+        self._slot = 0
+        self._start = 0
+        self._end = self.size
+        self.limit = self.size
+        self.method = "mmap"
+        if ctx:
+            self.attach(ctx.value())
 
     def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
         """Register staging pages, or share a host-addressable mapping."""

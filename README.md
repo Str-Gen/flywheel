@@ -46,6 +46,12 @@ without moving the selected window or the file cursor. Direct reads into
 caller-owned storage require 4096-byte alignment of address, offset and count.
 Use windows for arbitrary tails.
 
+If a parser discovers it only needs sparse ranges, `src.use_mapping()`
+switches to a mapping of the same open file. It drains pending work,
+releases staged buffers, clears direct I/O if necessary and reattaches the
+device using its default policy. Discard old views before calling it.
+The next `select` can start at any byte offset.
+
 ## Consume bytes on an accelerator
 
 ```mojo

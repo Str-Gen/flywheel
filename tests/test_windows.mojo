@@ -77,6 +77,18 @@ def host(path: String, mode: String) raises:
     src.select(src.size, minimum=0)
     assert_equal(len(src.view(src.size)), 0)
     print("host", mode, src.method, "OK")
+    # Switch while lookahead is in flight. A former direct descriptor
+    # must accept ordinary unaligned positioned reads again.
+    if src.method != "mmap":
+        src.select(11)
+    src.use_mapping()
+    src.select(src.size, minimum=0)
+    src.use_mapping()
+    assert_equal(src.method, "mmap")
+    assert_equal(src.limit, src.size)
+    check(src.view(11), 11)
+    src.read_into(83, Span(data)[3:71])
+    check(Span(data)[3:71], 83)
 
 
 def invert(
@@ -113,6 +125,13 @@ def gpu(path: String, mode: String, share: Bool) raises:
     check(Span(host)[3:], 3, 0xFF)
     assert_equal(host[2], 0)
     print("gpu", mode, src.method, src.transfer_kind(), "OK")
+    src.prefetch(3)
+    src.use_mapping()
+    src.select(_WIDTH + 7)
+    var part = src.enqueue(_WIDTH + 7, 793)
+    ctx.enqueue_copy(host.unsafe_ptr(), part)
+    src.synchronize()
+    check(Span(host)[:793], _WIDTH + 7)
 
 
 def early_drop(path: String, mode: String) raises:
