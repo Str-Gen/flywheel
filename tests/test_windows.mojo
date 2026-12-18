@@ -132,6 +132,14 @@ def gpu(path: String, mode: String, share: Bool) raises:
     ctx.enqueue_copy(host.unsafe_ptr(), part)
     src.synchronize()
     check(Span(host)[:793], _WIDTH + 7)
+    # Drop a fresh source with the device copy and disk read still queued.
+    # The destructor must fence both before returning the pages to the OS.
+    var pending = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    pending.attach(ctx, share=share)
+    pending.prefetch(0)
+    ctx.enqueue_copy(host.unsafe_ptr(), pending.enqueue(0, _WIDTH))
+    _ = pending^
+    check(Span(host)[:_WIDTH], 0)
 
 
 def early_drop(path: String, mode: String) raises:
