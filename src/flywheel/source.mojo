@@ -1,0 +1,388 @@
+"""Positioned reads and overlapping windows for stable regular files."""
+
+from std.ffi import external_call, get_errno
+from std.io import FileHandle, RawFileDescriptor
+from std.sys.info import CompilationTarget
+from max.gpu.host import DeviceContext
+from ._binding import Binding, Bytes
+from ._posix import Region, pread_all
+from ._ring import Ring
+
+
+trait DeviceConsumer(Movable):
+    """Consume read-only windows on the supplied stream, in file order."""
+
+    def consume(
+        mut self, ctx: DeviceContext[], offset: Int, data: Bytes
+    ) raises:
+        """Enqueue work on ctx. Do not retain data after returning."""
+        ...
+
+
+def _can_map(ctx: DeviceContext[]) raises -> Bool:
+    if not ctx.device().is_host_unified():
+        return False
+    # Avoid registering an entire file on platforms where the device and
+    # host share DRAM but cannot access one another's virtual addresses.
+    try:
+        var probe = ctx.enqueue_create_buffer[.uint8](1)
+        _ = probe.unsafe_host_ptr()
+        return True
+    except:
+        return False
+
+
+def _direct(fd: Int32) raises:
+    comptime if CompilationTarget.is_linux():
+        # F_SETFL. Linux arm64 inherits the ARM open flag layout.
+        comptime flag = 0o200000 if CompilationTarget.is_arm() else 0o40000
+        if external_call["fcntl", Int32](fd, Int32(4), Int32(flag)) < 0:
+            raise Error(String("O_DIRECT unavailable: ", get_errno()))
+    else:
+        raise Error("O_DIRECT requires Linux")
+
+
+struct FileWindows(Movable):
+    """Own two staging slots or a private mapping of a stable regular file.
+
+    Call select before borrowing view. The window ends at limit, with up to
+    lookahead extra bytes available to finish a record. A sequential select
+    consumes the previously submitted read. Seeking cancels no live memory.
+    """
+
+    var size: Int
+    var limit: Int
+    var method: String
+    var _file: FileHandle
+    var _storage: Region
+    var _ring: Optional[Ring]
+    var _device: Optional[Binding]
+    var _spill: Optional[Region]
+    var _width: Int
+    var _stride: Int
+    var _ahead: Int
+    var _slot: Int
+    var _start: Int
+    var _end: Int
+    var _next: Int
+    var _fallback: Bool
+
+    def __init__(
+        out self,
+        path: StringSpan,
+        *,
+        method: StringSpan = "auto",
+        window_bytes: Int = 8 << 20,
+        lookahead: Int = 0,
+    ) raises:
+        var file = open(path, "r")
+        var size = Int(file.seek(0, 2))
+        var fd = RawFileDescriptor(file)._raw()
+        var page = max(4096, Int(external_call["getpagesize", Int32]()))
+        if (
+            size < 0
+            or window_bytes < 1
+            or window_bytes > (1 << 30)
+            or lookahead < 0
+            or lookahead > (1 << 30)
+        ):
+            raise Error("Invalid file or window size")
+        if (
+            method != "mmap"
+            and method != "auto"
+            and method != "pread"
+            and method != "uring"
+            and method != "direct"
+        ):
+            raise Error("Choose auto, mmap, pread, uring or direct")
+        if method == "direct":
+            _direct(fd)
+        if method == "direct" and window_bytes % page:
+            raise Error("Direct windows must be page multiples")
+        var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
+        var mapped = method == "mmap"
+        var storage = Region(
+            fd if mapped else Int32(-1),
+            size if mapped else stride * (1 if size <= window_bytes else 2),
+        )
+        var ring: Optional[Ring] = None
+        if method == "auto" or method == "uring" or method == "direct":
+            try:
+                ring = Ring()
+            except e:
+                if method != "auto":
+                    raise e^
+        self.method = String(method)
+        if method == "auto":
+            self.method = "uring" if ring else "pread"
+        self.size = size
+        self._file = file^
+        self._storage = storage^
+        self._device = None
+        self._spill = None
+        self._ring = ring^
+        self._width = window_bytes
+        self._ahead = lookahead
+        self._stride = stride
+        self._fallback = method == "auto"
+        self._slot = 0
+        self._start = 0
+        self._next = -1
+        self._end = size if mapped else 0
+        self.limit = self._end
+
+    def _fd(self) -> Int32:
+        return RawFileDescriptor(self._file)._raw()
+
+    def _count(self, pos: Int) -> Int:
+        return min(self.size - pos, self._width + self._ahead)
+
+    def _submit(mut self, pos: Int, slot: Int):
+        var count = self._count(pos)
+        var padded = (
+            (count + 4095) & ~4095
+        ) if self.method == "direct" else count
+        var fd = self._fd()
+        self._ring.value().submit(
+            fd,
+            self._storage.address + slot,
+            pos,
+            count,
+            padded,
+            background=self.method == "uring" and count >= (1 << 20),
+        )
+        self._next = pos
+
+    def _finish(mut self) raises:
+        if self._next < 0:
+            return
+        var pos = self._next
+        var err = self._ring.value().finish()
+        self._next = -1
+        if err:
+            if self._fallback:
+                self._ring = None
+                self.method = "pread"
+            else:
+                raise Error(
+                    String("io_uring read at ", pos, " failed, errno ", err)
+                )
+
+    def read_into(mut self, offset: Int, dst: MutSpan[UInt8, _]) raises:
+        """Fill caller-owned storage without disturbing the current window.
+
+        For direct I/O the pointer, byte count and offset must be multiples
+        of 4096. Use select to handle an unaligned file tail automatically.
+        """
+        if offset < 0 or offset > self.size or len(dst) > self.size - offset:
+            raise Error("File range out of bounds")
+        if not len(dst):
+            return
+        var address = Int(dst.unsafe_ptr())
+        if self.method == "direct" and ((offset | address | len(dst)) & 4095):
+            raise Error("Unaligned direct I/O request")
+        self._finish()
+        var fd = self._fd()
+        for i in range(0, len(dst), 1 << 30):
+            var n = min(len(dst) - i, 1 << 30)
+            if self._ring:
+                # This drain is mandatory even on errors. The caller may
+                # immediately reuse or drop dst on return.
+                self._ring.value().submit(fd, address + i, offset + i, n, n)
+                self._next = offset + i
+                self._finish()
+            if not self._ring:
+                var err = pread_all(fd, address + i, offset + i, n, n)
+                if err:
+                    raise Error(
+                        String("pread at ", offset + i, " failed, errno ", err)
+                    )
+
+    def select(mut self, pos: Int, *, minimum: Int = 1) raises:
+        """Make pos available. A rare oversized record gets its own mapping."""
+        if (
+            pos < 0
+            or pos > self.size
+            or minimum < 0
+            or minimum > self.size - pos
+        ):
+            raise Error("File range out of bounds")
+        if (
+            self._start <= pos
+            and pos < self.limit
+            and minimum <= self._end - pos
+        ):
+            return
+        # Always finish a speculative read before repurposing its slot.
+        var prefetched = self._next
+        self._finish()
+        self.synchronize()
+        if self._device:
+            self._device.value().cache = None
+        self._spill = None
+        self.limit = 0
+        self._start = 0
+        self._end = 0
+        if pos == self.size:
+            self._start = pos
+            self._end = pos
+            self.limit = pos
+            return
+        if self.method == "mmap":
+            self._start = 0
+            self._end = self.size
+            self.limit = self.size
+            return
+        var start = pos - pos % self._width
+        var count = self._count(start)
+        if minimum > count - (pos - start):
+            # Do not let an untrusted multi-gigabyte block size force
+            # allocation, registration, or a full disk read.
+            var page = Int(external_call["getpagesize", Int32]())
+            start = pos - pos % page
+            self._spill = Region(self._fd(), pos - start + minimum, start)
+            self._start = start
+            self._end = pos + minimum
+            self.limit = self._end
+            return
+        if self._ring:
+            if start != prefetched:
+                self._submit(start, self._slot)
+                self._finish()
+            else:
+                self._slot = self._stride - self._slot
+        if not self._ring:
+            var rc = pread_all(
+                self._fd(),
+                self._storage.address + self._slot,
+                start,
+                count,
+                count,
+            )
+            if rc:
+                raise Error(String("pread at ", start, " failed, errno ", rc))
+        self._start = start
+        self._end = start + count
+        self.limit = start + min(self.size - start, self._width)
+        if self._ring and self.limit < self.size:
+            self._submit(self.limit, self._stride - self._slot)
+
+    def view(self, offset: Int) raises -> ImmSpan[UInt8, origin_of(self)]:
+        """Borrow initialized bytes through the lookahead or EOF."""
+        if offset < self._start or offset > self._end:
+            raise Error("Offset outside selected window")
+        if offset == self._end:
+            return {}
+        var p = self._storage.address + self._slot
+        if self._spill:
+            p = self._spill.value().address
+        return Span(
+            unsafe_ptr=ImmPointer[UInt8, origin_of(self)](
+                unsafe_from_address=p + (offset - self._start)
+            ),
+            length=self._end - offset,
+        )
+
+    def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
+        """Register staging pages, or share a host-addressable mapping."""
+        self._finish()
+        self.synchronize()
+        self._device = None
+        if self._fallback and not self._end and ctx.device().is_host_unified():
+            # A mapping avoids readback into the same physical memory pool.
+            self._ring = None
+            self.method = "mmap"
+            self._storage = Region(self._fd(), self.size)
+            self.limit = self.size
+            self._end = self.size
+        var n = 0 if self.method == "mmap" else self._storage.length
+        if self.method == "mmap" and self.size and _can_map(ctx):
+            # A unified accelerator can read a private mapping in place.
+            # Register whole pages, while exposing at most the file length.
+            var page = Int(external_call["getpagesize", Int32]())
+            if self.size <= Int.max - page:
+                n = (self.size + page - 1) & -page
+                self._storage = Region(self._fd(), n, writable=True)
+        if n == 0 and share and self.size:
+            raise Error("Explicit sharing requires a writable staging window")
+        self._device = Binding(ctx, self._storage.address, n, share=share)
+
+    def transfer_kind(self) -> StaticString:
+        if not self._device:
+            return "host"
+        if self._device.value().shared:
+            return "shared"
+        if self._device.value().pages:
+            return "pinned"
+        return "pageable"
+
+    def prefetch(mut self, pos: Int) raises:
+        """Begin a pinned transfer before parsing the corresponding host view.
+
+        Calls to enqueue within this window reuse the in-flight allocation.
+        Shared pages and mappings need no separate staging allocation.
+        """
+        self.select(pos)
+        if not self._device or self._spill or self.method == "mmap":
+            return
+        ref binding = self._device.value()
+        if binding.pages and not binding.shared and not binding.cache:
+            var count = self._end - self._start
+            binding.cache = self.enqueue(self._start, count)
+
+    def enqueue(mut self, pos: Int, count: Int) raises -> Bytes:
+        """Read-only device bytes. Use only on the attached context before
+        changing the window. Never retain a shared view after selecting again.
+        """
+        if (
+            not self._device
+            or count <= 0
+            or pos < self._start
+            or count > self._end - pos
+        ):
+            raise Error("Missing device or invalid transfer range")
+        if self._device.value().cache:
+            self._device.value().pending = True
+            return (
+                self._device.value()
+                .cache.value()
+                .create_sub_buffer[.uint8](pos - self._start, count)
+            )
+        var index = -1 if self._spill else self._slot + pos - self._start
+        var p = (
+            self._spill.value().address if self._spill else self._storage.address
+            + self._slot
+        )
+        var src = ImmSpan[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=ImmPointer[UInt8, ImmUntrackedOrigin](
+                unsafe_from_address=p + (pos - self._start)
+            ),
+            length=count,
+        )
+        return self._device.value().enqueue(src, index)
+
+    def synchronize(mut self) raises:
+        if self._device:
+            self._device.value().fence()
+
+    def stream[C: DeviceConsumer, //](mut self, mut consumer: C) raises:
+        """Deliver all bytes once. No consumer sees overlap or EOF padding."""
+        if not self._device:
+            raise Error("Call attach before streaming to a device")
+        var ctx = self._device.value().ctx.copy()
+        try:
+            var pos = 0
+            while pos < self.size:
+                self.select(pos)
+                var count = min(self.limit - pos, self._width)
+                var data = self.enqueue(pos, count)
+                consumer.consume(ctx, pos, data)
+                pos += count
+        finally:
+            self.synchronize()
+
+    def __deinit__(deinit self):
+        # Drop in this order even when a consumer throws or stops early.
+        _ = self._ring^
+        _ = self._device^
+        _ = self._storage^

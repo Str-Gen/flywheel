@@ -1,0 +1,112 @@
+# Flywheel
+
+Read stable regular files into a Mojo pipeline. Flywheel supports Linux x86-64
+and AArch64 and macOS on Apple silicon. It uses Mojo 1.3, MAX 26.8, and the OS
+interfaces directly. There is no dependency on a capture format or a vendor SDK.
+
+```sh
+cd packages/flywheel
+pixi run --locked build
+pixi run --locked test
+pixi run --locked test-gpu
+# Also require Linux io_uring and a filesystem supporting O_DIRECT.
+pixi run --locked test-gpu --uring --direct
+pixi run --locked bench /path/to/file gpu auto 8 5
+```
+
+Include the `src` directory with `mojo build -I`, or use the `build` directory
+after precompiling with the same compiler. The source and Pixi environment
+here can be moved out of the parent project together.
+
+## Read windows on a CPU
+
+```mojo
+from flywheel import FileWindows
+
+def main() raises:
+    var src = FileWindows("input.bin", window_bytes=8 << 20, lookahead=64)
+    var pos = 0
+    while pos < src.size:
+        src.select(pos)
+        var span = src.view(pos)
+        var count = src.limit - pos
+        print("offset", pos, "first byte", span[0], "size", count)
+        pos += count
+```
+
+The nominal interval is `[pos, src.limit)`. A staged view can extend past
+that limit by up to `lookahead` bytes so a parser can finish a record and
+resume at the actual next offset. For mappings the whole remainder is
+available. Use `select(pos, minimum=n)` to borrow a known contiguous range.
+Oversized ranges get a temporary private mapping instead of an unbounded
+allocation. Keep the file stable while any window is in use.
+
+`src.read_into(offset, Span(buffer))` fills an existing mutable byte span
+without moving the selected window or the file cursor. Direct reads into
+caller-owned storage require 4096-byte alignment of address, offset and count.
+Use windows for arbitrary tails.
+
+## Consume bytes on an accelerator
+
+```mojo
+from flywheel import DeviceConsumer, FileWindows
+from max.gpu.host import DeviceContext, DeviceBuffer
+
+struct Counter(DeviceConsumer):
+    var n: Int
+
+    def __init__(out self):
+        self.n = 0
+
+    def consume(mut self, ctx: DeviceContext[], offset: Int,
+                data: DeviceBuffer[DType.uint8]) raises:
+        # Enqueue a kernel on ctx here. This example only counts bytes.
+        self.n += len(data)
+
+def main() raises:
+    var ctx = DeviceContext()
+    var src = FileWindows("input.bin")
+    src.attach(ctx)
+    var counter = Counter()
+    src.stream(counter)
+    print(counter.n, src.method, src.transfer_kind())
+```
+
+[The checksum example](examples/throughput.mojo) reads every byte in a
+SIMD CPU loop or a GPU kernel and reduces it modulo 2³². It reports context
+and file setup separately. The first device run can include kernel loading.
+
+For parsers that need host metadata, call `prefetch(pos)` to start the
+transfer, inspect `view(pos)` on the CPU, and call `enqueue(pos, count)`
+for a device view. Enqueue all uses on the attached context **before**
+changing windows. Treat the result as read-only and never retain it past
+the next selection or destruction of the source. Call `synchronize()`
+before consuming asynchronous results. `stream` handles these boundaries.
+
+## Transport choices
+
+| Method | Behavior |
+| --- | --- |
+| `auto` | Use a mapping when attached to a unified accelerator before the first read. Otherwise try io_uring and fall back to positioned reads. |
+| `uring` | Require Linux io_uring. Submit a bounded batch into the next slot while the current slot is consumed. |
+| `direct` | Require io_uring and request `O_DIRECT`. Use page-aligned window sizes. Filesystem behavior varies. |
+| `pread` | Cursor-independent synchronous reads, including macOS. |
+| `mmap` | Private file mapping, with pages faulted on demand. |
+
+Staged access uses two reusable page-aligned slots, one for small files.
+A ring holds at most 32 disjoint reads. Early returns drain pending operations
+before dropping storage. Explicit modes surface errors. Check `src.method`
+for the selected transport. Application policies may choose different defaults.
+
+The accelerator path uses shared pages when addressability is confirmed,
+pinned host staging on discrete devices, or a regular copy when registration
+is unavailable. A shared physical memory pool alone does not establish that
+a pointer is accessible to both processors. `transfer_kind()` reports the
+normal path. Rare oversized mappings use an ordinary copy. On discrete
+hardware `attach(ctx, share=True)` requests direct kernel access to registered
+host memory for experiments on capable devices.
+
+Linux direct I/O controls page-cache behavior. With a discrete GPU the data
+still passes through host memory. No storage-to-VRAM peer DMA is assumed.
+The ring code adapts the positioned-read logic in the sibling Mojo
+`io_uring` project. See [NOTICE](NOTICE) and [LICENSE](LICENSE).

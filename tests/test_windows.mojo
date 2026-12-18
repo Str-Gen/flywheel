@@ -1,0 +1,184 @@
+"""Exercise both sides of each allocation and verify every returned byte."""
+
+from flywheel import FileWindows
+from max.gpu import WARP_SIZE, global_idx
+from max.gpu.host import DeviceContext
+from std.math import ceildiv
+from std.sys import argv, has_accelerator, get_defined_bool
+from std.tempfile import TemporaryDirectory
+from std.testing import assert_equal, assert_true
+
+comptime _WIDTH = 2 << 20
+comptime _SIZE = 3 * _WIDTH + 8191
+comptime _GPU = has_accelerator() and not get_defined_bool["CPU_ONLY"]()
+
+
+def byte_at(i: Int) -> UInt8:
+    return UInt8((i * 73) ^ (i >> 7) ^ (i >> 17))
+
+
+def write_file(path: String, size: Int) raises:
+    var file = open(path, "w")
+    var bytes = List[UInt8](capacity=size)
+    for i in range(size):
+        bytes.append(byte_at(i))
+    file.write_all(Span(bytes))
+    file^.close()
+
+
+def check(data: ImmSpan[UInt8, _], offset: Int, mask: UInt8 = 0) raises:
+    for i in range(len(data)):
+        if data[i] != (byte_at(i + offset) ^ mask):
+            raise Error(String("Bad byte at offset ", i + offset))
+
+
+def host(path: String, mode: String) raises:
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH, lookahead=91)
+    assert_equal(src.size, _SIZE)
+    assert_equal(src.transfer_kind(), "host")
+    var i = 0
+    while i < src.size:
+        src.select(i)
+        src.prefetch(i)
+        var span = src.view(i)
+        assert_equal(len(span), min(src.size, src.limit + 91) - i)
+        check(span, i)
+        i = src.limit
+    # Seek backwards with an outstanding read, skip a window, force
+    # a record larger than the normal window, then resume sequential reads.
+    for pos in [23, 2 * _WIDTH + 11, 77, _WIDTH - 9, _WIDTH, 0]:
+        src.select(pos)
+        check(src.view(pos)[:19], pos)
+    src.select(31, minimum=_WIDTH + 977)
+    check(src.view(31)[: _WIDTH + 977], 31)
+    src.select(5)
+    check(src.view(5)[:91], 5)
+    var data = List[UInt8](length=_WIDTH + 25, fill=91)
+    if mode != "direct":
+        src.read_into(83, Span(data)[3 : len(data) - 7])
+        check(Span(data)[3 : len(data) - 7], 83)
+        assert_equal(data[2], 91)
+        assert_equal(data[len(data) - 7], 91)
+        check(src.view(5)[:91], 5)
+    src.read_into(src.size, Span(data)[:0])
+    for offset in [-1, _SIZE, Int.max]:
+        var failed = False
+        try:
+            src.select(offset)
+        except:
+            failed = True
+        assert_true(failed)
+        failed = False
+        try:
+            src.read_into(offset, Span(data))
+        except:
+            failed = True
+        assert_true(failed)
+    src.select(src.size, minimum=0)
+    assert_equal(len(src.view(src.size)), 0)
+    print("host", mode, src.method, "OK")
+
+
+def invert(
+    src: ImmPointer[UInt8, ImmUntrackedOrigin],
+    dst: MutPointer[UInt8, MutUntrackedOrigin],
+    n: UInt32,
+):
+    var i = global_idx.x
+    if i < Int(n):
+        dst.unsafe_offset(i)[] = src.unsafe_offset(i)[] ^ 0xFF
+
+
+def gpu(path: String, mode: String, share: Bool) raises:
+    var ctx = DeviceContext()
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    src.attach(ctx, share=share)
+    if share:
+        assert_equal(src.transfer_kind(), "shared")
+    var host = List[UInt8](length=src.size, fill=0)
+    var i = 3
+    while i < src.size:
+        src.select(i)
+        src.prefetch(i)
+        var n = min(_WIDTH, src.limit - i)
+        var buf = src.enqueue(i, n)
+        var dst = ctx.enqueue_create_buffer[.uint8](n)
+        comptime threads = WARP_SIZE * 4
+        ctx.enqueue_function[invert](
+            buf, dst, UInt32(n), grid_dim=ceildiv(n, threads), block_dim=threads
+        )
+        ctx.enqueue_copy(host.unsafe_ptr().unsafe_offset(i), dst)
+        i += n
+    src.synchronize()
+    check(Span(host)[3:], 3, 0xFF)
+    assert_equal(host[2], 0)
+    print("gpu", mode, src.method, src.transfer_kind(), "OK")
+
+
+def early_drop(path: String, mode: String) raises:
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    src.select(0)
+    check(src.view(1)[:128], 1)
+
+
+def short_read(path: String, mode: String) raises:
+    # A range accepted at open time may encounter EOF at completion. Use
+    # positioned reads only. A mapping must never be truncated in use.
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    write_file(path, 113)
+    var failed = False
+    try:
+        src.select(0)
+    except:
+        failed = True
+    assert_true(failed)
+    # Every request was drained, so the same ring can be used again.
+    write_file(path, _SIZE)
+    src.select(0)
+    check(src.view(0), 0)
+
+
+def run(path: String) raises:
+    var modes: List[String] = ["auto", "mmap", "pread"]
+    var with_gpu = False
+    var share = False
+    var args = argv()
+    for i in range(1, len(args)):
+        if args[i] == "--gpu":
+            with_gpu = True
+        elif args[i] == "--share":
+            share = True
+        elif args[i] == "--uring":
+            modes.append("uring")
+        elif args[i] == "--direct":
+            modes.append("direct")
+        else:
+            raise Error("Expected --uring, --direct, --gpu or --share")
+    write_file(path, 0)
+    for mode in modes:
+        var empty = FileWindows(path, method=mode)
+        empty.select(0, minimum=0)
+        assert_equal(len(empty.view(0)), 0)
+    write_file(path, _SIZE)
+    for mode in modes:
+        host(path, mode)
+        for _ in range(4):
+            early_drop(path, mode)
+        if mode != "mmap":
+            short_read(path, mode)
+        if with_gpu:
+            comptime if _GPU:
+                gpu(path, mode, False)
+                if share and mode != "mmap":
+                    gpu(path, mode, True)
+            else:
+                raise Error("No GPU in this build")
+
+
+def main() raises:
+    var tmp = TemporaryDirectory()
+    try:
+        run(String(tmp.name, "/fixture.bin"))
+    finally:
+        tmp.__exit__()

@@ -1,0 +1,7 @@
+Flywheel
+
+The io_uring submission and exact-read logic in src/flywheel/_ring.mojo is
+adapted from the Str-Gen/io_uring workspace, io_uring/positioned.mojo
+(eb1c7d7e1f25a9d4d84e9f5372c5d58a1eedd831), licensed under Apache 2.0
+with LLVM exceptions. It uses a new Linux ABI binding, asynchronous
+prefetch, and in-place reads into page-aligned reusable storage.
