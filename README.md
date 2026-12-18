@@ -137,3 +137,19 @@ include cache hits and first-kernel overhead. Throughput includes reading
 every byte, transferring it when needed, and computing the checksum. File
 creation, context setup and registering memory are timed separately by the
 example or performed outside the measurement.
+
+On the local Ryzen 9 5950X and RTX 5090 with PCIe 4.0 ×16 and a Btrfs
+filesystem, the GPU checksum of 2,147,484,631 bytes was `3226356160` on
+every run. These are medians of five measurements per mode with 8 MiB
+windows, using the Linux command above on 2026-12-18.
+
+| Transport | Transfer | Warm GB/s | After eviction hint GB/s |
+| --- | --- | ---: | ---: |
+| `mmap` | Pageable | 13.53 | 3.06 |
+| `uring` | Pinned | 12.52 | 3.19 |
+| `direct` | Pinned | 3.08 | 3.11 |
+| `pread` | Pinned | 9.02 | 3.00 |
+
+These are full-read rates for this machine. A parser that skips payload
+pages can favor a different transport. Measure with the intended file size
+and cache state before choosing an explicit mode.
