@@ -41,6 +41,13 @@ available. Use `select(pos, minimum=n)` to borrow a known contiguous range.
 Oversized ranges get a temporary private mapping instead of an unbounded
 allocation. Keep the file stable while any window is in use.
 
+Use `FileWindows(path, readers=4)` to split large `pread` windows between
+workers. This also applies when `auto` falls back to positioned reads. The
+default is one reader. The limit is 256, with at least 512 KiB per parallel
+task. All tasks complete before the window is published or an error is
+reported. Mappings, ring requests and `read_into` are unaffected. Start
+with one reader on a shared filesystem.
+
 `src.read_into(offset, Span(buffer))` fills an existing mutable byte span
 without moving the selected window or the file cursor. Direct reads into
 caller-owned storage require 4096-byte alignment of address, offset and count.

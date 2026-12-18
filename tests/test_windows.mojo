@@ -6,7 +6,7 @@ from max.gpu.host import DeviceContext
 from std.math import ceildiv
 from std.sys import argv, has_accelerator, get_defined_bool
 from std.tempfile import TemporaryDirectory
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_true, assert_raises
 
 comptime _WIDTH = 2 << 20
 comptime _SIZE = 3 * _WIDTH + 8191
@@ -33,7 +33,9 @@ def check(data: ImmSpan[UInt8, _], offset: Int, mask: UInt8 = 0) raises:
 
 
 def host(path: String, mode: String) raises:
-    var src = FileWindows(path, method=mode, window_bytes=_WIDTH, lookahead=91)
+    var src = FileWindows(
+        path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
+    )
     assert_equal(src.size, _SIZE)
     assert_equal(src.transfer_kind(), "host")
     var i = 0
@@ -152,8 +154,9 @@ def short_read(path: String, mode: String) raises:
     # A range accepted at open time may encounter EOF at completion. Use
     # positioned reads only. A mapping must never be truncated in use.
     write_file(path, _SIZE)
-    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
-    write_file(path, 113)
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH, readers=3)
+    # The first portion succeeds and a later one hits EOF.
+    write_file(path, _WIDTH // 2 + 113)
     var failed = False
     try:
         src.select(0)
@@ -183,6 +186,9 @@ def run(path: String) raises:
         else:
             raise Error("Expected --uring, --direct, --gpu or --share")
     write_file(path, 0)
+    for invalid in [0, -1, 257]:
+        with assert_raises():
+            _ = FileWindows(path, readers=invalid)
     for mode in modes:
         var empty = FileWindows(path, method=mode)
         empty.select(0, minimum=0)

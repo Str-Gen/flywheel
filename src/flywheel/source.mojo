@@ -4,6 +4,7 @@ from std.ffi import external_call, get_errno
 from std.io import FileHandle, RawFileDescriptor
 from std.sys.info import CompilationTarget
 from max.gpu.host import DeviceContext
+from max.algorithm import parallelize
 from ._binding import Binding, Bytes
 from ._posix import Region, pread_all
 from ._ring import Ring
@@ -70,6 +71,7 @@ struct FileWindows(Movable):
     var _end: Int
     var _next: Int
     var _fallback: Bool
+    var _readers: Int
 
     def __init__(
         out self,
@@ -78,6 +80,7 @@ struct FileWindows(Movable):
         method: StringSpan = "auto",
         window_bytes: Int = 8 << 20,
         lookahead: Int = 0,
+        readers: Int = 1,
     ) raises:
         var file = open(path, "r")
         var size = Int(file.seek(0, 2))
@@ -85,6 +88,8 @@ struct FileWindows(Movable):
         var page = max(4096, Int(external_call["getpagesize", Int32]()))
         if (
             size < 0
+            or readers < 1
+            or readers > 256
             or window_bytes < 1
             or window_bytes > (1 << 30)
             or lookahead < 0
@@ -125,6 +130,7 @@ struct FileWindows(Movable):
         self._device = None
         self._spill = None
         self._ring = ring^
+        self._readers = readers
         self._width = window_bytes
         self._ahead = lookahead
         self._stride = stride
@@ -256,12 +262,12 @@ struct FileWindows(Movable):
             else:
                 self._slot = self._stride - self._slot
         if not self._ring:
-            var rc = pread_all(
+            var rc = _read_window(
                 self._fd(),
                 self._storage.address + self._slot,
                 start,
                 count,
-                count,
+                self._readers,
             )
             if rc:
                 raise Error(String("pread at ", start, " failed, errno ", rc))
@@ -420,3 +426,28 @@ struct FileWindows(Movable):
         _ = self._ring^
         _ = self._device^
         _ = self._storage^
+
+
+def _read_window(
+    fd: Int32, address: Int, start: Int, count: Int, readers: Int
+) -> Int:
+    var tasks = min(readers, count >> 19)
+    if tasks <= 1:
+        return pread_all(fd, address, start, count, count)
+    var errors = List[Int](length=tasks, fill=0)
+    var results = errors.unsafe_ptr()
+
+    def read_part(i: Int) {imm}:
+        # SAFETY: disjoint subranges of the selected slot. Join every
+        # reader before returning, including when a sibling reports EOF.
+        var lo = i * count // tasks
+        var n = (i + 1) * count // tasks - lo
+        results.unsafe_offset(i)[] = pread_all(
+            fd, address + lo, start + lo, n, n
+        )
+
+    parallelize(read_part, tasks, tasks)
+    for result in errors:
+        if result:
+            return result
+    return 0
