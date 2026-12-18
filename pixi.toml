@@ -36,3 +36,12 @@ depends-on = ["build"]
 [tasks.build-feed]
 description = "Build the disjoint accelerator feeding benchmark"
 cmd = "mkdir -p build && mojo build -I src examples/feed.mojo -o build/feed"
+
+[tasks.test-link]
+description = "Check typed transfers on two contexts, optionally pass a second device ordinal and mode"
+cmd = "mojo run -I src tests/test_link.mojo"
+
+[tasks.test-link-package]
+description = "Check the typed transfer API in a packaged consumer"
+cmd = "mojo run -I build tests/test_link.mojo"
+depends-on = ["build"]

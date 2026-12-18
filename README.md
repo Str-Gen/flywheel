@@ -191,3 +191,56 @@ bytes once, using the elapsed time until all device workers have joined.
 Compare the combined checksum with the CPU mmap benchmark and the single
 device result. The test includes file reads, copies and the checksum.
 An attached discrete GPU with pinned slots still reads through host RAM.
+
+## Moving buffers between two GPUs
+
+`DeviceLink[dtype]` transfers typed MAX buffers between two existing
+contexts. A call completes the work already on both streams, copies the
+data and waits for both consumers. Use one exclusive caller until it
+returns. No kernel here dereferences a remote device pointer.
+
+```mojo
+from flywheel import DeviceLink
+from max.gpu.host import DeviceContext
+
+def main() raises:
+    var a = DeviceContext(0)
+    var b = DeviceContext(1)
+    var link = DeviceLink[.float32](a, b, method="auto")
+    var x = a.enqueue_create_buffer[.float32](9)
+    var y = b.enqueue_create_buffer[.float32](7)
+    var receive_a = a.enqueue_create_buffer[.float32](7)
+    var receive_b = b.enqueue_create_buffer[.float32](9)
+    x.enqueue_fill(2)
+    y.enqueue_fill(3)
+    link.exchange(x, y, receive_a, receive_b)
+    # receive_a contains seven threes and receive_b contains nine twos.
+    link.send(receive_b, x)
+```
+
+- `send(src, dst)` accepts either direction. `exchange(send_a, send_b,
+  receive_a, receive_b)` sends each source to the opposite device. Lengths
+  must match in each direction. Empty and offset views are allowed.
+- Use buffers allocated by the exact contexts passed at construction.
+  Separate contexts on a single device are supported for explicit staged
+  tests. Every receive range must be disjoint from all other ranges,
+  including through external aliases. The link rejects detectable overlaps
+  and wrong owners before starting either copy. A runtime transfer failure
+  can leave partial data in a destination.
+- `auto` chooses MAX device copies when both peers report access and uses
+  pinned host memory otherwise. `peer` requires bidirectional capability.
+  `uses_peer()` identifies the selected policy. Measure link counters
+  separately to verify the route on a machine.
+- `staged` uses reusable pinned windows. The default `window_bytes` is
+  16 MiB per direction, rounded down to an element boundary. Each active
+  direction grows on demand. `staged_bytes()` returns the retained payload
+  capacity. A one-way call uses one window. Both directions can progress
+  together during a two-way call. `DeviceLink[dtype](link)` shares the two
+  contexts and starts with empty staging buffers.
+
+Run `pixi run --locked test-link` and `pixi run --locked test-link-package`
+on a single GPU. On a two-device system also run both tasks with `1 peer`
+and `1 staged` after the task name. The arguments select the second GPU
+ordinal and the transfer policy. Source and package tests exercise byte,
+integer and FP32 payloads, unequal sizes, short final chunks, allocation
+reuse, adjacent views and rejection before mutation.

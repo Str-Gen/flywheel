@@ -1,0 +1,146 @@
+"""Cross-context transfer ownership, offsets, asymmetric tails and reuse."""
+
+from std.sys import argv, size_of
+from std.testing import assert_true, assert_equal, assert_raises
+from max.gpu.host import DeviceContext, DeviceBuffer
+from flywheel import DeviceLink
+
+
+def check[dt: DType](buf: DeviceBuffer[dt], n: Int, expected: Int) raises:
+    with buf.map_to_host() as values:
+        for i in range(len(buf)):
+            var value = expected if 1 <= i <= n else 101
+            assert_equal(Int(values[i]), value)
+
+
+def exercise[
+    dt: DType
+](a: DeviceContext[], b: DeviceContext[], method: String) raises:
+    comptime item = size_of[Scalar[dt]]()
+    var link = DeviceLink[dt](a, b, method=method, window_bytes=17 * item)
+    assert_equal(link.staged_bytes(), 0)
+    if method != "auto":
+        assert_equal(link.uses_peer(), method == "peer")
+    var x = a.enqueue_create_buffer[dt](128)
+    var y = b.enqueue_create_buffer[dt](128)
+    var u = a.enqueue_create_buffer[dt](128)
+    var v = b.enqueue_create_buffer[dt](128)
+    var retained = 0
+    for n in [1, 17, 35, 55, 5, 16]:
+        var m = n + 1 if n < 18 else 7
+        var left = x.create_sub_buffer[dt](2, n)
+        var right = y.create_sub_buffer[dt](3, m)
+        var dest_a = u.create_sub_buffer[dt](1, m)
+        var dest_b = v.create_sub_buffer[dt](1, n)
+        u.enqueue_fill(101)
+        v.enqueue_fill(101)
+        x.enqueue_fill(Scalar[dt](10 + n))
+        y.enqueue_fill(Scalar[dt](31 + m))
+        link.exchange(left, right, dest_a, dest_b)
+        check(u, m, 31 + m)
+        check(v, n, 10 + n)
+        x.enqueue_fill(Scalar[dt](42 + n))
+        y.enqueue_fill(Scalar[dt](19 + m))
+        link.send(left, dest_b)
+        link.send(right, dest_a)
+        check(u, m, 19 + m)
+        check(v, n, 42 + n)
+        retained = max(retained, min(n, 17) + min(m, 17))
+        assert_equal(
+            link.staged_bytes(), 0 if link.uses_peer() else retained * item
+        )
+    var empty_a = x.create_sub_buffer[dt](0, 0)
+    var empty_b = y.create_sub_buffer[dt](0, 0)
+    link.send(empty_a, empty_b)
+    link.exchange(empty_a, empty_b, empty_a, empty_b)
+    var fresh = DeviceLink[dt](link)
+    assert_equal(fresh.staged_bytes(), 0)
+    assert_equal(fresh.uses_peer(), link.uses_peer())
+    var outsider = DeviceContext(0)
+    var z = outsider.enqueue_create_buffer[dt](128)
+    with assert_raises(contains="stream"):
+        link.exchange(z, y, u, v)
+    with assert_raises(contains="stream"):
+        link.send(x, u)
+    with assert_raises(contains="stream"):
+        link.send(z, v)
+    with assert_raises(contains="length"):
+        link.send(x.create_sub_buffer[dt](0, 3), v)
+    with assert_raises(contains="disjoint"):
+        link.exchange(x, y, x, v)
+    with assert_raises(contains="disjoint"):
+        link.exchange(
+            x.create_sub_buffer[dt](2, 8),
+            y.create_sub_buffer[dt](3, 7),
+            x.create_sub_buffer[dt](8, 7),
+            v.create_sub_buffer[dt](1, 8),
+        )
+    with assert_raises(contains="length"):
+        link.exchange(x, y, u, v.create_sub_buffer[dt](1, 8))
+    # Adjacent views in the same allocation are legal.
+    link.exchange(
+        x.create_sub_buffer[dt](0, 64),
+        y.create_sub_buffer[dt](0, 64),
+        x.create_sub_buffer[dt](64, 64),
+        y.create_sub_buffer[dt](64, 64),
+    )
+    with x.map_to_host() as data:
+        assert_equal(Int(data[64]), 36)
+    with y.map_to_host() as data:
+        assert_equal(Int(data[64]), 58)
+
+
+def patterned(a: DeviceContext[], b: DeviceContext[], method: String) raises:
+    comptime n = 4099
+    comptime m = 518
+    var x = a.enqueue_create_buffer[.uint32](n)
+    var y = b.enqueue_create_buffer[.uint32](m)
+    var u = a.enqueue_create_buffer[.uint32](m)
+    var v = b.enqueue_create_buffer[.uint32](n)
+    var host_x = List[UInt32](unsafe_uninit_length=n)
+    var host_y = List[UInt32](unsafe_uninit_length=m)
+    var link = DeviceLink[.uint32](a, b, method=method, window_bytes=1025)
+    for rep in range(3):
+        for i in range(n):
+            host_x[i] = UInt32(i * 1237 + rep)
+        for i in range(m):
+            host_y[i] = UInt32(194811 - i * 19 - rep)
+        try:
+            a.enqueue_copy(x, host_x.unsafe_ptr())
+            b.enqueue_copy(y, host_y.unsafe_ptr())
+            link.exchange(x, y, u, v)
+        finally:
+            try:
+                a.synchronize()
+            finally:
+                b.synchronize()
+        with u.map_to_host() as result:
+            for i in range(m):
+                assert_equal(result[i], host_y[i])
+        with v.map_to_host() as result:
+            for i in range(n):
+                assert_equal(result[i], host_x[i])
+        if not link.uses_peer():
+            assert_equal(link.staged_bytes(), 2048)
+
+
+def main() raises:
+    var args = argv()
+    var ordinal = Int(args[1]) if len(args) > 1 else 0
+    var method = String(args[2]) if len(args) > 2 else String("staged")
+    var a = DeviceContext(0)
+    var b = DeviceContext(ordinal)
+    with assert_raises(contains="distinct"):
+        _ = DeviceLink[.uint8](a, a, method="staged")
+    with assert_raises(contains="window"):
+        _ = DeviceLink[.uint32](a, b, method=method, window_bytes=3)
+    with assert_raises(contains="Choose"):
+        _ = DeviceLink[.uint32](a, b, method="unknown")
+    if ordinal == 0:
+        with assert_raises(contains="Same-device"):
+            _ = DeviceLink[.uint8](a, b, method="peer")
+    exercise[.uint8](a, b, method)
+    exercise[.float32](a, b, method)
+    exercise[.uint64](a, b, method)
+    patterned(a, b, method)
+    print("Transfer tests passed", ordinal, method)
