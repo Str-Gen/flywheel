@@ -3,7 +3,7 @@
 from std.sys import argv, size_of
 from std.testing import assert_true, assert_equal, assert_raises
 from max.gpu.host import DeviceContext, DeviceBuffer
-from flywheel import DeviceLink
+from flywheel import DeviceLink, HostWindow
 
 
 def check[dt: DType](buf: DeviceBuffer[dt], n: Int, expected: Int) raises:
@@ -124,12 +124,43 @@ def patterned(a: DeviceContext[], b: DeviceContext[], method: String) raises:
             assert_equal(link.staged_bytes(), 2048)
 
 
+def staging(ctx: DeviceContext[]) raises:
+    with assert_raises(contains="length"):
+        _ = HostWindow[.float32](ctx, 0)
+    with assert_raises(contains="length"):
+        _ = HostWindow[.uint64](ctx, Int.max)
+    with assert_raises(contains="length"):
+        _ = HostWindow[.uint8](ctx, -1)
+    for count in [1, 257, 1024, 1025, 8191]:
+        var window = HostWindow[.uint32](ctx, count)
+        var gpu = ctx.enqueue_create_buffer[.uint32](count)
+        assert_equal(len(window), count)
+        var registered = window.registered()
+        var data = window.span()
+        for i in range(count):
+            data[i] = UInt32(i + 73)
+        try:
+            ctx.enqueue_copy(gpu, data.unsafe_ptr())
+            ctx.synchronize()
+            for i in range(count):
+                data[i] = 0
+            ctx.enqueue_copy(data.unsafe_ptr(), gpu)
+        finally:
+            ctx.synchronize()
+        for i in range(count):
+            assert_equal(data[i], UInt32(i + 73))
+        var moved = window^
+        assert_equal(moved.registered(), registered)
+        assert_equal(moved.span()[count - 1], UInt32(count + 72))
+
+
 def main() raises:
     var args = argv()
     var ordinal = Int(args[1]) if len(args) > 1 else 0
     var method = String(args[2]) if len(args) > 2 else String("staged")
     var a = DeviceContext(0)
     var b = DeviceContext(ordinal)
+    staging(a)
     with assert_raises(contains="distinct"):
         _ = DeviceLink[.uint8](a, a, method="staged")
     with assert_raises(contains="window"):

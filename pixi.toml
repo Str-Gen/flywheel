@@ -45,3 +45,7 @@ cmd = "mojo run -I src tests/test_link.mojo"
 description = "Check the typed transfer API in a packaged consumer"
 cmd = "mojo run -I build tests/test_link.mojo"
 depends-on = ["build"]
+
+[tasks.build-allocation]
+description = "Compare first registration and buffer allocation in a fresh process"
+cmd = "mkdir -p build && mojo build -O3 -I src examples/allocation.mojo -o build/allocation"

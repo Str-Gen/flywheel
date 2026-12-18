@@ -244,3 +244,113 @@ and `1 staged` after the task name. The arguments select the second GPU
 ordinal and the transfer policy. Source and package tests exercise byte,
 integer and FP32 payloads, unequal sizes, short final chunks, allocation
 reuse, adjacent views and rejection before mutation.
+
+## Fixed-size host staging
+
+`HostWindow[dtype](ctx, count)` allocates a positive number of elements.
+It owns a private page-aligned mapping and keeps it registered with MAX.
+If registration fails, it asks MAX for a host buffer. `registered()` is
+true for a registered mapping. The fallback can draw from a larger
+runtime pool. Both paths support explicit host-to-device and
+device-to-host transfers.
+
+```mojo
+from flywheel import HostWindow
+from max.gpu.host import DeviceContext
+
+def main() raises:
+    var ctx = DeviceContext()
+    var host = HostWindow[.uint32](ctx, 4099)
+    var gpu = ctx.enqueue_create_buffer[.uint32](len(host))
+    var values = host.span()
+    for i in range(len(values)):
+        values[i] = UInt32(i)
+    try:
+        ctx.enqueue_copy(gpu, values.unsafe_ptr())
+    finally:
+        ctx.synchronize()
+        _ = host^
+```
+
+The span borrows its owner and follows the owner's mutability. Initialize
+all elements before reading them. The pointer escape in a MAX copy puts
+the caller in charge of the asynchronous lifetime. Keep the owner alive,
+then synchronize **every** stream using the address before reusing or
+dropping the window, including on errors. Pass the pointer as a host
+operand only. A device may use a different virtual address for the same
+pages. `DeviceLink` manages these joins internally.
+
+### Fresh-process allocation measurements
+
+```bash
+pixi run --locked build-allocation
+python examples/bench_allocation.py build/allocation.jsonl
+```
+
+Use a new output file. On Linux the driver rotates three fresh processes
+and records GNU time's peak RSS. The first rotation warms up the system.
+Each measured process initializes one context and a device buffer before
+timing its first host allocation. Transfer loops use the same validated
+buffer, with one fence after all copies in each direction. Wall time
+includes process startup, verification and teardown. Unregistered host
+memory can defer first touch beyond the allocation interval.
+
+Medians ± sample SD for seven processes on Linux x86-64, RTX 5090,
+driver 620.85.02, Mojo 1.3.0 and MAX 26.8.0. The 4 KiB test uses
+1,024 copies per direction and the 16 MiB test uses 32. The registered
+trials all used the private mapping. Peak memory covers the whole
+process, including the runtime.
+
+| Size | Method | Allocation ms | Peak MiB | H2D GB/s | D2H GB/s |
+|---|---|---:|---:|---:|---:|
+| 4 KiB | Registered | 0.097 ± 0.005 | 206.62 ± 0.42 | 2.45 ± 0.04 | 2.51 ± 0.17 |
+| 4 KiB | MAX host buffer | 528.99 ± 4.61 | 1516.71 ± 0.46 | 2.48 ± 0.05 | 2.60 ± 0.02 |
+| 4 KiB | Pageable | 0.014 ± 0.001 | 206.54 ± 0.68 | 2.31 ± 0.05 | 0.75 ± 0.01 |
+| 16 MiB | Registered | 4.90 ± 0.30 | 222.22 ± 0.66 | 24.99 ± 0.73 | 28.57 ± 0.06 |
+| 16 MiB | MAX host buffer | 528.54 ± 6.19 | 1516.56 ± 0.65 | 26.04 ± 1.34 | 28.55 ± 0.06 |
+| 16 MiB | Pageable | 0.016 ± 0.001 | 222.46 ± 0.22 | 21.51 ± 0.23 | 13.73 ± 0.16 |
+
+These first-allocation costs depend on the allocator, backend and driver.
+Already warmed processes may reuse an existing pool. Budget for page
+rounding and any runtime allocation in addition to the logical payload.
+
+The same test on one H200 SXM, driver 580.178.04, with the same software
+and repetition counts gave the following results. All requested private
+registrations succeeded.
+
+| Size | Method | Allocation ms | Peak MiB | H2D GB/s | D2H GB/s |
+|---|---|---:|---:|---:|---:|
+| 4 KiB | Registered | 0.111 ± 0.894 | 136.50 ± 0.85 | 1.74 ± 0.06 | 1.91 ± 0.08 |
+| 4 KiB | MAX host buffer | 403.19 ± 5.26 | 1447.25 ± 0.85 | 1.64 ± 0.06 | 1.77 ± 0.08 |
+| 4 KiB | Pageable | 0.018 ± 0.005 | 136.50 ± 0.85 | 1.78 ± 0.12 | 0.48 ± 0.01 |
+| 16 MiB | Registered | 4.50 ± 0.24 | 154.00 ± 0.94 | 55.23 ± 0.08 | 54.57 ± 0.16 |
+| 16 MiB | MAX host buffer | 405.60 ± 14.71 | 1447.25 ± 0.94 | 55.19 ± 0.08 | 54.59 ± 0.14 |
+| 16 MiB | Pageable | 0.020 ± 0.003 | 152.25 ± 0.94 | 17.44 ± 0.27 | 16.50 ± 0.49 |
+
+### Two-device fallback
+
+On this pair of H200s, the staged link exchanged 128 MiB in each direction
+at 50.84 ± 0.08 GB/s combined. Five timed blocks each ran 24 exchanges.
+A single direction sustained 26.89 ± 0.01 GB/s. With four bytes per
+direction an exchange took 21.86 ± 0.01 µs (1,024 exchanges per block).
+NVLink byte counters did not move during these tests.
+
+The full packet processing test used `aeb3d0b` with and without this
+Flywheel change. Both ran the same 100 million mixed header records from
+[the workload matrix](../../bench/traffic.md) on tmpfs with full RustiFlow
+CSV directed to the null device. The sorted output digests also matched
+on a separate materialized run. Use the same input and the command below
+for each executable. Rotate the programs, discarding one warmup each.
+
+```bash
+build/mojopps --backend gpu --threads 64 --io pread --window-mib 24 \
+  --gpu-memory-mib 24576 --gpu-stream-keys 550000 --gpu-tile-mib 1536 \
+  --gpus 2 --gpu-exchange staged --header --stats -f rustiflow \
+  --output csv --export-path /dev/null --length-source wire "$RAM/hundred--1.pcap"
+```
+
+With nine timed runs, median wall time fell from 2.881 ± 0.093 to
+1.826 ± 0.053 s, or 34.71 to 54.76 Mpps. The median exchange phase,
+including staging setup, fell from 0.926 to 0.109 s. The program reported
+3,199,972,416 staged payload bytes. This path copies via pinned host
+memory. Every byte crosses the host link twice.

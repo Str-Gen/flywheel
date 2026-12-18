@@ -1,6 +1,7 @@
 """Completed, typed transfers between a pair of exclusive MAX streams."""
 
-from max.gpu.host import DeviceContext, DeviceBuffer, HostBuffer
+from max.gpu.host import DeviceContext, DeviceBuffer
+from .host import HostWindow
 from std.sys import size_of
 
 
@@ -69,8 +70,8 @@ struct DeviceLink[dtype: DType](Movable):
     var _b: DeviceContext[]
     var _peer: Bool
     var _width: Int
-    var _from_a: Optional[HostBuffer[Self.dtype]]
-    var _from_b: Optional[HostBuffer[Self.dtype]]
+    var _from_a: Optional[HostWindow[Self.dtype]]
+    var _from_b: Optional[HostWindow[Self.dtype]]
 
     def __init__(
         out self,
@@ -146,22 +147,25 @@ struct DeviceLink[dtype: DType](Movable):
     @staticmethod
     def _reserve(
         stream: DeviceContext[],
-        mut pool: Optional[HostBuffer[Self.dtype]],
+        mut pool: Optional[HostWindow[Self.dtype]],
         n: Int,
     ) raises:
         if n and (not pool or len(pool.value()) < n):
-            pool = stream.enqueue_create_host_buffer[Self.dtype](n)
+            # Both streams have completed. Release the old registration
+            # before growing so two windows are never live on one side.
+            pool = None
+            pool = HostWindow[Self.dtype](stream, n)
 
     @staticmethod
     def _down(
         ctx: DeviceContext[],
         src: DeviceBuffer[Self.dtype],
-        stage: HostBuffer[Self.dtype],
+        mut stage: HostWindow[Self.dtype],
         base: Int,
         n: Int,
     ) raises:
         ctx.enqueue_copy(
-            stage.create_sub_buffer[Self.dtype](0, n),
+            stage.span().unsafe_ptr(),
             src.create_sub_buffer[Self.dtype](base, n),
         )
 
@@ -169,13 +173,13 @@ struct DeviceLink[dtype: DType](Movable):
     def _up(
         ctx: DeviceContext[],
         dst: DeviceBuffer[Self.dtype],
-        stage: HostBuffer[Self.dtype],
+        stage: HostWindow[Self.dtype],
         base: Int,
         n: Int,
     ) raises:
         ctx.enqueue_copy(
             dst.create_sub_buffer[Self.dtype](base, n),
-            stage.create_sub_buffer[Self.dtype](0, n),
+            stage.span().unsafe_ptr(),
         )
 
     def exchange(
