@@ -32,3 +32,7 @@ cmd = "mkdir -p build && mojo build -I src examples/throughput.mojo -o build/thr
 description = "Check precompiled consumers with and without an accelerator target"
 cmd = "mojo run --target-accelerator=none -I build tests/test_windows.mojo && mojo run -I build tests/test_windows.mojo"
 depends-on = ["build"]
+
+[tasks.build-feed]
+description = "Build the disjoint accelerator feeding benchmark"
+cmd = "mkdir -p build && mojo build -I src examples/feed.mojo -o build/feed"

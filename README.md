@@ -169,3 +169,22 @@ windows, using the Linux command above on 2026-12-18.
 These are full-read rates for this machine. A parser that skips payload
 pages can favor a different transport. Measure with the intended file size
 and cache state before choosing an explicit mode.
+
+## Feeding multiple accelerators
+
+Use a private file with enough windows to give every device work.
+
+```sh
+pixi run --locked build-feed
+# File, method, MiB per window, readers per device, devices, measured runs
+build/feed /path/to/fixture pread 32 32 1 5
+build/feed /path/to/fixture pread 32 16 2 5
+```
+
+This benchmark splits one file on window boundaries. Each worker owns a
+descriptor, a pair of staging slots, a device context and a byte-sum
+reduction. Trial zero warms each path. The reported rate counts file
+bytes once, using the elapsed time until all device workers have joined.
+Compare the combined checksum with the CPU mmap benchmark and the single
+device result. The test includes file reads, copies and the checksum.
+An attached discrete GPU with pinned slots still reads through host RAM.
