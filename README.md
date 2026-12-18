@@ -110,3 +110,24 @@ Linux direct I/O controls page-cache behavior. With a discrete GPU the data
 still passes through host memory. No storage-to-VRAM peer DMA is assumed.
 The ring code adapts the positioned-read logic in the sibling Mojo
 `io_uring` project. See [NOTICE](NOTICE) and [LICENSE](LICENSE).
+
+## Reproduce the throughput test
+
+From this package directory, use Python 3.9 or newer to generate a temporary
+file in the filesystem of interest. The default 2 GiB plus 983 bytes covers
+a partial final window. The script compares each result with the checksum
+computed while writing and excludes one warm-up per mode.
+
+```sh
+pixi run --locked build-bench
+python examples/bench.py --directory . --io auto mmap pread
+# Linux with io_uring and a filesystem supporting O_DIRECT
+python examples/bench.py --backends gpu --io mmap uring direct pread --evict
+```
+
+The optional second run rotates modes and requests `POSIX_FADV_DONTNEED`
+on this generated file only. This is a cache eviction hint. Its result can
+include cache hits and first-kernel overhead. Throughput includes reading
+every byte, transferring it when needed, and computing the checksum. File
+creation, context setup and registering memory are timed separately by the
+example or performed outside the measurement.
