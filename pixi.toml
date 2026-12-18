@@ -8,9 +8,22 @@ platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 mojo = ">=1.3.0,<1.4"
 max = ">=26.8.0,<26.9"
 
-[tasks]
-build = "mkdir -p build && mojo precompile src/flywheel -o build/flywheel.mojoc"
-test = "mojo run -I src tests/test_windows.mojo"
-test-gpu = "mojo run -I src tests/test_windows.mojo --gpu"
-bench = "mojo run -I src examples/throughput.mojo"
-build-bench = "mkdir -p build && mojo build -I src examples/throughput.mojo -o build/throughput"
+[tasks.build]
+description = "Precompile the Flywheel package"
+cmd = "mkdir -p build && mojo precompile src/flywheel -o build/flywheel.mojoc"
+
+[tasks.test]
+description = "Validate byte ranges, tails, seeks and short reads"
+cmd = "mojo run -I src tests/test_windows.mojo"
+
+[tasks.test-gpu]
+description = "Verify host and accelerator reads byte for byte"
+cmd = "mojo run -I src tests/test_windows.mojo --gpu"
+
+[tasks.bench]
+description = "Read a file and compute a checksum on CPU or GPU"
+cmd = "mojo run -I src examples/throughput.mojo"
+
+[tasks.build-bench]
+description = "Build the checksum benchmark for repeated measurements"
+cmd = "mkdir -p build && mojo build -I src examples/throughput.mojo -o build/throughput"
