@@ -42,6 +42,8 @@ def host(path: String, mode: String) raises:
     while i < src.size:
         src.select(i)
         src.prefetch(i)
+        src.prepare_next()
+        src.prepare_next()
         var span = src.view(i)
         assert_equal(len(span), min(src.size, src.limit + 91) - i)
         check(span, i)
@@ -50,6 +52,7 @@ def host(path: String, mode: String) raises:
     # a record larger than the normal window, then resume sequential reads.
     for pos in [23, 2 * _WIDTH + 11, 77, _WIDTH - 9, _WIDTH, 0]:
         src.select(pos)
+        src.prepare_next()
         check(src.view(pos)[:19], pos)
     src.select(31, minimum=_WIDTH + 977)
     check(src.view(31)[: _WIDTH + 977], 31)
@@ -122,6 +125,7 @@ def gpu(path: String, mode: String, share: Bool) raises:
             buf, dst, UInt32(n), grid_dim=ceildiv(n, threads), block_dim=threads
         )
         ctx.enqueue_copy(host.unsafe_ptr().unsafe_offset(i), dst)
+        src.prepare_next()
         i += n
     src.synchronize()
     check(Span(host)[3:], 3, 0xFF)
@@ -169,6 +173,22 @@ def short_read(path: String, mode: String) raises:
     check(src.view(0), 0)
 
 
+def speculative_eof(path: String) raises:
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method="pread", window_bytes=_WIDTH, readers=3)
+    src.select(0)
+    # Force an error in the idle slot. Until it is selected the caller
+    # can still finish using the current, fully initialized window.
+    write_file(path, _WIDTH + 113)
+    src.prepare_next()
+    check(src.view(0), 0)
+    with assert_raises():
+        src.select(_WIDTH)
+    write_file(path, _SIZE)
+    src.select(_WIDTH)
+    check(src.view(_WIDTH), _WIDTH)
+
+
 def run(path: String) raises:
     var modes: List[String] = ["auto", "mmap", "pread"]
     var with_gpu = False
@@ -193,7 +213,7 @@ def run(path: String) raises:
         var empty = FileWindows(path, method=mode)
         empty.select(0, minimum=0)
         assert_equal(len(empty.view(0)), 0)
-    write_file(path, _SIZE)
+    speculative_eof(path)
     for mode in modes:
         host(path, mode)
         for _ in range(4):

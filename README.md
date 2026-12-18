@@ -59,6 +59,12 @@ releases staged buffers, clears direct I/O if necessary and reattaches the
 device using its default policy. Discard old views before calling it.
 The next `select` can start at any byte offset.
 
+Call `src.prepare_next()` after enqueuing device work and before waiting on
+it to overlap the next positioned read with the current transfer or kernel.
+This is a blocking host call. It uses only the idle staging slot. A seek
+discards unused lookahead, and a failed read is retried when selected.
+Mappings and rings already have separate read-ahead policies.
+
 ## Consume bytes on an accelerator
 
 ```mojo

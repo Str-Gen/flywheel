@@ -70,6 +70,7 @@ struct FileWindows(Movable):
     var _start: Int
     var _end: Int
     var _next: Int
+    var _ready: Int
     var _fallback: Bool
     var _readers: Int
 
@@ -138,6 +139,7 @@ struct FileWindows(Movable):
         self._slot = 0
         self._start = 0
         self._next = -1
+        self._ready = -1
         self._end = size if mapped else 0
         self.limit = self._end
 
@@ -225,6 +227,8 @@ struct FileWindows(Movable):
             return
         # Always finish a speculative read before repurposing its slot.
         var prefetched = self._next
+        var ready = self._ready
+        self._ready = -1
         self._finish()
         self.synchronize()
         if self._device:
@@ -261,7 +265,9 @@ struct FileWindows(Movable):
                 self._finish()
             else:
                 self._slot = self._stride - self._slot
-        if not self._ring:
+        if start == ready:
+            self._slot = self._stride - self._slot
+        elif not self._ring:
             var rc = _read_window(
                 self._fd(),
                 self._storage.address + self._slot,
@@ -276,6 +282,31 @@ struct FileWindows(Movable):
         self.limit = start + min(self.size - start, self._width)
         if self._ring and self.limit < self.size:
             self._submit(self.limit, self._stride - self._slot)
+
+    def prepare_next(mut self):
+        """Read ahead into the idle slot while the current device work runs.
+
+        This call blocks on positioned reads. It has no effect on a mapping
+        or an active ring. A failed speculative read is retried on demand.
+        """
+        if (
+            self.method != "pread"
+            or self._spill
+            or not self.limit
+            or self.limit >= self.size
+            or self._ready == self.limit
+        ):
+            return
+        # The previous select fenced the old slot before switching. Only
+        # the current slot can still be borrowed by an accelerator.
+        var rc = _read_window(
+            self._fd(),
+            self._storage.address + (self._stride - self._slot),
+            self.limit,
+            self._count(self.limit),
+            self._readers,
+        )
+        self._ready = self.limit if not rc else -1
 
     def view(self, offset: Int) raises -> ImmSpan[UInt8, origin_of(self)]:
         """Borrow initialized bytes through the lookahead or EOF."""
@@ -315,6 +346,7 @@ struct FileWindows(Movable):
         self._ring = None
         self._spill = None
         self._storage = region^
+        self._ready = -1
         self._slot = 0
         self._start = 0
         self._end = self.size
