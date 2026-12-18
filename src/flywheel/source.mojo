@@ -459,6 +459,7 @@ struct FileWindows(Movable):
                 var data = self.enqueue(pos, count)
                 consumer.consume(ctx, pos, data)
                 pos += count
+                self.prepare_next()
         finally:
             self.synchronize()
 

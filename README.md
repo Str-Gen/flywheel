@@ -66,7 +66,10 @@ Call `src.prepare_next()` after enqueuing device work and before waiting on
 it to overlap the next positioned read with the current transfer or kernel.
 This is a blocking host call. It uses only the idle staging slot. A seek
 discards unused lookahead, and a failed read is retried when selected.
-Mappings and rings already have separate read-ahead policies.
+Mappings and rings already have separate read-ahead policies. The
+`stream` loop calls `prepare_next` after the consumer queues each window.
+It drains the attached stream before returning, including when a consumer
+raises. Keep any asynchronous copy destination alive until then.
 
 ## Consume bytes on an accelerator
 

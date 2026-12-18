@@ -1,8 +1,8 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
-from flywheel import FileWindows
+from flywheel import DeviceConsumer, FileWindows
 from max.gpu import WARP_SIZE, global_idx
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv
 from max.gpu.host.info import try_default_accelerator_succeeds
 from std.sys import argv
@@ -107,12 +107,45 @@ def invert(
         dst.unsafe_offset(i)[] = src.unsafe_offset(i)[] ^ 0xFF
 
 
+struct Collect(DeviceConsumer):
+    """Keep host destinations alive across queued copies, even on failure."""
+
+    var bytes: List[UInt8]
+    var received: Int
+    var stop: Bool
+
+    def __init__(out self, n: Int):
+        self.bytes = List[UInt8](length=n, fill=0)
+        self.received = 0
+        self.stop = True
+
+    def consume(
+        mut self, ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises:
+        assert_equal(offset, self.received)
+        assert_equal(len(data), min(_WIDTH, len(self.bytes) - offset))
+        ctx.enqueue_copy(self.bytes.unsafe_ptr().unsafe_offset(offset), data)
+        self.received += len(data)
+        if self.stop and offset:
+            raise Error("Consumer stopped")
+
+
 def gpu(path: String, mode: String, share: Bool) raises:
     var ctx = DeviceContext()
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.attach(ctx, share=share)
     if share:
         assert_equal(src.transfer_kind(), "shared")
+    var sink = Collect(src.size)
+    with assert_raises(contains="Consumer stopped"):
+        src.stream(sink)
+    assert_equal(sink.received, 2 * _WIDTH)
+    check(Span(sink.bytes)[: sink.received], 0)
+    sink.received = 0
+    sink.stop = False
+    src.stream(sink)
+    assert_equal(sink.received, src.size)
+    check(Span(sink.bytes), 0)
     var host = List[UInt8](length=src.size, fill=0)
     var i = 3
     while i < src.size:
