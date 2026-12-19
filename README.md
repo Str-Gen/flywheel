@@ -21,6 +21,14 @@ here can be moved out of the parent project together. CPU consumers can
 build with `--target-accelerator=none`. The accelerator binding checks the
 MAX target table before instantiating a GPU context.
 
+## Stream selected ranges from Linux
+
+The [optional positioned feed](integrations/positioned/README.md) connects
+`io_uring.PositionedReader` to Flywheel on Linux x86-64. It fills caller-owned
+`HostWindow` slots and delivers the requested ranges in order. A slot can
+be refilled as soon as its upload completes. The file stays open and its
+cursor stays in place. The normal Flywheel package has no new dependency.
+
 ## Read windows on a CPU
 
 ```mojo
