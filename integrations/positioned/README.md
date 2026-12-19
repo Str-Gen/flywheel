@@ -96,3 +96,38 @@ checksum kernels, the final fence and a scalar readback. It excludes
 context setup, slot creation, range construction and the untimed allocation
 and zeroing of the checksum. Trial zero warms each process. Use independent
 fresh processes to estimate variability.
+
+### One-reader H200 measurements
+
+This compares **buffering** on one Xeon Platinum 8480C host with one H200.
+The input was a stable 686,293,224-byte tmpfs file. The allocation denied
+ring setup. Every worker reported `pread` and every host slot registered
+with MAX. These are memory-backed file reads with a single reader. They
+include the upload and checksum. They cannot establish disk throughput,
+ring speed or a direct storage-to-device path.
+
+The table reports decimal GB/s, median ± sample SD across seven fresh
+processes per configuration. Within each process use the median of trials
+1–3. One additional process per setting warmed the system. Shuffle all
+18 settings within each round. The driver used seed 1376. All 144 processes
+returned 4,123,146,633 on every pass, including the first pass, matching
+an independent byte sum. The file SHA-256 was
+`32ecb4dea1f5f39c7cb4082b1a52fbd4baa93e6ed8016ed47588870c06a490ec`.
+
+| Order | Request | Slot size | One slot | Two slots | Three slots |
+|---|---:|---:|---:|---:|---:|
+| Sequential | 4 KiB | 128 KiB | 3.00 ± 0.21 | 3.57 ± 0.31 | 3.05 ± 0.26 |
+| Alternating halves | 4 KiB | 128 KiB | 3.03 ± 0.21 | 3.52 ± 0.28 | 3.50 ± 0.28 |
+| Sequential | 64 KiB | 2 MiB | 4.47 ± 0.48 | 3.87 ± 0.55 | 4.82 ± 0.50 |
+| Alternating halves | 64 KiB | 2 MiB | 4.42 ± 0.43 | 3.83 ± 0.55 | 4.83 ± 0.50 |
+| Sequential | 1 MiB | 24 MiB | 4.62 ± 0.48 | 4.99 ± 0.46 | 4.91 ± 0.05 |
+| Alternating halves | 1 MiB | 24 MiB | 4.62 ± 0.37 | 5.00 ± 0.45 | 4.91 ± 0.06 |
+
+The preferred depth depends on the request. With 1 MiB sequential reads
+the third slot reduced variability. It raised median process peak RSS from
+187.25 to 210.00 MiB and setup time from 18.48 to 25.44 ms, with little
+change in median throughput. For 64 KiB reads even the direction of the
+change from one to two slots reversed. Keep depth configurable. The
+source and package tests also exercised actual ring reads on a separate
+Linux host and checked the full logical byte order there and on the
+fallback path.
