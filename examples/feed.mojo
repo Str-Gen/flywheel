@@ -26,12 +26,19 @@ struct Range(Movable):
         readers: Int,
         index: Int,
         devices: Int,
+        lookahead: Int,
+        share: Bool,
+        first_device: Int,
     ) raises:
-        self.ctx = DeviceContext(index)
+        self.ctx = DeviceContext(first_device + index)
         self.file = FileWindows(
-            path, method=method, window_bytes=width, readers=readers
+            path,
+            method=method,
+            window_bytes=width,
+            readers=readers,
+            lookahead=lookahead,
         )
-        self.file.attach(self.ctx)
+        self.file.attach(self.ctx, share=share)
         var windows = ceildiv(self.file.size, width)
         self.first = (index * windows // devices) * width
         self.stop = min(
@@ -54,30 +61,66 @@ struct Range(Movable):
                 pos += n
                 if pos < self.stop:
                     self.file.prepare_next()
-        finally:
-            self.file.synchronize()
+        except err:
+            try:
+                self.file.synchronize()
+            except:
+                pass
+            raise err^
+        self.file.synchronize()
         self.value = sink.read(self.ctx)
         self.seconds = perf_counter() - start
 
 
 def main() raises:
     var args = argv()
-    if len(args) != 7:
+    if len(args) != 7 and len(args) != 10:
         raise Error(
             "feed FILE METHOD WINDOW_MiB READERS_PER_DEVICE DEVICES RUNS"
+            " [LOOKAHEAD_BYTES auto|pinned|shared FIRST_DEVICE]"
         )
     var width = Int(args[3])
     var readers = Int(args[4])
     var devices = Int(args[5])
     var runs = Int(args[6])
-    if width < 1 or width > 1024 or runs < 1 or devices < 1 or devices > 256:
+    var ahead = 0
+    var first_device = 0
+    var transfer: StaticString = "auto"
+    if len(args) == 10:
+        ahead = Int(args[7])
+        transfer = args[8]
+        first_device = Int(args[9])
+        if transfer != "auto" and transfer != "pinned" and transfer != "shared":
+            raise Error("Choose auto, pinned or shared transfers")
+    if (
+        width < 1
+        or width > 1024
+        or runs < 0
+        or runs == Int.max
+        or devices < 1
+        or devices > 256
+        or first_device < 0
+        or first_device > Int.max - devices
+    ):
         raise Error("Invalid window, device or repetition count")
     if args[2] == "mmap":
         raise Error("Use a bounded staging method")
     var setup = perf_counter()
     var jobs = List[Range](capacity=devices)
     for i in range(devices):
-        jobs.append(Range(args[1], args[2], width << 20, readers, i, devices))
+        jobs.append(
+            Range(
+                args[1],
+                args[2],
+                width << 20,
+                readers,
+                i,
+                devices,
+                ahead,
+                transfer == "shared",
+                first_device,
+            )
+        )
     var size = jobs[0].file.size
     for i in range(len(jobs)):
         ref job = jobs[i]
@@ -87,18 +130,30 @@ def main() raises:
             or job.file.method == "mmap"
         ):
             raise Error("Need at least one staged window per device")
-    print(
-        "setup",
-        perf_counter() - setup,
-        "bytes",
-        size,
-        "devices",
-        devices,
-        "method",
-        jobs[0].file.method,
-        "transfer",
-        jobs[0].file.transfer_kind(),
-    )
+        if (
+            job.file.method != jobs[0].file.method
+            or job.file.transfer_kind() != jobs[0].file.transfer_kind()
+        ):
+            raise Error("Devices selected different transfer paths")
+        if transfer != "auto" and job.file.transfer_kind() != transfer:
+            raise Error("Requested transfer path unavailable")
+    if runs:
+        print(
+            "setup",
+            perf_counter() - setup,
+            "bytes",
+            size,
+            "devices",
+            devices,
+            "method",
+            jobs[0].file.method,
+            "transfer",
+            jobs[0].file.transfer_kind(),
+            "first_device",
+            first_device,
+            "lookahead",
+            ahead,
+        )
     var expected: UInt32 = 0
     var tasks = jobs.unsafe_ptr()
 
@@ -126,6 +181,18 @@ def main() raises:
         if trial and checksum != expected:
             raise Error("Checksum changed during repeated reads")
         expected = checksum
+        if not runs:
+            print(
+                "verified",
+                size,
+                "checksum",
+                checksum,
+                "method",
+                jobs[0].file.method,
+                "transfer",
+                jobs[0].file.transfer_kind(),
+            )
+            break
         print(
             "trial",
             trial,
@@ -137,5 +204,9 @@ def main() raises:
             slowest,
             "checksum",
             checksum,
+            "first_s",
+            jobs[0].seconds,
+            "last_s",
+            jobs[devices - 1].seconds,
         )
     _ = jobs^

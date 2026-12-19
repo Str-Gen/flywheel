@@ -49,3 +49,8 @@ depends-on = ["build"]
 [tasks.build-allocation]
 description = "Compare first registration and buffer allocation in a fresh process"
 cmd = "mkdir -p build && mojo build -O3 -I src examples/allocation.mojo -o build/allocation"
+
+[tasks.test-feed]
+description = "Verify split boundaries and lookahead without timing"
+cmd = "python tests/check_feed.py"
+depends-on = ["build-feed"]

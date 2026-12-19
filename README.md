@@ -190,6 +190,10 @@ pixi run --locked build-feed
 # File, method, MiB per window, readers per device, devices, measured runs
 build/feed /path/to/fixture pread 32 32 1 5
 build/feed /path/to/fixture pread 32 16 2 5
+# Optional trailing arguments select lookahead bytes, transfer, first device.
+build/feed /path/to/fixture pread 24 64 1 3 262168 pinned 1
+build/feed /path/to/fixture pread 24 32 2 3 262168 pinned 0
+pixi run --locked test-feed --devices 2 --require pinned shared
 ```
 
 This benchmark splits one file on window boundaries. Each worker owns a
@@ -199,6 +203,15 @@ bytes once, using the elapsed time until all device workers have joined.
 Compare the combined checksum with the CPU mmap benchmark and the single
 device result. The test includes file reads, copies and the checksum.
 An attached discrete GPU with pinned slots still reads through host RAM.
+
+The optional transfer argument accepts `auto`, `pinned` or `shared`.
+An explicit path must work on every selected device. Lookahead bytes
+increase the read and, for pinned copies, upload volume. They never
+enter the checksum twice. `first_s` and `last_s` measure the workers
+assigned to the first and last device. Use zero runs to verify one
+complete read without reporting timings. Omit `--require` in the test
+to allow the platform default. The [window study](../../bench/results/windows.md)
+compares read scheduling, allocation and complete file processing.
 
 ## Moving buffers between two GPUs
 
