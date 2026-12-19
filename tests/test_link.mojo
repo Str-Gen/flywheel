@@ -154,6 +154,40 @@ def patterned(a: DeviceContext[], b: DeviceContext[], method: String) raises:
             assert_equal(link.staged_bytes(), 2048)
 
 
+def external_aliases(a: DeviceContext[], b: DeviceContext[]) raises:
+    # Same-device contexts can wrap overlapping ranges of one allocation
+    # with different stream identities. Keep the true owner alive throughout.
+    var link = DeviceLink[.uint32](a, b, method="staged")
+    var x = a.enqueue_create_buffer[.uint32](40)
+    var y = b.enqueue_create_buffer[.uint32](12)
+    var z = a.enqueue_create_buffer[.uint32](12)
+    x.enqueue_fill(101)
+    y.enqueue_fill(102)
+    z.enqueue_fill(103)
+    a.synchronize()
+    b.synchronize()
+    var from_a = x.create_sub_buffer[.uint32](0, 12)
+    var overlap = DeviceBuffer[.uint32](
+        b, x.unsafe_ptr().unsafe_offset(3), 12, owning=False
+    )
+    with assert_raises(contains="disjoint"):
+        link.send(from_a, overlap)
+    with assert_raises(contains="disjoint"):
+        link.send(overlap, from_a)
+    with assert_raises(contains="disjoint"):
+        link.exchange(z, y, from_a, overlap)
+    assert_equal(link.staged_bytes(), 0)
+    var adjacent = DeviceBuffer[.uint32](
+        b, x.unsafe_ptr().unsafe_offset(12), 12, owning=False
+    )
+    link.exchange(z, y, from_a, adjacent)
+    with x.map_to_host() as values:
+        for i in range(len(x)):
+            assert_equal(
+                Int(values[i]), 102 if i < 12 else 103 if i < 24 else 101
+            )
+
+
 def staging(ctx: DeviceContext[]) raises:
     with assert_raises(contains="length"):
         _ = HostWindow[.float32](ctx, 0)
@@ -199,6 +233,7 @@ def main() raises:
     with assert_raises(contains="Choose"):
         _ = DeviceLink[.uint32](a, b, method="unknown")
     if ordinal == 0:
+        external_aliases(a, b)
         with assert_raises(contains="Same-device"):
             _ = DeviceLink[.uint8](a, b, method="peer")
     exercise[.uint8](a, b, method)

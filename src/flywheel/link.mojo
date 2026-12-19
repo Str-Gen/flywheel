@@ -88,6 +88,7 @@ struct DeviceLink[dtype: DType](Movable):
     var _a: DeviceContext[]
     var _b: DeviceContext[]
     var _peer: Bool
+    var _same_device: Bool
     var _width: Int
     var _from_a: Optional[HostWindow[Self.dtype]]
     var _from_b: Optional[HostWindow[Self.dtype]]
@@ -108,6 +109,7 @@ struct DeviceLink[dtype: DType](Movable):
             raise Error("The staging window must hold at least one element")
         self._width = window_bytes // item
         self._peer = _peer(a, b, method)
+        self._same_device = not self._peer and a.device().id == b.device().id
         self._a = a.copy()
         self._b = b.copy()
         self._from_a = None
@@ -121,6 +123,7 @@ struct DeviceLink[dtype: DType](Movable):
         """
         self._width = other._width
         self._peer = other._peer
+        self._same_device = other._same_device
         self._a = other._a.copy()
         self._b = other._b.copy()
         self._from_a = None
@@ -221,7 +224,20 @@ struct DeviceLink[dtype: DType](Movable):
             raise Error(
                 "Each direction needs equal source and destination lengths"
             )
-        if _overlap(send_a, receive_a) or _overlap(send_b, receive_b):
+        # On one physical device, non-owning buffers can expose the
+        # same allocation through both streams. Only sources may overlap.
+        if (
+            _overlap(send_a, receive_a)
+            or _overlap(send_b, receive_b)
+            or (
+                self._same_device
+                and (
+                    _overlap(send_a, receive_b)
+                    or _overlap(send_b, receive_a)
+                    or _overlap(receive_a, receive_b)
+                )
+            )
+        ):
             raise Error("Sending and receiving ranges must be disjoint")
         _wait(self._a, self._b)
         var failure: Optional[Error] = None
