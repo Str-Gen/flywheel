@@ -49,11 +49,30 @@ def _overlap[dt: DType](a: DeviceBuffer[dt], b: DeviceBuffer[dt]) -> Bool:
     return (x - y) // width < UInt(len(b))
 
 
-def _wait(a: DeviceContext[], b: DeviceContext[]) raises:
-    try:
-        a.synchronize()
-    finally:
-        b.synchronize()
+def _join[
+    F: def(Int) raises -> None
+](fence: F, count: Int, var failure: Optional[Error] = None) raises:
+    """Drain every stream, preserving the first enqueue or completion error."""
+    for i in range(count):
+        try:
+            fence(i)
+        except e:
+            if not failure:
+                failure = e^
+    if failure:
+        raise failure.take()
+
+
+def _wait(
+    a: DeviceContext[], b: DeviceContext[], var failure: Optional[Error] = None
+) raises:
+    def complete(i: Int) raises {imm}:
+        if i:
+            b.synchronize()
+        else:
+            a.synchronize()
+
+    _join(complete, 2, failure^)
 
 
 struct DeviceLink[dtype: DType](Movable):
@@ -205,6 +224,7 @@ struct DeviceLink[dtype: DType](Movable):
         if _overlap(send_a, receive_a) or _overlap(send_b, receive_b):
             raise Error("Sending and receiving ranges must be disjoint")
         _wait(self._a, self._b)
+        var failure: Optional[Error] = None
         if self._peer:
             # DMA only. Neither device executes a kernel on a remote pointer.
             try:
@@ -212,8 +232,9 @@ struct DeviceLink[dtype: DType](Movable):
                     self._b.enqueue_copy_no_cross_stream_sync(receive_b, send_a)
                 if len(send_b):
                     self._a.enqueue_copy_no_cross_stream_sync(receive_a, send_b)
-            finally:
-                _wait(self._a, self._b)
+            except e:
+                failure = e^
+            _wait(self._a, self._b, failure^)
             return
         Self._reserve(self._a, self._from_a, min(len(send_a), self._width))
         Self._reserve(self._b, self._from_b, min(len(send_b), self._width))
@@ -234,5 +255,6 @@ struct DeviceLink[dtype: DType](Movable):
                 # covers exceptions between launches.
                 if max(len(send_a), len(send_b)) - i > self._width:
                     _wait(self._a, self._b)
-        finally:
-            _wait(self._a, self._b)
+        except e:
+            failure = e^
+        _wait(self._a, self._b, failure^)

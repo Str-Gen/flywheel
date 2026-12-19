@@ -234,7 +234,9 @@ def main() raises:
   tests. Every receive range must be disjoint from all other ranges,
   including through external aliases. The link rejects detectable overlaps
   and wrong owners before starting either copy. A runtime transfer failure
-  can leave partial data in a destination.
+  can leave partial data in a destination. The link still attempts every
+  stream fence. It returns the first enqueue error or, if all submissions
+  succeeded, the first completion error.
 - `auto` chooses MAX device copies when both peers report access and uses
   pinned host memory otherwise. `peer` requires bidirectional capability.
   `uses_peer()` identifies the selected policy. Measure link counters

@@ -4,6 +4,36 @@ from std.sys import argv, size_of
 from std.testing import assert_true, assert_equal, assert_raises
 from max.gpu.host import DeviceContext, DeviceBuffer
 from flywheel import DeviceLink, HostWindow
+from flywheel.link import _join
+
+
+def check_join() raises:
+    # Exercise every nonempty subset of failed completions and the clean
+    # path. A preceding enqueue error always wins over a later fence error.
+    for count in [2, 4]:
+        for mask in range(1 << count):
+            for enqueue in [False, True]:
+                var visits = List[Int]()
+                var failure: Optional[Error] = None
+                if enqueue:
+                    failure = Error("enqueue")
+
+                def fence(i: Int) raises {mut visits, imm}:
+                    visits.append(i)
+                    if mask & (1 << i):
+                        raise Error(String("fence ", i))
+
+                var error = String()
+                try:
+                    _join(fence, count, failure^)
+                except e:
+                    error = String(e)
+                assert_equal(visits, [i for i in range(count)])
+                var expected = String("enqueue" if enqueue else "")
+                for i in range(count):
+                    if not expected and mask & (1 << i):
+                        expected = String("fence ", i)
+                assert_equal(error, expected)
 
 
 def check[dt: DType](buf: DeviceBuffer[dt], n: Int, expected: Int) raises:
@@ -155,6 +185,7 @@ def staging(ctx: DeviceContext[]) raises:
 
 
 def main() raises:
+    check_join()
     var args = argv()
     var ordinal = Int(args[1]) if len(args) > 1 else 0
     var method = String(args[2]) if len(args) > 2 else String("staged")

@@ -460,8 +460,15 @@ struct FileWindows(Movable):
                 consumer.consume(ctx, pos, data)
                 pos += count
                 self.prepare_next()
-        finally:
-            self.synchronize()
+        except e:
+            # Preserve the read or consumer error. A failed fence leaves
+            # the binding pending for the next selection or destruction.
+            try:
+                self.synchronize()
+            except:
+                pass
+            raise e^
+        self.synchronize()
 
     def __deinit__(deinit self):
         # Drop in this order even when a consumer throws or stops early.
