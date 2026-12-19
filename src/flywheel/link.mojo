@@ -394,12 +394,17 @@ struct DeviceLink[dtype: DType](Movable):
                     self._allow_overlap = False
             if self._pipeline:
                 ref pair = self._pipeline.value()
-                # Aim for at least two passes through the slots. Never
-                # enlarge the registered window, even for one-way sends.
+                # Scheduling an additional chunk adds two event waits.
+                # Use fewer chunks for short messages, still allowing all
+                # three slots to fit within the registered window.
+                comptime half = (_CHUNK_BYTES // item) // 2
+                var target = min(
+                    2 * _SLOTS, max(_SLOTS, 1 + (stop - 1) // half)
+                )
                 var chunk = min(
                     self._width // _SLOTS,
                     _CHUNK_BYTES // item,
-                    1 + (stop - 1) // (2 * _SLOTS),
+                    1 + (stop - 1) // target,
                 )
                 var steps = 1 + (stop - 1) // chunk
                 try:

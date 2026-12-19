@@ -262,7 +262,10 @@ def main() raises:
   contexts and starts with empty staging buffers.
 - With at least 2 MiB in the window and in the larger message, the link
   tries to create an upload stream per device. Three slots share the same
-  window. A download must finish before the corresponding upload starts.
+  window. The link targets three to six chunks, one per MiB rounded
+  up within that range. A chunk cannot exceed 2 MiB or one third of
+  the window, so a transfer can take more steps. A download must finish
+  before the corresponding upload starts.
   The upload must finish before that slot can be overwritten. Per-slot MAX
   events allow other slots to progress. A call still drains all four streams.
   Set `overlap=False` for two streams and a single slot. The link also uses
@@ -388,6 +391,41 @@ probe to compare the strategies in one build. Chunks are capped at 2 MiB.
 Forcing this strategy at 1 MiB per direction lowered duplex throughput to
 20.91 GB/s in an earlier sweep. With the size check, the two builds gave
 33.51 ± 0.31 and 33.49 ± 0.02 GB/s at 1 MiB. Both used one slot.
+
+A separate large-size check ran two copies of 1 GiB per block with
+a 16 MiB window. Over seven measured blocks, the single slot and
+three slots delivered 26.80 ± 0.02 and 51.18 ± 0.01 GB/s one way,
+51.20 ± 0.06 and 90.50 ± 0.04 GB/s duplex. These rates count useful
+payload. The host sees a download and an upload for each byte.
+
+### Short transfers
+
+The original three-slot implementation targeted at least six chunks.
+Every extra chunk requires two event waits when its slot cycles. A
+second sweep compared it with the current adaptive count. Both used
+the same H200 pair, 16 MiB windows and the same checked UInt32 probe.
+These are medians ± sample SD in GB/s over seven blocks after one warmup.
+Duplex counts the sum of payloads. Single-send uses device 0 as source.
+
+| MiB each way | Copies | Six, send | Adaptive, send | Six, duplex | Adaptive, duplex |
+|---:|---:|---:|---:|---:|---:|
+| 2 | 104 | 25.19 ± 0.04 | 26.44 ± 0.03 | 38.60 ± 0.34 | 47.94 ± 0.05 |
+| 2.5 | 96 | 28.30 ± 0.04 | 28.40 ± 0.04 | 45.42 ± 0.43 | 51.93 ± 0.51 |
+| 3 | 80 | 30.81 ± 0.05 | 29.80 ± 0.04 | 51.48 ± 1.51 | 54.94 ± 0.60 |
+| 4 | 72 | 33.58 ± 0.04 | 33.16 ± 0.03 | 58.68 ± 0.04 | 60.14 ± 0.66 |
+| 16 | 36 | 43.49 ± 0.07 | 43.55 ± 0.03 | 79.51 ± 0.09 | 79.54 ± 0.12 |
+
+Some single sends slowed down. The main gain was in duplex transfer
+near the 2 MiB threshold, where the one-slot control delivered
+41.81 ± 0.06 GB/s. At 1 MiB a prototype with an earlier threshold
+helped a single send but transfer direction and launch overhead mattered.
+The default still avoids creating extra streams below 2 MiB.
+
+From the repository root, follow the [probe build](../../bench/hardware.md)
+and run `build/duplex link-overlap 524288 104 16 1 7`. Repeat with
+`link-serial` for one slot. Use `a692c37` for the six-chunk control.
+See [consumer measurements](../../bench/results/windows.md#short-duplex-transfers)
+for the effect on training and packet processing.
 
 ### Earlier registration measurements
 
