@@ -154,6 +154,16 @@ def patterned(a: DeviceContext[], b: DeviceContext[], method: String) raises:
             assert_equal(link.staged_bytes(), 2048)
 
 
+def check_range(
+    buf: DeviceBuffer[.uint32], data: List[UInt32], count: Int
+) raises:
+    with buf.map_to_host() as result:
+        for i in range(len(buf)):
+            var expected = data[i + 2] if 1 <= i <= count else UInt32.max
+            if result[i] != expected:
+                raise Error(String("Wrong staged word at ", i))
+
+
 def external_aliases(a: DeviceContext[], b: DeviceContext[]) raises:
     # Same-device contexts can wrap overlapping ranges of one allocation
     # with different stream identities. Keep the true owner alive throughout.
@@ -186,6 +196,80 @@ def external_aliases(a: DeviceContext[], b: DeviceContext[]) raises:
             assert_equal(
                 Int(values[i]), 102 if i < 12 else 103 if i < 24 else 101
             )
+
+
+def large(
+    a: DeviceContext[],
+    b: DeviceContext[],
+    method: String,
+    overlap: Bool,
+    require: Bool,
+) raises:
+    # Deliberately leave both an incomplete element and an incomplete
+    # last slot in the budget. The short side sometimes fits in one slot.
+    comptime width = (2 << 20) + 11
+    comptime room = width // 4
+    comptime n = 3 * room + 37
+    var x = a.enqueue_create_buffer[.uint32](n + 4)
+    var y = b.enqueue_create_buffer[.uint32](n + 4)
+    var u = a.enqueue_create_buffer[.uint32](n + 2)
+    var v = b.enqueue_create_buffer[.uint32](n + 2)
+    var host_x = List[UInt32](unsafe_uninit_length=n + 4)
+    var host_y = List[UInt32](unsafe_uninit_length=n + 4)
+    var link = DeviceLink[.uint32](
+        a, b, method=method, window_bytes=width, overlap=overlap
+    )
+    assert_equal(link.staging_slots(), 0)
+    var retained_a = 0
+    var retained_b = 0
+    var rep = 0
+    for p in [
+        ((2 << 18) - 1, 0),
+        (0, 2 << 18),
+        (n, 0),
+        (33, n),
+        (n, room // 3 + 11),
+        (0, n),
+        (n - 1, n - 7),
+        (3, 1),
+    ]:
+        var (na, nb) = p
+        for i in range(n + 4):
+            host_x[i] = UInt32(11 * i + rep)
+            host_y[i] = UInt32(89325 + 23 * i + rep)
+        u.enqueue_fill(UInt32.max)
+        v.enqueue_fill(UInt32.max)
+        try:
+            a.enqueue_copy(x, host_x.unsafe_ptr())
+            b.enqueue_copy(y, host_y.unsafe_ptr())
+            link.exchange(
+                x.create_sub_buffer[.uint32](3, na),
+                y.create_sub_buffer[.uint32](3, nb),
+                u.create_sub_buffer[.uint32](1, nb),
+                v.create_sub_buffer[.uint32](1, na),
+            )
+        finally:
+            try:
+                a.synchronize()
+            finally:
+                b.synchronize()
+        check_range(u, host_y, nb)
+        check_range(v, host_x, na)
+        rep += 1
+        retained_a = max(retained_a, min(room, na))
+        retained_b = max(retained_b, min(room, nb))
+        if link.uses_peer():
+            assert_equal(link.staging_slots(), 0)
+            assert_equal(link.staged_bytes(), 0)
+        else:
+            assert_equal(link.staged_bytes(), 4 * (retained_a + retained_b))
+            if not overlap or rep == 1:
+                assert_equal(link.staging_slots(), 1)
+            elif require:
+                assert_true(link.staging_slots() > 1)
+    var fresh = DeviceLink[.uint32](link)
+    assert_equal(fresh.staging_slots(), 0)
+    print("Staging slots", link.staging_slots(), "overlap requested", overlap)
 
 
 def staging(ctx: DeviceContext[]) raises:
@@ -240,4 +324,10 @@ def main() raises:
     exercise[.float32](a, b, method)
     exercise[.uint64](a, b, method)
     patterned(a, b, method)
+    var require = len(args) > 3 and args[3] == "--require-overlap"
+    if require:
+        assert_equal(method, String("staged"))
+    large(a, b, method, True, require)
+    if method == "staged":
+        large(a, b, method, False, False)
     print("Transfer tests passed", ordinal, method)

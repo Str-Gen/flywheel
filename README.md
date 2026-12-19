@@ -260,13 +260,28 @@ def main() raises:
   capacity. A one-way call uses one window. Both directions can progress
   together during a two-way call. `DeviceLink[dtype](link)` shares the two
   contexts and starts with empty staging buffers.
+- With at least 2 MiB in the window and in the larger message, the link
+  tries to create an upload stream per device. Three slots share the same
+  window. A download must finish before the corresponding upload starts.
+  The upload must finish before that slot can be overwritten. Per-slot MAX
+  events allow other slots to progress. A call still drains all four streams.
+  Set `overlap=False` for two streams and a single slot. The link also uses
+  this path if the additional streams or events cannot be created. A failed
+  transfer is never retried automatically.
+- `staging_slots()` reports retained capacity per active direction. Zero
+  means no staging memory, one means ordinary staging and three means
+  large messages can overlap. A subsequent small message uses a single
+  slot and leaves the extra resources available. Reuse the link across
+  calls with the same contexts to amortize registration.
 
 Run `pixi run --locked test-link` and `pixi run --locked test-link-package`
 on a single GPU. On a two-device system also run both tasks with `1 peer`
 and `1 staged` after the task name. The arguments select the second GPU
 ordinal and the transfer policy. Source and package tests exercise byte,
 integer and FP32 payloads, unequal sizes, short final chunks, allocation
-reuse, adjacent views and rejection before mutation.
+reuse, adjacent views and rejection before mutation. Append
+`--require-overlap` after `0 staged` or `1 staged` to require the
+multi-slot path. Both tests also exercise `overlap=False`.
 
 ## Fixed-size host staging
 
@@ -351,6 +366,30 @@ registrations succeeded.
 | 16 MiB | Pageable | 0.020 ± 0.003 | 152.25 ± 0.94 | 17.44 ± 0.27 | 16.50 ± 0.49 |
 
 ### Two-device fallback
+
+The [duplex probe](../../bench/hardware.md) compared a single slot with
+three slots on the same pair of H200s. These are medians and sample SDs
+in decimal GB/s across seven blocks after one warmup. Each block checks
+every destination word. The duplex columns count both directions once,
+even though staging moves every transferred byte twice. The single-send
+columns measure GPU 0 to GPU 1.
+
+| Bytes each way | Window MiB | Copies | Single slot, send | Three slots, send | Single slot, duplex | Three slots, duplex |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,194,316 | 16 | 80 | 24.26 ± 0.02 | 33.59 ± 0.04 | 47.48 ± 0.07 | 58.83 ± 0.06 |
+| 8,388,660 | 4 | 36 | 23.42 ± 0.02 | 38.34 ± 0.06 | 45.44 ± 0.03 | 68.17 ± 0.12 |
+| 16,777,216 | 16 | 32 | 26.69 ± 0.03 | 43.73 ± 0.04 | 50.79 ± 0.13 | 79.50 ± 0.04 |
+| 67,108,864 | 32 | 12 | 27.17 ± 0.03 | 48.97 ± 0.29 | 51.41 ± 0.13 | 87.53 ± 0.37 |
+| 134,217,728 | 16 | 12 | 26.74 ± 0.05 | 50.23 ± 0.16 | 50.90 ± 0.04 | 86.56 ± 0.20 |
+
+These runs used the serial implementation at `d2b2a29` and the initial
+three-slot implementation. Select `link-serial` and `link-overlap` in the
+probe to compare the strategies in one build. Chunks are capped at 2 MiB.
+Forcing this strategy at 1 MiB per direction lowered duplex throughput to
+20.91 GB/s in an earlier sweep. With the size check, the two builds gave
+33.51 ± 0.31 and 33.49 ± 0.02 GB/s at 1 MiB. Both used one slot.
+
+### Earlier registration measurements
 
 On this pair of H200s, the staged link exchanged 128 MiB in each direction
 at 50.84 ± 0.08 GB/s combined. Five timed blocks each ran 24 exchanges.

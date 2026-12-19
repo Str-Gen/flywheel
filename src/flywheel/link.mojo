@@ -1,6 +1,6 @@
 """Completed, typed transfers between a pair of exclusive MAX streams."""
 
-from max.gpu.host import DeviceContext, DeviceBuffer
+from max.gpu.host import DeviceContext, DeviceBuffer, DeviceEvent
 from .host import HostWindow
 from std.sys import size_of
 
@@ -75,6 +75,108 @@ def _wait(
     _join(complete, 2, failure^)
 
 
+comptime _SLOTS = 3
+comptime _CHUNK_BYTES = 2 << 20
+comptime _MIN_BYTES = 2 << 20
+
+
+struct _Slot(Movable):
+    # The host waits on just the slot it needs. Each event is recorded
+    # and completed on its own stream. No peer access is required.
+    var ready: DeviceEvent
+    var sent: DeviceEvent
+
+    def __init__(out self, down: DeviceContext[], up: DeviceContext[]) raises:
+        self.ready = down.create_event()
+        self.sent = up.create_event()
+
+
+struct _Channel(Movable):
+    """One direction with an upload stream independent of the return leg."""
+
+    var up: DeviceContext[]
+    var slots: List[_Slot]
+
+    def __init__(out self, src: DeviceContext[], dst: DeviceContext[]) raises:
+        self.up = DeviceContext(Int(dst.device().id), api=dst.api())
+        self.slots = [_Slot(src, self.up) for _ in range(_SLOTS)]
+
+    def download[
+        dt: DType
+    ](
+        self,
+        ctx: DeviceContext[],
+        src: DeviceBuffer[dt],
+        mut stage: HostWindow[dt],
+        step: Int,
+        chunk: Int,
+    ) raises:
+        var base = step * chunk
+        if base >= len(src):
+            return
+        var slot = step % _SLOTS
+        if step >= _SLOTS:
+            self.slots[slot].sent.synchronize()
+        # SAFETY: slot*chunk <= base and the pool has at least
+        # min(len(src), _SLOTS*chunk) elements. This slot is now idle.
+        var n = min(chunk, len(src) - base)
+        ctx.enqueue_copy(
+            stage.span().unsafe_ptr().unsafe_offset(slot * chunk),
+            src.create_sub_buffer[dt](base, n),
+        )
+        ctx.stream().record_event(self.slots[slot].ready)
+
+    def upload[
+        dt: DType
+    ](
+        self,
+        dst: DeviceBuffer[dt],
+        stage: HostWindow[dt],
+        step: Int,
+        chunk: Int,
+    ) raises:
+        var base = step * chunk
+        if base >= len(dst):
+            return
+        var slot = step % _SLOTS
+        self.slots[slot].ready.synchronize()
+        # SAFETY: matching lengths give this upload exactly the range
+        # initialized by the corresponding download. Keep it until sent.
+        var n = min(chunk, len(dst) - base)
+        self.up.enqueue_copy(
+            dst.create_sub_buffer[dt](base, n),
+            stage.span().unsafe_ptr().unsafe_offset(slot * chunk),
+        )
+        self.up.stream().record_event(self.slots[slot].sent)
+
+
+struct _Pipeline(Movable):
+    var ab: _Channel
+    var ba: _Channel
+
+    def __init__(out self, a: DeviceContext[], b: DeviceContext[]) raises:
+        self.ab = _Channel(a, b)
+        self.ba = _Channel(b, a)
+
+    def join(
+        self,
+        a: DeviceContext[],
+        b: DeviceContext[],
+        var failure: Optional[Error] = None,
+    ) raises:
+        def complete(i: Int) raises {imm}:
+            if i == 0:
+                a.synchronize()
+            elif i == 1:
+                b.synchronize()
+            elif i == 2:
+                self.ab.up.synchronize()
+            else:
+                self.ba.up.synchronize()
+
+        _join(complete, 4, failure^)
+
+
 struct DeviceLink[dtype: DType](Movable):
     """Reuse bounded pinned storage for transfers on two borrowed streams.
 
@@ -89,6 +191,8 @@ struct DeviceLink[dtype: DType](Movable):
     var _b: DeviceContext[]
     var _peer: Bool
     var _same_device: Bool
+    var _allow_overlap: Bool
+    var _pipeline: Optional[_Pipeline]
     var _width: Int
     var _from_a: Optional[HostWindow[Self.dtype]]
     var _from_b: Optional[HostWindow[Self.dtype]]
@@ -100,14 +204,20 @@ struct DeviceLink[dtype: DType](Movable):
         *,
         method: StringSpan = "auto",
         window_bytes: Int = 16 << 20,
+        overlap: Bool = True,
     ) raises:
-        """Choose a transport once. The window bounds pinned bytes per direction.
+        """Choose a transport once and cap pinned bytes in each direction.
+
+        Staged transfers can use an extra upload stream on each device.
+        Set overlap=False to restrict all copies to the supplied contexts.
         """
         comptime item = size_of[Scalar[Self.dtype]]()
         comptime assert item > 0
         if window_bytes < item:
             raise Error("The staging window must hold at least one element")
         self._width = window_bytes // item
+        self._allow_overlap = overlap
+        self._pipeline = None
         self._peer = _peer(a, b, method)
         self._same_device = not self._peer and a.device().id == b.device().id
         self._a = a.copy()
@@ -122,6 +232,8 @@ struct DeviceLink[dtype: DType](Movable):
         external serialization.
         """
         self._width = other._width
+        self._allow_overlap = other._allow_overlap
+        self._pipeline = None
         self._peer = other._peer
         self._same_device = other._same_device
         self._a = other._a.copy()
@@ -141,6 +253,17 @@ struct DeviceLink[dtype: DType](Movable):
         if self._from_b:
             n += len(self._from_b.value())
         return n * size_of[Scalar[Self.dtype]]()
+
+    def staging_slots(self) -> Int:
+        """Return the retained slot count per active direction.
+
+        Zero indicates no staging storage. More than one means that
+        large messages can reuse an upload stream and rotating slots.
+        Smaller messages still use the full window synchronously.
+        """
+        if not self.staged_bytes():
+            return 0
+        return _SLOTS if self._pipeline else 1
 
     def send(
         mut self, src: DeviceBuffer[Self.dtype], dst: DeviceBuffer[Self.dtype]
@@ -239,7 +362,12 @@ struct DeviceLink[dtype: DType](Movable):
             )
         ):
             raise Error("Sending and receiving ranges must be disjoint")
-        _wait(self._a, self._b)
+        # A previous join may have reported a completion failure. Drain
+        # the two additional upload streams before any allocation change.
+        if self._pipeline:
+            self._pipeline.value().join(self._a, self._b)
+        else:
+            _wait(self._a, self._b)
         var failure: Optional[Error] = None
         if self._peer:
             # DMA only. Neither device executes a kernel on a remote pointer.
@@ -254,8 +382,68 @@ struct DeviceLink[dtype: DType](Movable):
             return
         Self._reserve(self._a, self._from_a, min(len(send_a), self._width))
         Self._reserve(self._b, self._from_b, min(len(send_b), self._width))
+        var stop = max(len(send_a), len(send_b))
+        comptime item = size_of[Scalar[Self.dtype]]()
+        if self._allow_overlap and min(stop, self._width) >= _MIN_BYTES // item:
+            if not self._pipeline:
+                try:
+                    self._pipeline = _Pipeline(self._a, self._b)
+                except:
+                    # Optional resources may be unavailable. No data has
+                    # been submitted, so the two-stream path is still safe.
+                    self._allow_overlap = False
+            if self._pipeline:
+                ref pair = self._pipeline.value()
+                # Aim for at least two passes through the slots. Never
+                # enlarge the registered window, even for one-way sends.
+                var chunk = min(
+                    self._width // _SLOTS,
+                    _CHUNK_BYTES // item,
+                    1 + (stop - 1) // (2 * _SLOTS),
+                )
+                var steps = 1 + (stop - 1) // chunk
+                try:
+                    # Download the next block before waiting for the
+                    # preceding one. Drain that last upload after the loop.
+                    for step in range(steps + 1):
+                        if step < steps:
+                            if len(send_a):
+                                pair.ab.download(
+                                    self._a,
+                                    send_a,
+                                    self._from_a.value(),
+                                    step,
+                                    chunk,
+                                )
+                            if len(send_b):
+                                pair.ba.download(
+                                    self._b,
+                                    send_b,
+                                    self._from_b.value(),
+                                    step,
+                                    chunk,
+                                )
+                        if step:
+                            if len(send_a):
+                                pair.ab.upload(
+                                    receive_b,
+                                    self._from_a.value(),
+                                    step - 1,
+                                    chunk,
+                                )
+                            if len(send_b):
+                                pair.ba.upload(
+                                    receive_a,
+                                    self._from_b.value(),
+                                    step - 1,
+                                    chunk,
+                                )
+                except e:
+                    failure = e^
+                pair.join(self._a, self._b, failure^)
+                return
         try:
-            for i in range(0, max(len(send_a), len(send_b)), self._width):
+            for i in range(0, stop, self._width):
                 var na = min(len(send_a) - i, self._width)
                 var nb = min(len(send_b) - i, self._width)
                 if na > 0:
@@ -269,7 +457,7 @@ struct DeviceLink[dtype: DType](Movable):
                     Self._up(self._a, receive_a, self._from_b.value(), i, nb)
                 # Wait before the next refill. The final join below also
                 # covers exceptions between launches.
-                if max(len(send_a), len(send_b)) - i > self._width:
+                if stop - i > self._width:
                     _wait(self._a, self._b)
         except e:
             failure = e^
