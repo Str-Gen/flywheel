@@ -5,7 +5,8 @@ and AArch64 and macOS on Apple silicon. It uses Mojo 1.3, MAX 26.8, and the OS
 interfaces directly. There is no dependency on a capture format or a vendor SDK.
 
 ```sh
-cd packages/flywheel
+git clone https://github.com/Str-Gen/flywheel.git
+cd flywheel
 pixi run --locked build
 pixi run --locked test
 pixi run --locked test-package
@@ -16,9 +17,7 @@ pixi run --locked bench /path/to/file gpu auto 8 5
 ```
 
 Include the `src` directory with `mojo build -I`, or use the `build` directory
-after precompiling with the same compiler. The source and Pixi environment
-here can be moved out of the parent project together. CPU consumers can
-build with `--target-accelerator=none`. The accelerator binding checks the
+after precompiling with the same compiler. CPU consumers can build with `--target-accelerator=none`. The accelerator binding checks the
 MAX target table before instantiating a GPU context.
 
 ## Stream selected ranges from Linux
@@ -210,7 +209,7 @@ increase the read and, for pinned copies, upload volume. They never
 enter the checksum twice. `first_s` and `last_s` measure the workers
 assigned to the first and last device. Use zero runs to verify one
 complete read without reporting timings. Omit `--require` in the test
-to allow the platform default. The [window study](../../bench/results/windows.md)
+to allow the platform default. The [window study](https://github.com/Str-Gen/mojopps/blob/b066b348d045b57749d2ffa4b92b87adba2a1f3e/bench/results/windows.md)
 compares read scheduling, allocation and complete file processing.
 
 ## Moving buffers between two GPUs
@@ -370,7 +369,7 @@ registrations succeeded.
 
 ### Two-device fallback
 
-The [duplex probe](../../bench/hardware.md) compared a single slot with
+The [duplex probe](https://github.com/Str-Gen/mojopps/blob/b066b348d045b57749d2ffa4b92b87adba2a1f3e/bench/hardware.md) compared a single slot with
 three slots on the same pair of H200s. These are medians and sample SDs
 in decimal GB/s across seven blocks after one warmup. Each block checks
 every destination word. The duplex columns count both directions once,
@@ -421,10 +420,10 @@ near the 2 MiB threshold, where the one-slot control delivered
 helped a single send but transfer direction and launch overhead mattered.
 The default still avoids creating extra streams below 2 MiB.
 
-From the repository root, follow the [probe build](../../bench/hardware.md)
+From the mojopps repository root, follow the [probe build](https://github.com/Str-Gen/mojopps/blob/b066b348d045b57749d2ffa4b92b87adba2a1f3e/bench/hardware.md)
 and run `build/duplex link-overlap 524288 104 16 1 7`. Repeat with
 `link-serial` for one slot. Use `a692c37` for the six-chunk control.
-See [consumer measurements](../../bench/results/windows.md#short-duplex-transfers)
+See [consumer measurements](https://github.com/Str-Gen/mojopps/blob/b066b348d045b57749d2ffa4b92b87adba2a1f3e/bench/results/windows.md#short-duplex-transfers)
 for the effect on training and packet processing.
 
 ### Earlier registration measurements
@@ -437,7 +436,7 @@ NVLink byte counters did not move during these tests.
 
 The full packet processing test used `aeb3d0b` with and without this
 Flywheel change. Both ran the same 100 million mixed header records from
-[the workload matrix](../../bench/traffic.md) on tmpfs with full RustiFlow
+[the workload matrix](https://github.com/Str-Gen/mojopps/blob/b066b348d045b57749d2ffa4b92b87adba2a1f3e/bench/traffic.md) on tmpfs with full RustiFlow
 CSV directed to the null device. The sorted output digests also matched
 on a separate materialized run. Use the same input and the command below
 for each executable. Rotate the programs, discarding one warmup each.
