@@ -58,14 +58,14 @@ a device view. Treat that view as read-only and queue all its uses on the
 attached context before selecting another window. Call `synchronize()` before
 reading asynchronous results.
 
-`transfer_kind()` reports the normal path:
+`transfer_kind()` reports the normal path as a `TransferKind`:
 
 | Value | Meaning |
 | --- | --- |
-| `host` | No device attached |
-| `shared` | The device reads the host pages directly |
-| `pinned` | Copied from registered host memory |
-| `pageable` | Ordinary copy, as with mappings on a discrete GPU |
+| `.host` | No device attached |
+| `.shared` | The device reads the host pages directly |
+| `.pinned` | Copied from registered host memory |
+| `.pageable` | Ordinary copy, as with mappings on a discrete GPU |
 
 Oversized temporary mappings always use an ordinary copy. A shared physical
 memory pool alone does not establish that both processors can use the same

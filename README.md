@@ -241,7 +241,7 @@ tuning.
 | `enqueue(pos, count)` | Get part of the current window as a device buffer |
 | `prepare_next()` | Read the next window now, for `pread` |
 | `synchronize()` | Wait for queued device work |
-| `transfer_kind()` | `host`, `shared`, `pinned` or `pageable` |
+| `transfer_kind()` | How bytes reach the GPU, as a `TransferKind` |
 
 **`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`
 
@@ -253,7 +253,10 @@ tuning.
 
 **`LinkMethod`**: `.auto`, `.peer`, `.staged`
 
-Both have `parse(name)` and print as the plain name, such as `mmap`.
+**`TransferKind`**: `.host`, `.shared`, `.pinned`, `.pageable`
+
+All three print as the plain name, such as `mmap`. `ReadMethod` and
+`LinkMethod` also have `parse(name)`.
 
 ## More documentation
 

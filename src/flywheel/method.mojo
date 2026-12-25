@@ -1,4 +1,4 @@
-"""Transport choices for file reads and device links."""
+"""Transport choices for file reads and device links, and their outcome."""
 
 
 enum ReadMethod(Equatable, ImplicitlyCopyable, Writable):
@@ -71,3 +71,24 @@ enum LinkMethod(Equatable, ImplicitlyCopyable, Writable):
                 writer.write("peer")
             case .staged:
                 writer.write("staged")
+
+
+enum TransferKind(Equatable, ImplicitlyCopyable, Writable):
+    """How window bytes reach the attached device."""
+
+    case host
+    case shared
+    case pinned
+    case pageable
+
+    def write_to(self, mut writer: Some[Writer]):
+        """Write the plain name, such as pinned."""
+        match self:
+            case .host:
+                writer.write("host")
+            case .shared:
+                writer.write("shared")
+            case .pinned:
+                writer.write("pinned")
+            case .pageable:
+                writer.write("pageable")

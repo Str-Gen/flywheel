@@ -5,7 +5,7 @@ from std.sys import argv
 from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu.host import DeviceContext
-from flywheel import FileWindows, ReadMethod
+from flywheel import FileWindows, ReadMethod, TransferKind
 from throughput import Checksum
 
 
@@ -85,13 +85,19 @@ def main() raises:
     var runs = Int(args[6])
     var ahead = 0
     var first_device = 0
-    var transfer: StaticString = "auto"
+    var transfer: Optional[TransferKind] = None
     if len(args) == 10:
         ahead = Int(args[7])
-        transfer = args[8]
         first_device = Int(args[9])
-        if transfer != "auto" and transfer != "pinned" and transfer != "shared":
-            raise Error("Choose auto, pinned or shared transfers")
+        match args[8]:
+            case "auto":
+                pass
+            case "pinned":
+                transfer = TransferKind.pinned
+            case "shared":
+                transfer = TransferKind.shared
+            case _:
+                raise Error("Choose auto, pinned or shared transfers")
     if (
         width < 1
         or width > 1024
@@ -106,6 +112,9 @@ def main() raises:
     var method = ReadMethod.parse(args[2])
     if method == .mmap:
         raise Error("Use a bounded staging method")
+    var share = False
+    if case .some(.shared) = transfer:
+        share = True
     var setup = perf_counter()
     var jobs = List[Range](capacity=devices)
     for i in range(devices):
@@ -118,7 +127,7 @@ def main() raises:
                 i,
                 devices,
                 ahead,
-                transfer == "shared",
+                share,
                 first_device,
             )
         )
@@ -136,8 +145,9 @@ def main() raises:
             or job.file.transfer_kind() != jobs[0].file.transfer_kind()
         ):
             raise Error("Devices selected different transfer paths")
-        if transfer != "auto" and job.file.transfer_kind() != transfer:
-            raise Error("Requested transfer path unavailable")
+        if case .some(wanted) = transfer:
+            if job.file.transfer_kind() != wanted:
+                raise Error("Requested transfer path unavailable")
     if runs:
         print(
             "setup",

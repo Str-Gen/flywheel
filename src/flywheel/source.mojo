@@ -8,7 +8,7 @@ from max.algorithm import parallelize
 from ._binding import Binding, Bytes, CAN_BIND
 from ._posix import Region, pread_all
 from ._ring import Ring
-from .method import ReadMethod
+from .method import ReadMethod, TransferKind
 
 
 trait DeviceConsumer(Movable):
@@ -410,16 +410,17 @@ struct FileWindows(Movable):
             raise Error("Explicit sharing requires a writable staging window")
         self._device = Binding(ctx, self._storage.address, n, share=share)
 
-    def transfer_kind(self) -> StaticString:
+    def transfer_kind(self) -> TransferKind:
+        """The normal path to the device, or host if none is attached."""
         guard case .some(ref device) = self._device else:
-            return "host"
+            return .host
         match device.pages:
             case .shared(_):
-                return "shared"
+                return .shared
             case .pinned(_):
-                return "pinned"
+                return .pinned
             case .unregistered():
-                return "pageable"
+                return .pageable
 
     def prefetch(mut self, pos: Int) raises:
         """Begin a pinned transfer before parsing the corresponding host view.

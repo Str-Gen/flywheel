@@ -41,7 +41,8 @@ def host(path: String, mode: ReadMethod) raises:
         path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
     )
     assert_equal(src.size, _SIZE)
-    assert_equal(src.transfer_kind(), "host")
+    assert_true(src.transfer_kind() == .host)
+    assert_equal(String(src.transfer_kind()), "host")
     var i = 0
     while i < src.size:
         src.select(i)
@@ -138,7 +139,7 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.attach(ctx, share=share)
     if share:
-        assert_equal(src.transfer_kind(), "shared")
+        assert_true(src.transfer_kind() == .shared)
     var sink = Collect(src.size)
     with assert_raises(contains="Consumer stopped"):
         src.stream(sink)
