@@ -56,6 +56,10 @@ def _syscall(nr: Int, a: Int, b: Int, c: Int = 0, d: Int = 0) -> Int:
         return -Int(ErrNo.ENOSYS.value)
 
 
+def _enter(fd: Int32, count: Int) -> Int:
+    return _syscall(426, Int(fd), count)
+
+
 struct Ring(Movable):
     var _fd: _Descriptor
     var _queues: Region
@@ -107,7 +111,9 @@ struct Ring(Movable):
         self._queues = q^
         self._fd = fd^
 
-    def submit(
+    def submit[
+        enter: def(Int32, Int) thin -> Int = _enter
+    ](
         mut self,
         fd: Int32,
         address: Int,
@@ -151,9 +157,14 @@ struct Ring(Movable):
         Atomic[UInt32].store[ordering=.release](self._sq_tail, self._tail)
         var remaining = n
         while remaining:
-            var rc = _syscall(426, Int(self._fd.fd), remaining)
+            var requested = remaining
+            var rc = enter(self._fd.fd, requested)
             var head = Atomic[UInt32].load[ordering=.acquire](self._sq_head)
             remaining = Int(self._tail - head)
+            if rc == 0 and remaining == requested:
+                # No SQPOLL thread can advance this queue independently.
+                # Do not retry the same suffix forever.
+                rc = -Int(ErrNo.EIO.value)
             if rc < 0 and rc != -Int(ErrNo.EINTR.value):
                 # Retract only unconsumed submissions. The consumed prefix
                 # must still be drained before the memory can be reused.

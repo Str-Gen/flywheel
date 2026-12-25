@@ -1,10 +1,13 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
 from flywheel import DeviceConsumer, FileWindows
+from flywheel._ring import Ring
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv
 from max.gpu.host.info import try_default_accelerator_succeeds
+from std.ffi import ErrNo
+from std.io import RawFileDescriptor
 from std.sys import argv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_true, assert_raises
@@ -207,6 +210,63 @@ def short_read(path: String, mode: String) raises:
     check(src.view(0), 0)
 
 
+def unselected_view(path: String, mode: String) raises:
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    if src.method == "mmap":
+        # A mapping is available in full from the start.
+        check(src.view(0)[:128], 0)
+        return
+    with assert_raises(contains="Call select before view"):
+        _ = src.view(0)
+    src.select(0)
+    check(src.view(0)[:128], 0)
+
+
+def keep_lookahead(path: String, mode: String) raises:
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    src.select(0)
+    src.prepare_next()
+    # Page-aligned scratch, as direct reads require.
+    var scratch = List[UInt8](length=3 * 4096, fill=0)
+    var skip = -Int(scratch.unsafe_ptr()) & 4095
+    src.read_into(4096, Span(scratch)[skip : skip + 4096])
+    check(Span(scratch)[skip : skip + 4096], 4096)
+    check(src.view(0), 0)
+    # Changing the file breaks the stability contract on purpose. Only a
+    # window that is not read a second time still has the original bytes.
+    var zeros = List[UInt8](length=_SIZE, fill=0)
+    var file = open(path, "w")
+    file.write_all(Span(zeros))
+    file^.close()
+    src.select(_WIDTH)
+    check(src.view(_WIDTH), _WIDTH)
+    # The retained window is used once. Later reads see the file again.
+    src.select(0)
+    assert_equal(src.view(0)[1], 0)
+    write_file(path, _SIZE)
+
+
+def _stalled(fd: Int32, count: Int) -> Int:
+    return 0
+
+
+def stalled_submit(path: String) raises:
+    write_file(path, _SIZE)
+    var file = open(path, "r")
+    var fd = RawFileDescriptor(file)._raw()
+    var data = List[UInt8](length=4096, fill=0)
+    var address = Int(data.unsafe_ptr())
+    var ring = Ring()
+    ring.submit[_stalled](fd, address, 0, 4096, 4096)
+    assert_equal(ring.finish(), Int(ErrNo.EIO.value))
+    # The unconsumed entry was retracted, so the ring stays usable.
+    ring.submit(fd, address, 0, 4096, 4096)
+    assert_equal(ring.finish(), 0)
+    check(Span(data), 0)
+    _ = file^
+
+
 def speculative_eof(path: String) raises:
     write_file(path, _SIZE)
     var src = FileWindows(path, method="pread", window_bytes=_WIDTH, readers=3)
@@ -252,8 +312,12 @@ def run(path: String) raises:
         host(path, mode)
         for _ in range(4):
             early_drop(path, mode)
+        unselected_view(path, mode)
         if mode != "mmap":
             short_read(path, mode)
+            keep_lookahead(path, mode)
+        if mode == "uring":
+            stalled_submit(path)
         if with_gpu:
             comptime if _GPU:
                 gpu(path, mode, False)

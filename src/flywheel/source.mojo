@@ -69,6 +69,8 @@ struct FileWindows(Movable):
     var _slot: Int
     var _start: Int
     var _end: Int
+    # The idle slot holds at most one speculative window: _next is the offset
+    # of a ring read still in flight, _ready that of a completed read.
     var _next: Int
     var _ready: Int
     var _fallback: Bool
@@ -163,25 +165,33 @@ struct FileWindows(Movable):
             padded,
             background=self.method == "uring" and count >= (1 << 20),
         )
-        self._next = pos
+
+    def _drain(mut self, pos: Int) raises -> Bool:
+        """Retire the batch at pos. False means auto fell back to pread."""
+        var err = self._ring.value().finish()
+        if not err:
+            return True
+        if not self._fallback:
+            raise Error(
+                String("io_uring read at ", pos, " failed, errno ", err)
+            )
+        self._ring = None
+        self.method = "pread"
+        return False
 
     def _finish(mut self) raises:
+        """Retire any lookahead and keep its bytes for the next select."""
         if self._next < 0:
             return
         var pos = self._next
-        var err = self._ring.value().finish()
         self._next = -1
-        if err:
-            if self._fallback:
-                self._ring = None
-                self.method = "pread"
-            else:
-                raise Error(
-                    String("io_uring read at ", pos, " failed, errno ", err)
-                )
+        if self._drain(pos):
+            self._ready = pos
 
     def read_into(mut self, offset: Int, dst: MutSpan[UInt8, _]) raises:
         """Fill caller-owned storage without disturbing the current window.
+
+        Any lookahead completes first and is kept for the next select.
 
         For direct I/O the pointer, byte count and offset must be multiples
         of 4096. Use select to handle an unaligned file tail automatically.
@@ -201,8 +211,7 @@ struct FileWindows(Movable):
                 # This drain is mandatory even on errors. The caller may
                 # immediately reuse or drop dst on return.
                 self._ring.value().submit(fd, address + i, offset + i, n, n)
-                self._next = offset + i
-                self._finish()
+                _ = self._drain(offset + i)
             if not self._ring:
                 var err = pread_all(fd, address + i, offset + i, n, n)
                 if err:
@@ -226,11 +235,10 @@ struct FileWindows(Movable):
         ):
             return
         # Always finish a speculative read before repurposing its slot.
-        var prefetched = self._next
-        var ready = self._ready
-        self._ready = -1
         self._finish()
         self.synchronize()
+        var ready = self._ready
+        self._ready = -1
         if self._device:
             self._device.value().cache = None
         self._spill = None
@@ -259,29 +267,30 @@ struct FileWindows(Movable):
             self._end = pos + minimum
             self.limit = self._end
             return
-        if self._ring:
-            if start != prefetched:
-                self._submit(start, self._slot)
-                self._finish()
-            else:
-                self._slot = self._stride - self._slot
         if start == ready:
             self._slot = self._stride - self._slot
-        elif not self._ring:
-            var rc = _read_window(
-                self._fd(),
-                self._storage.address + self._slot,
-                start,
-                count,
-                self._readers,
-            )
-            if rc:
-                raise Error(String("pread at ", start, " failed, errno ", rc))
+        else:
+            if self._ring:
+                self._submit(start, self._slot)
+                _ = self._drain(start)
+            if not self._ring:
+                var rc = _read_window(
+                    self._fd(),
+                    self._storage.address + self._slot,
+                    start,
+                    count,
+                    self._readers,
+                )
+                if rc:
+                    raise Error(
+                        String("pread at ", start, " failed, errno ", rc)
+                    )
         self._start = start
         self._end = start + count
         self.limit = start + min(self.size - start, self._width)
         if self._ring and self.limit < self.size:
             self._submit(self.limit, self._stride - self._slot)
+            self._next = self.limit
 
     def prepare_next(mut self):
         """Read ahead into the idle slot while the current device work runs.
@@ -309,7 +318,13 @@ struct FileWindows(Movable):
         self._ready = self.limit if not rc else -1
 
     def view(self, offset: Int) raises -> ImmSpan[UInt8, origin_of(self)]:
-        """Borrow initialized bytes through the lookahead or EOF."""
+        """Borrow initialized bytes through the lookahead or EOF.
+
+        Staged windows need a successful select first. Do not use the span
+        after the next select, which can overwrite the same memory.
+        """
+        if self.size and not self._end:
+            raise Error("No window selected. Call select before view")
         if offset < self._start or offset > self._end:
             raise Error("Offset outside selected window")
         if offset == self._end:
