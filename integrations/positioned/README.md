@@ -15,8 +15,8 @@ from positioned_feed import PositionedFeed
 from std.io import FileHandle
 
 
-def run[C: DeviceConsumer, //](
-    ctx: DeviceContext[], file: FileHandle, mut sink: C
+def run(
+    ctx: DeviceContext[], file: FileHandle, mut sink: Some[DeviceConsumer]
 ) raises:
     var feed = PositionedFeed(ctx, PositionedReader(), 8 << 20, slots=2)
     var ranges: Array[FileRange, 3] = [

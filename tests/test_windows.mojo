@@ -40,19 +40,19 @@ def host(path: String, mode: ReadMethod) raises:
     var src = FileWindows(
         path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
     )
-    assert_equal(src.size, _SIZE)
+    assert_equal(src.size(), _SIZE)
     assert_true(src.transfer_kind() == .host)
     assert_equal(String(src.transfer_kind()), "host")
     var i = 0
-    while i < src.size:
+    while i < src.size():
         src.select(i)
         src.prefetch(i)
         src.prepare_next()
         src.prepare_next()
         var span = src.view(i)
-        assert_equal(len(span), min(src.size, src.limit + 91) - i)
+        assert_equal(len(span), min(src.size(), src.limit() + 91) - i)
         check(span, i)
-        i = src.limit
+        i = src.limit()
     # Seek backwards with an outstanding read, skip a window, force
     # a record larger than the normal window, then resume sequential reads.
     for pos in [23, 2 * _WIDTH + 11, 77, _WIDTH - 9, _WIDTH, 0]:
@@ -70,7 +70,7 @@ def host(path: String, mode: ReadMethod) raises:
         assert_equal(data[2], 91)
         assert_equal(data[len(data) - 7], 91)
         check(src.view(5)[:91], 5)
-    src.read_into(src.size, Span(data)[:0])
+    src.read_into(src.size(), Span(data)[:0])
     for offset in [-1, _SIZE, Int.max]:
         var failed = False
         try:
@@ -84,18 +84,18 @@ def host(path: String, mode: ReadMethod) raises:
         except:
             failed = True
         assert_true(failed)
-    src.select(src.size, minimum=0)
-    assert_equal(len(src.view(src.size)), 0)
-    print("host", mode, src.method, "OK")
+    src.select(src.size(), minimum=0)
+    assert_equal(len(src.view(src.size())), 0)
+    print("host", mode, src.method(), "OK")
     # Switch while lookahead is in flight. A former direct descriptor
     # must accept ordinary unaligned positioned reads again.
-    if src.method != .mmap:
+    if src.method() != .mmap:
         src.select(11)
     src.use_mapping()
-    src.select(src.size, minimum=0)
+    src.select(src.size(), minimum=0)
     src.use_mapping()
-    assert_true(src.method == .mmap)
-    assert_equal(src.limit, src.size)
+    assert_true(src.method() == .mmap)
+    assert_equal(src.limit(), src.size())
     check(src.view(11), 11)
     src.read_into(83, Span(data)[3:71])
     check(Span(data)[3:71], 83)
@@ -140,7 +140,7 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     src.attach(ctx, share=share)
     if share:
         assert_true(src.transfer_kind() == .shared)
-    var sink = Collect(src.size)
+    var sink = Collect(src.size())
     with assert_raises(contains="Consumer stopped"):
         src.stream(sink)
     assert_equal(sink.received, 2 * _WIDTH)
@@ -148,14 +148,14 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     sink.received = 0
     sink.stop = False
     src.stream(sink)
-    assert_equal(sink.received, src.size)
+    assert_equal(sink.received, src.size())
     check(Span(sink.bytes), 0)
-    var host = List[UInt8](length=src.size, fill=0)
+    var host = List[UInt8](length=src.size(), fill=0)
     var i = 3
-    while i < src.size:
+    while i < src.size():
         src.select(i)
         src.prefetch(i)
-        var n = min(_WIDTH, src.limit - i)
+        var n = min(_WIDTH, src.limit() - i)
         var buf = src.enqueue(i, n)
         var dst = ctx.enqueue_create_buffer[.uint8](n)
         comptime threads = WARP_SIZE * 4
@@ -168,7 +168,7 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     src.synchronize()
     check(Span(host)[3:], 3, 0xFF)
     assert_equal(host[2], 0)
-    print("gpu", mode, src.method, src.transfer_kind(), "OK")
+    print("gpu", mode, src.method(), src.transfer_kind(), "OK")
     src.prefetch(3)
     src.use_mapping()
     src.select(_WIDTH + 7)
@@ -184,6 +184,43 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     ctx.enqueue_copy(host.unsafe_ptr(), pending.enqueue(0, _WIDTH))
     _ = pending^
     check(Span(host)[:_WIDTH], 0)
+
+
+def closures(path: String, mode: ReadMethod, share: Bool) raises:
+    var ctx = DeviceContext()
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    if share:
+        src.attach(ctx, share=True)
+    var bytes = List[Byte](length=src.size(), fill=0)
+    var received = 0
+    var stop = True
+
+    def collect(
+        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises {mut bytes, mut received, imm stop}:
+        assert_equal(offset, received)
+        assert_true(len(data) <= _WIDTH)
+        ctx.enqueue_copy(bytes.unsafe_ptr().unsafe_offset(offset), data)
+        received += len(data)
+        if stop and offset:
+            raise Error("Body stopped")
+
+    with assert_raises(contains="Body stopped"):
+        src.for_each(ctx, collect)
+    # The queued copies were drained before the error was raised.
+    assert_equal(received, 2 * _WIDTH)
+    check(Span(bytes)[:received], 0)
+    var kind = src.transfer_kind()
+    if share:
+        assert_true(kind == .shared)
+    received = 0
+    stop = False
+    src.for_each(ctx, collect)
+    assert_equal(received, src.size())
+    check(Span(bytes), 0)
+    with assert_raises(contains="different device context"):
+        src.for_each(DeviceContext(), collect)
+    assert_true(src.transfer_kind() == kind)
 
 
 def early_drop(path: String, mode: ReadMethod) raises:
@@ -205,15 +242,23 @@ def short_read(path: String, mode: ReadMethod) raises:
     except:
         failed = True
     assert_true(failed)
+    with assert_raises():
+        _ = src.next_window()
     # Every request was drained, so the same ring can be used again.
     write_file(path, _SIZE)
     src.select(0)
     check(src.view(0), 0)
+    # A failed next_window did not skip anything.
+    if case .some(window) = src.next_window():
+        assert_equal(window.offset, 0)
+        check(window.bytes, 0)
+    else:
+        raise Error("Expected the first window")
 
 
 def unselected_view(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
-    if src.method == .mmap:
+    if src.method() == .mmap:
         # A mapping is available in full from the start.
         check(src.view(0)[:128], 0)
         return
@@ -246,6 +291,62 @@ def keep_lookahead(path: String, mode: ReadMethod) raises:
     src.select(0)
     assert_equal(src.view(0)[1], 0)
     write_file(path, _SIZE)
+
+
+def next_windows(path: String, mode: ReadMethod) raises:
+    var src = FileWindows(
+        path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
+    )
+    assert_equal(src.window_bytes(), _WIDTH)
+    # Seeking back to the start must restart the same sequence.
+    for _ in range(2):
+        var pos = 0
+        while case .some(window) = src.next_window():
+            assert_equal(window.offset, pos)
+            assert_equal(len(window.body()), len(window))
+            var ahead = min(src.size() - pos - len(window), 91)
+            assert_equal(len(window.bytes), len(window) + ahead)
+            check(window.bytes, pos)
+            pos += len(window)
+            if src.method() == .mmap:
+                assert_equal(pos, src.size())
+        assert_equal(pos, src.size())
+        assert_true(not src.next_window())
+        src.seek(0)
+    # Finish a record in the lookahead and continue right after it.
+    var starts = 0
+    while case .some(window) = src.next_window():
+        assert_equal(window.offset, starts * (_WIDTH + 7))
+        check(window.bytes, window.offset)
+        starts += 1
+        src.seek(min(window.offset + _WIDTH + 7, src.size()))
+    assert_equal(starts, 4)
+    # select moves the window, but not the position of next_window.
+    src.seek(5)
+    src.select(2 * _WIDTH + 3)
+    if case .some(window) = src.next_window():
+        assert_equal(window.offset, 5)
+        check(window.bytes, 5)
+    src.select(0)
+    if src.method() != .mmap:
+        if case .some(window) = src.next_window():
+            assert_equal(window.offset, _WIDTH)
+            check(window.bytes, _WIDTH)
+    # An oversized record selected first is returned in one piece.
+    src.seek(31)
+    src.select(31, minimum=_WIDTH + 977)
+    if case .some(window) = src.next_window():
+        assert_equal(window.offset, 31)
+        assert_true(len(window) >= _WIDTH + 977)
+        check(window.bytes, 31)
+    src.seek(77)
+    for bad in [-1, _SIZE + 1, Int.min, Int.max]:
+        with assert_raises(contains="Seek position"):
+            src.seek(bad)
+    if case .some(window) = src.next_window():
+        assert_equal(window.offset, 77)
+    src.seek(src.size())
+    assert_true(not src.next_window())
 
 
 def _stalled(fd: Int32, count: Int) -> Int:
@@ -312,12 +413,18 @@ def run(path: String) raises:
         var empty = FileWindows(path, method=mode)
         empty.select(0, minimum=0)
         assert_equal(len(empty.view(0)), 0)
+        assert_true(not empty.next_window())
+        empty.seek(0)
+        assert_true(not empty.next_window())
+        with assert_raises(contains="Seek position"):
+            empty.seek(1)
     speculative_eof(path)
     for mode in modes:
         host(path, mode)
         for _ in range(4):
             early_drop(path, mode)
         unselected_view(path, mode)
+        next_windows(path, mode)
         if mode != .mmap:
             short_read(path, mode)
             keep_lookahead(path, mode)
@@ -326,8 +433,10 @@ def run(path: String) raises:
         if with_gpu:
             comptime if _GPU:
                 gpu(path, mode, False)
+                closures(path, mode, False)
                 if share and mode != .mmap:
                     gpu(path, mode, True)
+                    closures(path, mode, True)
             else:
                 raise Error("No GPU in this build")
 

@@ -12,7 +12,7 @@ staging and synchronization yourself.
 | You want to... | Use |
 | --- | --- |
 | Scan or parse a file that is large or doesn't fit in memory | `FileWindows` |
-| Feed a file to a GPU kernel | `FileWindows` with `attach` and `stream` |
+| Feed a file to a GPU kernel | `FileWindows` with `for_each` |
 | Allocate one reusable host buffer for GPU copies | `HostWindow` |
 | Move buffers between two GPUs, even without peer access | `DeviceLink` |
 
@@ -45,23 +45,30 @@ from flywheel import FileWindows
 def main() raises:
     var src = FileWindows("input.bin")
     var total = 0
-    var pos = 0
-    while pos < src.size:
-        src.select(pos)                  # load the window containing pos
-        var count = src.limit - pos      # bytes left in this window
-        for byte in src.view(pos)[:count]:
+    while case .some(window) = src.next_window():
+        for byte in window.body():
             total += Int(byte)
-        pos += count
     print("sum of all bytes:", total)
 ```
 
-Windows are 8 MiB unless you pass `window_bytes`.
+`next_window` returns the windows in file order, then `None`. Each window has:
+
+- `offset`, where it starts in the file
+- `body()`, its bytes, and `len(window)`, how many there are
+- `bytes`, the same bytes followed by any `lookahead` you asked for
+
+Windows are 8 MiB unless you pass `window_bytes`. With `mmap`, one window
+covers the whole file.
 
 ### Records that cross a window boundary
 
-Ask for `lookahead` bytes. `view` then continues past `limit`, so you can
-finish the last record and start the next window right after it. This
-example counts lines of up to 64 KiB:
+If you can process a record in pieces, keep a running value outside the loop.
+To find the longest line, for example, carry the current line's length into
+the next window. Records can then be any length.
+
+If you need a whole record at once, ask for `lookahead` bytes. Finish the
+last record there, then use `seek` to start the next window right after it.
+This example does that for lines of up to 64 KiB:
 
 ```mojo
 from flywheel import FileWindows
@@ -69,69 +76,109 @@ from flywheel import FileWindows
 def main() raises:
     var src = FileWindows("input.bin", lookahead=64 << 10)
     var lines = 0
-    var pos = 0
-    while pos < src.size:
-        src.select(pos)
-        var data = src.view(pos)
-        var count = src.limit - pos
+    while case .some(window) = src.next_window():
+        var data = window.bytes          # includes the lookahead
         var i = 0
-        while i < count:                 # a line starts in this window
+        while i < len(window):           # a line starts in this window
             while i < len(data) and data[i] != 10:
                 i += 1
-            if i == len(data) and pos + i < src.size:
+            if i < len(data):
+                i += 1                   # include the newline
+            elif window.offset + i < src.size():
                 raise Error("Line is longer than the lookahead")
             lines += 1
-            i += 1                       # skip the newline
-        pos += i
+        src.seek(window.offset + i)
     print("lines:", lines)
 ```
 
+To jump around the file instead, use `select(pos)` and `view(pos)`. See
+[FileWindows in detail](docs/file-windows.md#choosing-windows-yourself).
+
 ## Send a file to a GPU
 
-Write a consumer, attach a device and call `stream`. It delivers every byte
-once, in order, and waits for the device before returning.
+Pass `for_each` a function that queues work for one window. It delivers every
+byte once, in order, and waits for the device before returning. This program
+converts a file to uppercase on the GPU and copies the result back:
 
 ```mojo
-from flywheel import DeviceConsumer, FileWindows
+from flywheel import FileWindows
+from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
+from std.math import ceildiv
 
-struct Counter(DeviceConsumer):
-    var bytes: Int
+comptime BLOCK = 256
 
-    def __init__(out self):
-        self.bytes = 0
-
-    def consume(mut self, ctx: DeviceContext[], offset: Int,
-                data: DeviceBuffer[DType.uint8]) raises:
-        # Enqueue your kernel on ctx here, with data as its input.
-        self.bytes += len(data)
+def upper(
+    src: ImmPointer[Byte, ImmUntrackedOrigin],
+    dst: MutPointer[Byte, MutUntrackedOrigin],
+    count: UInt32,
+):
+    var i = global_idx.x
+    if i < Int(count):
+        var c = src.unsafe_offset(i)[]
+        dst.unsafe_offset(i)[] = c - 32 if 97 <= c <= 122 else c
 
 def main() raises:
     var ctx = DeviceContext()
     var src = FileWindows("input.bin")
-    src.attach(ctx)
-    var counter = Counter()
-    src.stream(counter)
-    print(counter.bytes, "bytes via", src.method, src.transfer_kind())
+    var output = ctx.enqueue_create_buffer[.uint8](src.window_bytes())
+    var result = List[Byte](length=src.size(), fill=0)
+
+    def convert(
+        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises {imm output, mut result}:
+        var n = len(data)                # the last window can be shorter
+        ctx.enqueue_function[upper](
+            data, output, UInt32(n), grid_dim=ceildiv(n, BLOCK), block_dim=BLOCK
+        )
+        ctx.enqueue_copy(
+            result.unsafe_ptr().unsafe_offset(offset),
+            output.create_sub_buffer[.uint8](0, n),
+        )
+
+    src.for_each(ctx, convert)           # result is complete after this
+
+    var total = 0
+    for byte in result:
+        total += Int(byte)
+    print("uppercase bytes:", total)
 ```
 
-See [the checksum example](examples/throughput.mojo) for a real kernel.
-`stream` does not include lookahead. If records can cross windows, use
-`select`, `view` and `enqueue` yourself, as described in
+- No window is larger than `window_bytes()`, so use it to size buffers.
+- **You rarely need `ctx.synchronize()` inside the function.** Work on `ctx`
+  runs in order, so every window here can reuse `output`. Synchronize only if
+  the CPU needs a window's result before the next window. It is allowed, but
+  doing it for every window stops reading and GPU work from overlapping.
+- Anything the queued work uses, such as `result`, must stay alive until
+  `for_each` returns.
+
+`for_each` attaches the GPU for you. Call `attach(ctx)` first if you want to
+choose the transfer policy.
+
+If the work has its own reusable state, put it in a struct that implements
+`DeviceConsumer`. It has one method, `consume(mut self, ctx, offset, data)`,
+with the same argument types as `convert`. Then call `src.attach(ctx)` and
+`src.stream(consumer)`. [The checksum example](examples/throughput.mojo) does
+this.
+
+Neither call includes lookahead. If records can cross windows, use `select`,
+`view` and `enqueue` yourself, as described in
 [device transfers](docs/file-windows.md#device-transfers).
 
 ## Three rules to remember
 
-1. **A view lasts until the next `select`.** The buffers are reused, so an old
-   span can silently show bytes from a different window. Copy what you need
-   to keep. The compiler does not catch this.
-2. **Device data has the same limit.** Inside `consume`, queue all work on the
-   `ctx` you were given and don't keep `data` after returning.
+1. **A window lasts until you next change the source.** The buffers are
+   reused, so `next_window`, `select`, `seek`, `enqueue` and similar calls end
+   it. Using old bytes after that is a compile error:
+   `use of invalidated interior reference`. Copy what you need to keep.
+2. **Device data lasts until your function returns.** Queue all work on the
+   `ctx` you were given and don't keep `data`. The compiler does not catch
+   this one.
 3. **Don't modify the file while it is open.**
 
 ## Choose how the file is read
 
-Start with the default, `auto`. Print `src.method` to see what it chose. To
+Start with the default, `auto`. Print `src.method()` to see what it chose. To
 pick one yourself, use `FileWindows(path, method=.mmap)`. For a name from the
 command line, use `method=ReadMethod.parse(name)`.
 
@@ -230,12 +277,16 @@ tuning.
 
 | Member | What it does |
 | --- | --- |
-| `size`, `limit`, `method` | File size, end of the current window, read method in use. Treat as read-only. |
+| `next_window()` | Load the next window, or return `None` at the end of the file |
+| `seek(pos)` | Set where `next_window` continues |
+| `size()`, `window_bytes()`, `method()` | File size, configured window size, read method in use |
+| `limit()` | Where the selected window ends |
 | `select(pos, minimum=1)` | Load the window containing `pos`, with at least `minimum` bytes from there |
-| `view(pos)` | Borrow the loaded bytes from `pos`, including lookahead |
+| `view(pos)` | Borrow the loaded bytes from `pos` as an `ImmSpan[Byte]`, including lookahead |
 | `read_into(offset, span)` | Fill your own buffer without changing the window |
 | `use_mapping()` | Switch to `mmap` for sparse access |
-| `attach(ctx)` | Connect a GPU |
+| `for_each(ctx, body)` | Call `body(ctx, offset, data)` for every window |
+| `attach(ctx, share=False)` | Connect a GPU |
 | `stream(consumer)` | Send the whole file through a `DeviceConsumer` |
 | `prefetch(pos)` | Select a window and start uploading it when it is pinned |
 | `enqueue(pos, count)` | Get part of the current window as a device buffer |
@@ -243,11 +294,13 @@ tuning.
 | `synchronize()` | Wait for queued device work |
 | `transfer_kind()` | How bytes reach the GPU, as a `TransferKind` |
 
+**`Window`**: `offset`, `bytes`, `body()`, `len()`
+
 **`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`
 
 **`DeviceLink[dtype](a, b, *, method=.auto, window_bytes=16 << 20, overlap=True)`**:
 `send(src, dst)`, `exchange(send_a, send_b, receive_a, receive_b)`,
-`uses_peer()`, `staged_bytes()`, `staging_slots()`
+`fresh()`, `uses_peer()`, `staged_bytes()`, `staging_slots()`
 
 **`ReadMethod`**: `.auto`, `.mmap`, `.pread`, `.uring`, `.direct`
 
@@ -275,6 +328,8 @@ pixi run --locked test            # CPU tests
 pixi run --locked test-package    # the same tests on the compiled package
 pixi run --locked test-gpu        # needs a GPU
 pixi run --locked test-link       # DeviceLink, needs a GPU
+pixi run --locked test-readme     # every example above, needs a GPU
+pixi run --locked test-compile-fail  # misuse the compiler must reject
 pixi run --locked bench /path/to/file gpu
 ```
 

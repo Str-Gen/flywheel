@@ -73,10 +73,11 @@ struct PositionedFeed(Movable):
             self._ctx.synchronize()
             self._busy = False
 
-    def stream[
-        C: DeviceConsumer, //
-    ](
-        mut self, file: FileHandle, ranges: Span[FileRange, _], mut consumer: C
+    def stream(
+        mut self,
+        file: FileHandle,
+        ranges: Span[FileRange, _],
+        mut consumer: Some[DeviceConsumer],
     ) raises:
         """Deliver all requested bytes in order with offsets relative to the batch.
         """
@@ -95,10 +96,11 @@ struct PositionedFeed(Movable):
             raise e^
         self._drain()
 
-    def _stream[
-        C: DeviceConsumer, //
-    ](
-        mut self, file: FileHandle, ranges: Span[FileRange, _], mut consumer: C
+    def _stream(
+        mut self,
+        file: FileHandle,
+        ranges: Span[FileRange, _],
+        mut consumer: Some[DeviceConsumer],
     ) raises:
         var requests = List[FileRange](capacity=32)
         var at = 0

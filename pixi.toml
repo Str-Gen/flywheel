@@ -54,3 +54,11 @@ cmd = "mkdir -p build && mojo build -O3 -I src examples/allocation.mojo -o build
 description = "Verify split boundaries and lookahead without timing"
 cmd = "python tests/check_feed.py"
 depends-on = ["build-feed"]
+
+[tasks.test-compile-fail]
+description = "Check that stale views and other misuse do not compile"
+cmd = "python tests/check_compile_fail.py"
+
+[tasks.test-readme]
+description = "Run every README example, or only the CPU ones with --cpu"
+cmd = "python tests/check_readme.py"

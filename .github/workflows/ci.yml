@@ -18,3 +18,5 @@ jobs:
           locked: true
       - run: pixi run --locked test
       - run: pixi run --locked test-package
+      - run: pixi run --locked test-compile-fail
+      - run: pixi run --locked test-readme --cpu

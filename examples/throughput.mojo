@@ -65,12 +65,11 @@ struct Checksum(DeviceConsumer):
 
 def cpu(mut src: FileWindows) raises -> UInt32:
     comptime width = simd_width_of[DType.uint32]()
-    var pos = 0
     var acc = SIMD[DType.uint32, width](0)
-    while pos < src.size:
-        src.select(pos)
-        var span = src.view(pos)
-        var n = src.limit - pos
+    src.seek(0)
+    while case .some(window) = src.next_window():
+        var span = window.body()
+        var n = len(span)
         var i = 0
         while i + width <= n:
             acc += (
@@ -81,7 +80,6 @@ def cpu(mut src: FileWindows) raises -> UInt32:
             i += width
         for j in range(i, n):
             acc[0] += UInt32(span[j])
-        pos = src.limit
     return acc.reduce_add()
 
 
@@ -137,11 +135,11 @@ def measure[
             "backend",
             "cpu" if C == NoneType else "gpu",
             "io",
-            file.method,
+            file.method(),
             "transfer",
             file.transfer_kind(),
             "bytes",
-            file.size,
+            file.size(),
             "run",
             i + 1,
             "setup_s",
@@ -149,7 +147,7 @@ def measure[
             "seconds",
             elapsed,
             "GBps",
-            Float64(file.size) / max(elapsed, 1e-9) / 1e9,
+            Float64(file.size()) / max(elapsed, 1e-9) / 1e9,
             "checksum",
             value,
         )

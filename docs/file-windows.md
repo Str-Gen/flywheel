@@ -6,10 +6,30 @@ covers the behavior you may need when tuning or writing a parser.
 ## Windows and lookahead
 
 A staged source reads fixed windows into two reusable page-aligned slots,
-or one slot if the file fits in a single window. `select(pos)` chooses the
-window containing `pos`. It covers `[pos, src.limit)`, and `view(pos)` can
-extend past `limit` by up to `lookahead` bytes. With `mmap`, `limit` is the
-end of the file and the whole remainder is available.
+or one slot if the file fits in a single window. Windows start at multiples
+of `window_bytes`. With `mmap`, one window covers the whole file.
+
+`next_window()` returns an `Optional[Window]`:
+
+| `Window` member | Type | Meaning |
+| --- | --- | --- |
+| `offset` | `Int` | File offset of the first byte |
+| `body()` | `ImmSpan[Byte]` | The window, without lookahead |
+| `len(window)` | `Int` | Length of `body()` |
+| `bytes` | `ImmSpan[Byte]` | `body()` plus up to `lookahead` bytes |
+
+`seek(pos)` sets where the next call continues and reads nothing. `pos` can
+be anything from 0 through `size()`, and other values raise an error. After
+seeking into the middle of a fixed window, the next one is shorter and ends
+at the usual place. `seek(0)` starts over. If a read fails, `next_window`
+raises and the next call tries the same window again.
+
+## Choosing windows yourself
+
+`select(pos)` loads the window containing `pos`. It covers
+`[pos, src.limit())`. `view(pos)` returns an `ImmSpan[Byte]` that starts at
+`pos` and can extend past `limit()` by up to `lookahead` bytes. For only the
+window, use `src.view(pos)[:src.limit() - pos]`.
 
 Staged sources need a `select` before the first `view`, which otherwise
 raises an error. A mapping can be viewed immediately.
@@ -17,6 +37,17 @@ raises an error. A mapping can be viewed immediately.
 If a record needs a known number of contiguous bytes, call
 `select(pos, minimum=n)`. A range too large for the window gets a temporary
 private mapping instead of an unbounded allocation.
+
+`select` doesn't move the position of `next_window`, so the two can be mixed.
+
+## How long bytes stay valid
+
+Bytes from `view` or `next_window` are borrowed until the next call that can
+change the source: `select`, `next_window`, `seek`, `enqueue`, `prefetch`,
+`prepare_next`, `read_into`, `use_mapping`, `attach`, `stream`, `for_each`
+or `synchronize`. Using them afterwards is a compile error, even where the
+memory happens to be unchanged. If the window is still selected, call `view`
+again. It costs nothing.
 
 ## Reading ahead
 
@@ -48,15 +79,22 @@ of 4096. Use windows for unaligned tails.
 If a parser finds that it only needs sparse ranges, `src.use_mapping()`
 switches the same open file to `mmap`. It drains pending work, releases the
 staging slots, clears direct I/O and reattaches the device with its default
-policy. Discard old views first.
+policy.
 
 ## Device transfers
 
 For parsers that need host metadata, call `prefetch(pos)` to start the
 transfer, inspect `view(pos)` on the CPU, then call `enqueue(pos, count)` for
 a device view. Treat that view as read-only and queue all its uses on the
-attached context before selecting another window. Call `synchronize()` before
-reading asynchronous results.
+attached context before selecting another window. Call `view` again if you
+need the host bytes after `enqueue`. Call `synchronize()` before reading
+asynchronous results.
+
+`for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file.
+Both keep the first error and wait for queued work before raising it.
+`for_each` attaches `ctx` with the default policy if nothing is attached, and
+the source stays attached. After `attach(ctx, share=True)` it keeps sharing.
+It raises an error if a different context is attached.
 
 `transfer_kind()` reports the normal path as a `TransferKind`:
 

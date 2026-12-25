@@ -39,10 +39,10 @@ struct Range(Movable):
             lookahead=lookahead,
         )
         self.file.attach(self.ctx, share=share)
-        var windows = ceildiv(self.file.size, width)
+        var windows = ceildiv(self.file.size(), width)
         self.first = (index * windows // devices) * width
         self.stop = min(
-            self.file.size, ((index + 1) * windows // devices) * width
+            self.file.size(), ((index + 1) * windows // devices) * width
         )
         self.value = 0
         self.seconds = 0
@@ -55,7 +55,7 @@ struct Range(Movable):
         try:
             while pos < self.stop:
                 self.file.prefetch(pos)
-                var n = min(self.stop, self.file.limit) - pos
+                var n = min(self.stop, self.file.limit()) - pos
                 var bytes = self.file.enqueue(pos, n)
                 sink.consume(self.ctx, pos, bytes)
                 pos += n
@@ -131,17 +131,17 @@ def main() raises:
                 first_device,
             )
         )
-    var size = jobs[0].file.size
+    var size = jobs[0].file.size()
     for i in range(len(jobs)):
         ref job = jobs[i]
         if (
             job.first >= job.stop
-            or job.file.size != size
-            or job.file.method == .mmap
+            or job.file.size() != size
+            or job.file.method() == .mmap
         ):
             raise Error("Need at least one staged window per device")
         if (
-            job.file.method != jobs[0].file.method
+            job.file.method() != jobs[0].file.method()
             or job.file.transfer_kind() != jobs[0].file.transfer_kind()
         ):
             raise Error("Devices selected different transfer paths")
@@ -157,7 +157,7 @@ def main() raises:
             "devices",
             devices,
             "method",
-            jobs[0].file.method,
+            jobs[0].file.method(),
             "transfer",
             jobs[0].file.transfer_kind(),
             "first_device",
@@ -199,7 +199,7 @@ def main() raises:
                 "checksum",
                 checksum,
                 "method",
-                jobs[0].file.method,
+                jobs[0].file.method(),
                 "transfer",
                 jobs[0].file.transfer_kind(),
             )

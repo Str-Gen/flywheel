@@ -3,22 +3,56 @@
 from std.ffi import external_call, get_errno
 from std.io import FileHandle, RawFileDescriptor
 from std.sys.info import CompilationTarget
-from max.gpu.host import DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext
 from max.algorithm import parallelize
-from ._binding import Binding, Bytes, CAN_BIND
+from ._binding import Binding, CAN_BIND
 from ._posix import Region, pread_all
 from ._ring import Ring
 from .method import ReadMethod, TransferKind
 
 
-trait DeviceConsumer(Movable):
+# An origin inside a FileWindows, in the way List tracks its elements. Every
+# mut self call invalidates it, so using a stale view does not compile.
+# _get_owned_interior is private to the standard library. Keep it in this one
+# alias so that a Mojo upgrade has one place to fix.
+comptime _WindowOrigin[origin: Origin] = origin._get_owned_interior["window"]
+
+
+trait DeviceConsumer:
     """Consume read-only windows on the supplied stream, in file order."""
 
     def consume(
-        mut self, ctx: DeviceContext[], offset: Int, data: Bytes
+        mut self, ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
     ) raises:
         """Enqueue work on ctx. Do not retain data after returning."""
         ...
+
+
+struct Window[origin: ImmOrigin](Copyable, Sized):
+    """One window of a file, borrowed until the source is next changed.
+
+    The length excludes the lookahead, which only bytes includes.
+    """
+
+    var offset: Int
+    """File offset of the first byte."""
+    var bytes: ImmSpan[Byte, Self.origin]
+    """The window followed by any lookahead."""
+    var _count: Int
+
+    def __init__(
+        out self, offset: Int, bytes: ImmSpan[Byte, Self.origin], count: Int
+    ):
+        self.offset = offset
+        self.bytes = bytes
+        self._count = count
+
+    def __len__(self) -> Int:
+        return self._count
+
+    def body(self) -> ImmSpan[Byte, Self.origin]:
+        """The window without lookahead. Bodies never overlap."""
+        return self.bytes[: self._count]
 
 
 def _can_map(ctx: DeviceContext[]) raises -> Bool:
@@ -59,14 +93,17 @@ union _Lookahead(Movable):
 struct FileWindows(Movable):
     """Own two staging slots or a private mapping of a stable regular file.
 
-    Call select before borrowing view. The window ends at limit, with up to
-    lookahead extra bytes available to finish a record. A sequential select
-    consumes the previously submitted read. Seeking cancels no live memory.
+    Loop over next_window, or call select before borrowing view. The window
+    ends at limit, with up to lookahead extra bytes available to finish a
+    record. A sequential select consumes the previously submitted read.
+
+    Every method that can change the window takes mut self and invalidates
+    borrowed bytes. The compiler rejects their use after such a call.
     """
 
-    var size: Int
-    var limit: Int
-    var method: ReadMethod
+    var _size: Int
+    var _limit: Int
+    var _method: ReadMethod
     var _file: FileHandle
     var _storage: Region
     var _ring: Optional[Ring]
@@ -78,6 +115,7 @@ struct FileWindows(Movable):
     var _slot: Int
     var _start: Int
     var _end: Int
+    var _next: Int
     var _idle: _Lookahead
     var _fallback: Bool
     var _readers: Int
@@ -116,19 +154,19 @@ struct FileWindows(Movable):
             size if mapped else stride * (1 if size <= window_bytes else 2),
         )
         var ring: Optional[Ring] = None
-        self.method = method
+        self._method = method
         match method:
             case .uring | .direct:
                 ring = Ring()
             case .auto:
                 try:
                     ring = Ring()
-                    self.method = .uring
+                    self._method = .uring
                 except:
-                    self.method = .pread
+                    self._method = .pread
             case .mmap | .pread:
                 pass
-        self.size = size
+        self._size = size
         self._file = file^
         self._storage = storage^
         self._device = None
@@ -141,21 +179,38 @@ struct FileWindows(Movable):
         self._fallback = method == .auto
         self._slot = 0
         self._start = 0
+        self._next = 0
         self._idle = .empty()
         self._end = size if mapped else 0
-        self.limit = self._end
+        self._limit = self._end
+
+    def size(self) -> Int:
+        """File size in bytes when it was opened."""
+        return self._size
+
+    def limit(self) -> Int:
+        """File offset where the selected window ends, before lookahead."""
+        return self._limit
+
+    def method(self) -> ReadMethod:
+        """The read method in use. Never auto."""
+        return self._method
+
+    def window_bytes(self) -> Int:
+        """The configured window size, and the most stream delivers at once."""
+        return self._width
 
     def _fd(self) -> Int32:
         return RawFileDescriptor(self._file)._raw()
 
     def _count(self, pos: Int) -> Int:
-        return min(self.size - pos, self._width + self._ahead)
+        return min(self._size - pos, self._width + self._ahead)
 
     def _submit(mut self, pos: Int, slot: Int):
         var count = self._count(pos)
         var padded = (
             (count + 4095) & ~4095
-        ) if self.method == .direct else count
+        ) if self._method == .direct else count
         var fd = self._fd()
         self._ring.value().submit(
             fd,
@@ -163,7 +218,7 @@ struct FileWindows(Movable):
             pos,
             count,
             padded,
-            background=self.method == .uring and count >= (1 << 20),
+            background=self._method == .uring and count >= (1 << 20),
         )
 
     def _drain(mut self, pos: Int) raises -> Bool:
@@ -178,7 +233,7 @@ struct FileWindows(Movable):
                 String("io_uring read at ", pos, " failed, errno ", err)
             )
         self._ring = None
-        self.method = .pread
+        self._method = .pread
         return False
 
     def _finish(mut self) raises:
@@ -189,7 +244,7 @@ struct FileWindows(Movable):
         if self._drain(pos):
             self._idle = .ready(pos)
 
-    def read_into(mut self, offset: Int, dst: MutSpan[UInt8, _]) raises:
+    def read_into(mut self, offset: Int, dst: MutSpan[Byte, _]) raises:
         """Fill caller-owned storage without disturbing the current window.
 
         Any lookahead completes first and is kept for the next select.
@@ -197,12 +252,12 @@ struct FileWindows(Movable):
         For direct I/O the pointer, byte count and offset must be multiples
         of 4096. Use select to handle an unaligned file tail automatically.
         """
-        if offset < 0 or offset > self.size or len(dst) > self.size - offset:
+        if offset < 0 or offset > self._size or len(dst) > self._size - offset:
             raise Error("File range out of bounds")
         if not len(dst):
             return
         var address = Int(dst.unsafe_ptr())
-        if self.method == .direct and ((offset | address | len(dst)) & 4095):
+        if self._method == .direct and ((offset | address | len(dst)) & 4095):
             raise Error("Unaligned direct I/O request")
         self._finish()
         var fd = self._fd()
@@ -224,14 +279,14 @@ struct FileWindows(Movable):
         """Make pos available. A rare oversized record gets its own mapping."""
         if (
             pos < 0
-            or pos > self.size
+            or pos > self._size
             or minimum < 0
-            or minimum > self.size - pos
+            or minimum > self._size - pos
         ):
             raise Error("File range out of bounds")
         if (
             self._start <= pos
-            and pos < self.limit
+            and pos < self._limit
             and minimum <= self._end - pos
         ):
             return
@@ -243,18 +298,18 @@ struct FileWindows(Movable):
         if case .some(ref device) = self._device:
             device.cache = None
         self._spill = None
-        self.limit = 0
+        self._limit = 0
         self._start = 0
         self._end = 0
-        if pos == self.size:
+        if pos == self._size:
             self._start = pos
             self._end = pos
-            self.limit = pos
+            self._limit = pos
             return
-        if self.method == .mmap:
+        if self._method == .mmap:
             self._start = 0
-            self._end = self.size
-            self.limit = self.size
+            self._end = self._size
+            self._limit = self._size
             return
         var start = pos - pos % self._width
         var count = self._count(start)
@@ -266,7 +321,7 @@ struct FileWindows(Movable):
             self._spill = Region(self._fd(), pos - start + minimum, start)
             self._start = start
             self._end = pos + minimum
-            self.limit = self._end
+            self._limit = self._end
             return
         if case .ready(== start) = idle:
             self._slot = self._stride - self._slot
@@ -288,10 +343,36 @@ struct FileWindows(Movable):
                     )
         self._start = start
         self._end = start + count
-        self.limit = start + min(self.size - start, self._width)
-        if self._ring and self.limit < self.size:
-            self._submit(self.limit, self._stride - self._slot)
-            self._idle = .reading(self.limit)
+        self._limit = start + min(self._size - start, self._width)
+        if self._ring and self._limit < self._size:
+            self._submit(self._limit, self._stride - self._slot)
+            self._idle = .reading(self._limit)
+
+    def next_window(
+        mut self,
+    ) raises -> Optional[Window[_WindowOrigin[ImmOrigin(origin_of(self))]]]:
+        """Load the next window in file order, or return None at the end.
+
+        The first call starts at offset 0. A mapping is one window covering
+        the rest of the file. This position is separate from select, so the
+        two can be mixed. After an error, the next call tries again.
+        """
+        var pos = self._next
+        if pos == self._size:
+            return None
+        self.select(pos)
+        self._next = self._limit
+        return Window(pos, self.view(pos), self._limit - pos)
+
+    def seek(mut self, pos: Int) raises:
+        """Set where next_window continues, from 0 through the file size.
+
+        This reads nothing. A parser that finished a record in the lookahead
+        passes the offset just after that record.
+        """
+        if pos < 0 or pos > self._size:
+            raise Error("Seek position out of bounds")
+        self._next = pos
 
     def prepare_next(mut self):
         """Read ahead into the idle slot while the current device work runs.
@@ -300,27 +381,27 @@ struct FileWindows(Movable):
         or an active ring. A failed speculative read is retried on demand.
         """
         if (
-            self.method != .pread
+            self._method != .pread
             or self._spill
-            or not self.limit
-            or self.limit >= self.size
+            or not self._limit
+            or self._limit >= self._size
         ):
             return
-        if case .ready(== self.limit) = self._idle:
+        if case .ready(== self._limit) = self._idle:
             return
         # The previous select fenced the old slot before switching. Only
         # the current slot can still be borrowed by an accelerator.
         var rc = _read_window(
             self._fd(),
             self._storage.address + (self._stride - self._slot),
-            self.limit,
-            self._count(self.limit),
+            self._limit,
+            self._count(self._limit),
             self._readers,
         )
         if rc:
             self._idle = .empty()
         else:
-            self._idle = .ready(self.limit)
+            self._idle = .ready(self._limit)
 
     def _window(self) -> Int:
         """Host address of the byte at _start."""
@@ -330,13 +411,16 @@ struct FileWindows(Movable):
             case .none:
                 return self._storage.address + self._slot
 
-    def view(self, offset: Int) raises -> ImmSpan[UInt8, origin_of(self)]:
+    def view(
+        self, offset: Int
+    ) raises -> ImmSpan[Byte, _WindowOrigin[origin_of(self)]]:
         """Borrow initialized bytes through the lookahead or EOF.
 
-        Staged windows need a successful select first. Do not use the span
-        after the next select, which can overwrite the same memory.
+        Staged windows need a successful select first. Any later call that
+        changes this source, including enqueue, invalidates the span. Call
+        view again afterwards.
         """
-        if self.size and not self._end:
+        if self._size and not self._end:
             raise Error("No window selected. Call select before view")
         if offset < self._start or offset > self._end:
             raise Error("Offset outside selected window")
@@ -344,7 +428,7 @@ struct FileWindows(Movable):
             return {}
         var p = self._window()
         return Span(
-            unsafe_ptr=ImmPointer[UInt8, origin_of(self)](
+            unsafe_ptr=ImmPointer[Byte, _WindowOrigin[origin_of(self)]](
                 unsafe_from_address=p + (offset - self._start)
             ),
             length=self._end - offset,
@@ -358,12 +442,12 @@ struct FileWindows(Movable):
         """
         self._finish()
         self.synchronize()
-        if self.method == .mmap:
+        if self._method == .mmap:
             # A selection at EOF may have narrowed the view to zero bytes.
             self._start = 0
             return
-        var region = Region(self._fd(), self.size)
-        if self.method == .direct:
+        var region = Region(self._fd(), self._size)
+        if self._method == .direct:
             _direct(self._fd(), False)
         comptime if CAN_BIND:
             if case .some(ref device) = self._device:
@@ -382,9 +466,9 @@ struct FileWindows(Movable):
         self._idle = .empty()
         self._slot = 0
         self._start = 0
-        self._end = self.size
-        self.limit = self.size
-        self.method = .mmap
+        self._end = self._size
+        self._limit = self._size
+        self._method = .mmap
 
     def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
         """Register staging pages, or share a host-addressable mapping."""
@@ -394,19 +478,19 @@ struct FileWindows(Movable):
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
             self._ring = None
-            self.method = .mmap
-            self._storage = Region(self._fd(), self.size)
-            self.limit = self.size
-            self._end = self.size
-        var n = 0 if self.method == .mmap else self._storage.length
-        if self.method == .mmap and self.size and _can_map(ctx):
+            self._method = .mmap
+            self._storage = Region(self._fd(), self._size)
+            self._limit = self._size
+            self._end = self._size
+        var n = 0 if self._method == .mmap else self._storage.length
+        if self._method == .mmap and self._size and _can_map(ctx):
             # A unified accelerator can read a private mapping in place.
             # Register whole pages, while exposing at most the file length.
             var page = Int(external_call["getpagesize", Int32]())
-            if self.size <= Int.max - page:
-                n = (self.size + page - 1) & -page
+            if self._size <= Int.max - page:
+                n = (self._size + page - 1) & -page
                 self._storage = Region(self._fd(), n, writable=True)
-        if n == 0 and share and self.size:
+        if n == 0 and share and self._size:
             raise Error("Explicit sharing requires a writable staging window")
         self._device = Binding(ctx, self._storage.address, n, share=share)
 
@@ -429,13 +513,13 @@ struct FileWindows(Movable):
         Shared pages and mappings need no separate staging allocation.
         """
         self.select(pos)
-        if self._spill or self.method == .mmap:
+        if self._spill or self._method == .mmap:
             return
         if case .some({pages = .pinned(_), cache = .none}) = self._device:
             var bytes = self.enqueue(self._start, self._end - self._start)
             self._device.value().cache = bytes^
 
-    def enqueue(mut self, pos: Int, count: Int) raises -> Bytes:
+    def enqueue(mut self, pos: Int, count: Int) raises -> DeviceBuffer[.uint8]:
         """Read-only device bytes. Use only on the attached context before
         changing the window. Never retain a shared view after selecting again.
         """
@@ -448,8 +532,8 @@ struct FileWindows(Movable):
         if case .some(ref cache) = device.cache:
             device.pending = True
             return cache.create_sub_buffer[.uint8](pos - self._start, count)
-        var src = ImmSpan[UInt8, ImmUntrackedOrigin](
-            unsafe_ptr=ImmPointer[UInt8, ImmUntrackedOrigin](
+        var src = ImmSpan[Byte, ImmUntrackedOrigin](
+            unsafe_ptr=ImmPointer[Byte, ImmUntrackedOrigin](
                 unsafe_from_address=p + (pos - self._start)
             ),
             length=count,
@@ -460,8 +544,43 @@ struct FileWindows(Movable):
         if case .some(ref device) = self._device:
             device.fence()
 
-    def stream[C: DeviceConsumer, //](mut self, mut consumer: C) raises:
+    def stream(mut self, mut consumer: Some[DeviceConsumer]) raises:
         """Deliver all bytes once. No consumer sees overlap or EOF padding."""
+
+        def deliver(
+            ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ) raises {mut consumer}:
+            consumer.consume(ctx, offset, data)
+
+        self._deliver(deliver)
+
+    def for_each(
+        mut self,
+        ctx: DeviceContext[],
+        body: Some[
+            def(DeviceContext[], Int, DeviceBuffer[.uint8]) raises -> None
+        ],
+    ) raises:
+        """Call body(ctx, offset, data) for every window, as stream does.
+
+        Attaches ctx with the default transfer policy if no device is
+        attached. An earlier attach keeps its policy, and must have used
+        the same context.
+        """
+        comptime if CAN_BIND:
+            if case .some(ref device) = self._device:
+                if device.ctx != ctx:
+                    raise Error("A different device context is attached")
+            else:
+                self.attach(ctx)
+        self._deliver(body)
+
+    def _deliver(
+        mut self,
+        body: Some[
+            def(DeviceContext[], Int, DeviceBuffer[.uint8]) raises -> None
+        ],
+    ) raises:
         guard case .some(ref device) = self._device else:
             raise Error("Call attach before streaming to a device")
         var ctx: DeviceContext[]
@@ -471,11 +590,11 @@ struct FileWindows(Movable):
             raise Error("No accelerator target")
         try:
             var pos = 0
-            while pos < self.size:
+            while pos < self._size:
                 self.select(pos)
-                var count = min(self.limit - pos, self._width)
+                var count = min(self._limit - pos, self._width)
                 var data = self.enqueue(pos, count)
-                consumer.consume(ctx, pos, data)
+                body(ctx, pos, data)
                 pos += count
                 self.prepare_next()
         except e:
