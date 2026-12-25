@@ -47,6 +47,14 @@ def _direct(fd: Int32, enabled: Bool = True) raises:
         raise Error("O_DIRECT requires Linux")
 
 
+union _Lookahead(Movable):
+    """What the idle staging slot holds. Payloads are window offsets."""
+
+    case empty()
+    case reading(Int)
+    case ready(Int)
+
+
 struct FileWindows(Movable):
     """Own two staging slots or a private mapping of a stable regular file.
 
@@ -69,10 +77,7 @@ struct FileWindows(Movable):
     var _slot: Int
     var _start: Int
     var _end: Int
-    # The idle slot holds at most one speculative window: _next is the offset
-    # of a ring read still in flight, _ready that of a completed read.
-    var _next: Int
-    var _ready: Int
+    var _idle: _Lookahead
     var _fallback: Bool
     var _readers: Int
 
@@ -99,18 +104,15 @@ struct FileWindows(Movable):
             or lookahead > (1 << 30)
         ):
             raise Error("Invalid file or window size")
-        if (
-            method != "mmap"
-            and method != "auto"
-            and method != "pread"
-            and method != "uring"
-            and method != "direct"
-        ):
-            raise Error("Choose auto, mmap, pread, uring or direct")
-        if method == "direct":
-            _direct(fd)
-        if method == "direct" and window_bytes % page:
-            raise Error("Direct windows must be page multiples")
+        match method:
+            case "auto" | "mmap" | "pread" | "uring":
+                pass
+            case "direct":
+                _direct(fd)
+                if window_bytes % page:
+                    raise Error("Direct windows must be page multiples")
+            case _:
+                raise Error("Choose auto, mmap, pread, uring or direct")
         var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
         var mapped = method == "mmap"
         var storage = Region(
@@ -118,15 +120,18 @@ struct FileWindows(Movable):
             size if mapped else stride * (1 if size <= window_bytes else 2),
         )
         var ring: Optional[Ring] = None
-        if method == "auto" or method == "uring" or method == "direct":
-            try:
-                ring = Ring()
-            except e:
-                if method != "auto":
-                    raise e^
         self.method = String(method)
-        if method == "auto":
-            self.method = "uring" if ring else "pread"
+        match method:
+            case "uring" | "direct":
+                ring = Ring()
+            case "auto":
+                try:
+                    ring = Ring()
+                    self.method = "uring"
+                except:
+                    self.method = "pread"
+            case _:
+                pass
         self.size = size
         self._file = file^
         self._storage = storage^
@@ -140,8 +145,7 @@ struct FileWindows(Movable):
         self._fallback = method == "auto"
         self._slot = 0
         self._start = 0
-        self._next = -1
-        self._ready = -1
+        self._idle = .empty()
         self._end = size if mapped else 0
         self.limit = self._end
 
@@ -168,7 +172,9 @@ struct FileWindows(Movable):
 
     def _drain(mut self, pos: Int) raises -> Bool:
         """Retire the batch at pos. False means auto fell back to pread."""
-        var err = self._ring.value().finish()
+        guard case .some(ref ring) = self._ring else:
+            return False
+        var err = ring.finish()
         if not err:
             return True
         if not self._fallback:
@@ -181,12 +187,11 @@ struct FileWindows(Movable):
 
     def _finish(mut self) raises:
         """Retire any lookahead and keep its bytes for the next select."""
-        if self._next < 0:
+        guard case .reading(var pos) = self._idle else:
             return
-        var pos = self._next
-        self._next = -1
+        self._idle = .empty()
         if self._drain(pos):
-            self._ready = pos
+            self._idle = .ready(pos)
 
     def read_into(mut self, offset: Int, dst: MutSpan[UInt8, _]) raises:
         """Fill caller-owned storage without disturbing the current window.
@@ -237,10 +242,10 @@ struct FileWindows(Movable):
         # Always finish a speculative read before repurposing its slot.
         self._finish()
         self.synchronize()
-        var ready = self._ready
-        self._ready = -1
-        if self._device:
-            self._device.value().cache = None
+        var idle = self._idle^
+        self._idle = .empty()
+        if case .some(ref device) = self._device:
+            device.cache = None
         self._spill = None
         self.limit = 0
         self._start = 0
@@ -267,7 +272,7 @@ struct FileWindows(Movable):
             self._end = pos + minimum
             self.limit = self._end
             return
-        if start == ready:
+        if case .ready(== start) = idle:
             self._slot = self._stride - self._slot
         else:
             if self._ring:
@@ -290,7 +295,7 @@ struct FileWindows(Movable):
         self.limit = start + min(self.size - start, self._width)
         if self._ring and self.limit < self.size:
             self._submit(self.limit, self._stride - self._slot)
-            self._next = self.limit
+            self._idle = .reading(self.limit)
 
     def prepare_next(mut self):
         """Read ahead into the idle slot while the current device work runs.
@@ -303,8 +308,9 @@ struct FileWindows(Movable):
             or self._spill
             or not self.limit
             or self.limit >= self.size
-            or self._ready == self.limit
         ):
+            return
+        if case .ready(== self.limit) = self._idle:
             return
         # The previous select fenced the old slot before switching. Only
         # the current slot can still be borrowed by an accelerator.
@@ -315,7 +321,18 @@ struct FileWindows(Movable):
             self._count(self.limit),
             self._readers,
         )
-        self._ready = self.limit if not rc else -1
+        if rc:
+            self._idle = .empty()
+        else:
+            self._idle = .ready(self.limit)
+
+    def _window(self) -> Int:
+        """Host address of the byte at _start."""
+        match self._spill:
+            case .some(ref spill):
+                return spill.address
+            case .none:
+                return self._storage.address + self._slot
 
     def view(self, offset: Int) raises -> ImmSpan[UInt8, origin_of(self)]:
         """Borrow initialized bytes through the lookahead or EOF.
@@ -329,9 +346,7 @@ struct FileWindows(Movable):
             raise Error("Offset outside selected window")
         if offset == self._end:
             return {}
-        var p = self._storage.address + self._slot
-        if self._spill:
-            p = self._spill.value().address
+        var p = self._window()
         return Span(
             unsafe_ptr=ImmPointer[UInt8, origin_of(self)](
                 unsafe_from_address=p + (offset - self._start)
@@ -355,8 +370,8 @@ struct FileWindows(Movable):
         if self.method == "direct":
             _direct(self._fd(), False)
         comptime if CAN_BIND:
-            if self._device:
-                var ctx = self._device.value().ctx.copy()
+            if case .some(ref device) = self._device:
+                var ctx = device.ctx.copy()
                 self._replace_mapping(region^)
                 self.attach(ctx)
                 return
@@ -368,7 +383,7 @@ struct FileWindows(Movable):
         self._ring = None
         self._spill = None
         self._storage = region^
-        self._ready = -1
+        self._idle = .empty()
         self._slot = 0
         self._start = 0
         self._end = self.size
@@ -400,13 +415,15 @@ struct FileWindows(Movable):
         self._device = Binding(ctx, self._storage.address, n, share=share)
 
     def transfer_kind(self) -> StaticString:
-        if not self._device:
+        guard case .some(ref device) = self._device else:
             return "host"
-        if self._device.value().shared:
-            return "shared"
-        if self._device.value().pages:
-            return "pinned"
-        return "pageable"
+        match device.pages:
+            case .shared(_):
+                return "shared"
+            case .pinned(_):
+                return "pinned"
+            case .unregistered():
+                return "pageable"
 
     def prefetch(mut self, pos: Int) raises:
         """Begin a pinned transfer before parsing the corresponding host view.
@@ -415,55 +432,44 @@ struct FileWindows(Movable):
         Shared pages and mappings need no separate staging allocation.
         """
         self.select(pos)
-        if not self._device or self._spill or self.method == "mmap":
+        if self._spill or self.method == "mmap":
             return
-        ref binding = self._device.value()
-        if binding.pages and not binding.shared and not binding.cache:
-            var count = self._end - self._start
-            binding.cache = self.enqueue(self._start, count)
+        if case .some({pages = .pinned(_), cache = .none}) = self._device:
+            var bytes = self.enqueue(self._start, self._end - self._start)
+            self._device.value().cache = bytes^
 
     def enqueue(mut self, pos: Int, count: Int) raises -> Bytes:
         """Read-only device bytes. Use only on the attached context before
         changing the window. Never retain a shared view after selecting again.
         """
-        if (
-            not self._device
-            or count <= 0
-            or pos < self._start
-            or count > self._end - pos
-        ):
-            raise Error("Missing device or invalid transfer range")
-        if self._device.value().cache:
-            self._device.value().pending = True
-            return (
-                self._device.value()
-                .cache.value()
-                .create_sub_buffer[.uint8](pos - self._start, count)
-            )
+        if count <= 0 or pos < self._start or count > self._end - pos:
+            raise Error("Invalid transfer range")
         var index = -1 if self._spill else self._slot + pos - self._start
-        var p = (
-            self._spill.value().address if self._spill else self._storage.address
-            + self._slot
-        )
+        var p = self._window()
+        guard case .some(ref device) = self._device else:
+            raise Error("Call attach before enqueue")
+        if case .some(ref cache) = device.cache:
+            device.pending = True
+            return cache.create_sub_buffer[.uint8](pos - self._start, count)
         var src = ImmSpan[UInt8, ImmUntrackedOrigin](
             unsafe_ptr=ImmPointer[UInt8, ImmUntrackedOrigin](
                 unsafe_from_address=p + (pos - self._start)
             ),
             length=count,
         )
-        return self._device.value().enqueue(src, index)
+        return device.enqueue(src, index)
 
     def synchronize(mut self) raises:
-        if self._device:
-            self._device.value().fence()
+        if case .some(ref device) = self._device:
+            device.fence()
 
     def stream[C: DeviceConsumer, //](mut self, mut consumer: C) raises:
         """Deliver all bytes once. No consumer sees overlap or EOF padding."""
-        if not self._device:
+        guard case .some(ref device) = self._device else:
             raise Error("Call attach before streaming to a device")
         var ctx: DeviceContext[]
         comptime if CAN_BIND:
-            ctx = self._device.value().ctx.copy()
+            ctx = device.ctx.copy()
         else:
             raise Error("No accelerator target")
         try:

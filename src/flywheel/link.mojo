@@ -10,10 +10,13 @@ def _peer(
 ) raises -> Bool:
     if a == b:
         raise Error("Expected distinct device contexts")
-    if method == "staged":
-        return False
-    if method != "auto" and method != "peer":
-        raise Error("Choose auto, peer or staged for device transfers")
+    match method:
+        case "staged":
+            return False
+        case "auto" | "peer":
+            pass
+        case _:
+            raise Error("Choose auto, peer or staged for device transfers")
     if a.device().id == b.device().id:
         raise Error("Same-device checks require explicit staged mode")
     try:
@@ -165,14 +168,15 @@ struct _Pipeline(Movable):
         var failure: Optional[Error] = None,
     ) raises:
         def complete(i: Int) raises {imm}:
-            if i == 0:
-                a.synchronize()
-            elif i == 1:
-                b.synchronize()
-            elif i == 2:
-                self.ab.up.synchronize()
-            else:
-                self.ba.up.synchronize()
+            match i:
+                case 0:
+                    a.synchronize()
+                case 1:
+                    b.synchronize()
+                case 2:
+                    self.ab.up.synchronize()
+                case _:
+                    self.ba.up.synchronize()
 
         _join(complete, 4, failure^)
 
@@ -249,9 +253,11 @@ struct DeviceLink[dtype: DType](Movable):
     def staged_bytes(self) -> Int:
         """Total retained pinned capacity in bytes, excluding driver overhead.
         """
-        var n = len(self._from_a.value()) if self._from_a else 0
-        if self._from_b:
-            n += len(self._from_b.value())
+        var n = 0
+        if case .some(ref pool) = self._from_a:
+            n += len(pool)
+        if case .some(ref pool) = self._from_b:
+            n += len(pool)
         return n * size_of[Scalar[Self.dtype]]()
 
     def staging_slots(self) -> Int:
@@ -364,8 +370,8 @@ struct DeviceLink[dtype: DType](Movable):
             raise Error("Sending and receiving ranges must be disjoint")
         # A previous join may have reported a completion failure. Drain
         # the two additional upload streams before any allocation change.
-        if self._pipeline:
-            self._pipeline.value().join(self._a, self._b)
+        if case .some(ref pair) = self._pipeline:
+            pair.join(self._a, self._b)
         else:
             _wait(self._a, self._b)
         var failure: Optional[Error] = None
@@ -392,8 +398,7 @@ struct DeviceLink[dtype: DType](Movable):
                     # Optional resources may be unavailable. No data has
                     # been submitted, so the two-stream path is still safe.
                     self._allow_overlap = False
-            if self._pipeline:
-                ref pair = self._pipeline.value()
+            if case .some(ref pair) = self._pipeline:
                 # Scheduling an additional chunk adds two event waits.
                 # Use fewer chunks for short messages, still allowing all
                 # three slots to fit within the registered window.

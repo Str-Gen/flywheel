@@ -7,13 +7,20 @@ comptime CAN_BIND = try_default_accelerator_succeeds()
 comptime Bytes = DeviceBuffer[DType.uint8]
 
 
+union Pages(Movable):
+    """How the device reaches the registered host pages, if it can."""
+
+    case unregistered()
+    case pinned(Bytes)
+    case shared(Bytes)
+
+
 struct Binding(Movable):
     # Optional[Binding] still instantiates its element destructor in a
     # CPU-only build. Only an accelerator target ever holds a stream.
     var ctx: DeviceContext[] if CAN_BIND else NoneType
-    var pages: Optional[Bytes]
+    var pages: Pages
     var cache: Optional[Bytes]
-    var shared: Bool
     var pending: Bool
 
     def __init__(
@@ -30,44 +37,58 @@ struct Binding(Movable):
             self.ctx = None
         self.pending = False
         self.cache = None
-        self.pages = None
-        self.shared = False
+        self.pages = .unregistered()
         if length:
             # SAFETY: FileWindows owns this aligned, writable region. It
             # drops the registration and waits before unmapping the pages.
             var p = MutPointer[UInt8, MutUntrackedOrigin](
                 unsafe_from_address=address
             )
+            var pages: Bytes
             try:
-                self.pages = ctx.wrap_host_memory[.uint8](p, length)
+                pages = ctx.wrap_host_memory[.uint8](p, length)
             except:
                 if share:
                     raise Error("Device cannot share the file staging area")
                 return
+            var shared = share
             if ctx.device().is_host_unified():
+                shared = False
                 # Sharing a physical memory pool does not imply a common
                 # virtual address. Only hand out a view when the driver
                 # can resolve this particular allocation back to our pages.
                 try:
-                    var host = self.pages.value().unsafe_host_ptr()
-                    self.shared = Int(host) == address
+                    shared = Int(pages.unsafe_host_ptr()) == address
                 except:
                     pass
-                if share and not self.shared:
+                if share and not shared:
+                    self.pages = .pinned(pages^)
                     raise Error("Registered pages need an explicit copy")
+            if shared:
+                self.pages = .shared(pages^)
             else:
-                self.shared = share
+                self.pages = .pinned(pages^)
 
     def enqueue(mut self, src: ImmSpan[UInt8, _], index: Int) raises -> Bytes:
         self.pending = True
-        if self.shared and index >= 0:
-            return self.pages.value().create_sub_buffer[.uint8](index, len(src))
+        match self.pages:
+            case .shared(ref pages) if index >= 0:
+                return pages.create_sub_buffer[.uint8](index, len(src))
+            case _:
+                pass
         comptime if CAN_BIND:
             var dst = self.ctx.enqueue_create_buffer[.uint8](len(src))
             self.ctx.enqueue_copy(dst, src.unsafe_ptr())
             return dst^
         else:
             raise Error("No accelerator target")
+
+    def registered(self) -> Bool:
+        match self.pages:
+            case .unregistered():
+                return False
+            case .pinned(_) | .shared(_):
+                return True
 
     def fence(mut self) raises:
         comptime if CAN_BIND:
@@ -77,7 +98,7 @@ struct Binding(Movable):
 
     def __deinit__(deinit self):
         comptime if CAN_BIND:
-            if self.pages or self.pending:
+            if self.registered() or self.pending:
                 _ = self.pages^
                 try:
                     self.ctx.synchronize()

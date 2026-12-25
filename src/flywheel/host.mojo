@@ -34,7 +34,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
             ctx, self._memory.address, self._memory.length, share=False
         )
         self._fallback = None
-        if not self._binding.pages:
+        if not self._binding.registered():
             self._memory = Region(-1, 0)
             self._fallback = ctx.enqueue_create_host_buffer[Self.dtype](count)
 
@@ -43,13 +43,13 @@ struct HostWindow[dtype: DType](Movable, Sized):
 
     def registered(self) -> Bool:
         """Whether the private mapping was registered directly."""
-        return Bool(self._binding.pages)
+        return self._binding.registered()
 
     def span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]:
         """Borrow the host range with the same mutability as this handle."""
         var address = self._memory.address
-        if self._fallback:
-            address = Int(self._fallback.value().unsafe_ptr())
+        if case .some(ref host) = self._fallback:
+            address = Int(host.unsafe_ptr())
         # SAFETY: exactly one backing store is alive for the owner's entire
         # lifetime. The device mapping may use a different virtual address.
         return Span(
