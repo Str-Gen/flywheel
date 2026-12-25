@@ -1,7 +1,7 @@
 """Caller-sized host staging on a single MAX context."""
 
 from std.sys import size_of
-from max.gpu.host import DeviceContext, HostBuffer
+from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from ._binding import Binding
 from ._posix import Region
 
@@ -36,9 +36,10 @@ struct HostWindow[dtype: DType](Movable, Sized):
     backend declines registration, allocate a normal MAX HostBuffer. The
     logical length excludes any page rounding or runtime pool overhead.
 
-    A caller enqueuing a copy with the span's pointer must retain the
-    window and fence every participating stream before reusing or dropping
-    it. The device registration never owns the mapping.
+    Copy with upload and download, which keep the window out of reach until
+    the copy is done. To run several copies from one window, enqueue them
+    with the span's pointer instead. The caller must then retain the window
+    and fence every participating stream before reusing or dropping it.
     """
 
     var _backing: _Backing[Self.dtype]
@@ -92,3 +93,106 @@ struct HostWindow[dtype: DType](Movable, Sized):
             ),
             length=self._count,
         )
+
+    def upload(
+        deinit self,
+        ctx: DeviceContext[],
+        dst: DeviceBuffer[Self.dtype],
+        *,
+        count: Optional[Int] = None,
+    ) raises -> HostCopy[Self.dtype]:
+        """Start copying this window to dst. Call wait to get it back.
+
+        The lengths must match, unless count selects the first elements of
+        both. Any error destroys the window.
+        """
+        var n = _copy_length(self._count, len(dst), count)
+        return HostCopy(ctx, self^, dst, n, upload=True)
+
+    def download(
+        deinit self,
+        ctx: DeviceContext[],
+        src: DeviceBuffer[Self.dtype],
+        *,
+        count: Optional[Int] = None,
+    ) raises -> HostCopy[Self.dtype]:
+        """Start copying src into this window. Call wait to read the result.
+
+        The lengths must match, unless count selects the first elements of
+        both. Any error destroys the window.
+        """
+        var n = _copy_length(self._count, len(src), count)
+        return HostCopy(ctx, self^, src, n, upload=False)
+
+
+def _copy_length(host: Int, device: Int, count: Optional[Int]) raises -> Int:
+    if case .some(n) = count:
+        if n < 0 or n > min(host, device):
+            raise Error("Copy count exceeds the host window or device buffer")
+        return n
+    if host != device:
+        raise Error("Copy lengths differ. Pass count to copy a prefix")
+    return host
+
+
+def _synchronize(ctx: DeviceContext[]) raises:
+    ctx.synchronize()
+
+
+struct HostCopy[dtype: DType](
+    not Deinitable else "call wait() to get the host window back", Movable
+):
+    """A queued copy that owns its host window until wait returns it.
+
+    The window cannot be read, changed or dropped during the copy, and
+    forgetting to wait does not compile.
+    """
+
+    var _ctx: DeviceContext[]
+    var _host: HostWindow[Self.dtype]
+
+    def __init__(
+        out self,
+        ctx: DeviceContext[],
+        var host: HostWindow[Self.dtype],
+        device: DeviceBuffer[Self.dtype],
+        count: Int,
+        *,
+        upload: Bool,
+    ) raises:
+        try:
+            if count:
+                var part = device.create_sub_buffer[Self.dtype](0, count)
+                if upload:
+                    ctx.enqueue_copy(part, host.span().unsafe_ptr())
+                else:
+                    ctx.enqueue_copy(host.span().unsafe_ptr(), part)
+        except e:
+            _drain(ctx, host^)
+            raise e^
+        self._ctx = ctx.copy()
+        self._host = host^
+
+    def wait[
+        sync: def(DeviceContext[]) thin raises -> None = _synchronize
+    ](deinit self) raises -> HostWindow[Self.dtype]:
+        """Finish all work queued on the context and return the window.
+
+        An error destroys the window after one more attempt to drain.
+        """
+        try:
+            sync(self._ctx)
+        except e:
+            _drain(self._ctx, self._host^)
+            raise e^
+        return self._host^
+
+
+def _drain[dt: DType](ctx: DeviceContext[], var host: HostWindow[dt]):
+    try:
+        ctx.synchronize()
+    except:
+        pass
+    # Mojo destroys values after their last use. This one keeps the memory
+    # alive until the stream has drained.
+    _ = host^

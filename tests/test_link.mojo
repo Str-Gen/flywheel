@@ -308,6 +308,76 @@ def staging(ctx: DeviceContext[]) raises:
         var moved = window^
         assert_equal(moved.registered(), registered)
         assert_equal(moved.span()[count - 1], UInt32(count + 72))
+        owned_copies(ctx, moved^, count)
+        # Force the MAX host buffer that a declined registration falls back to.
+        var fallback = HostWindow[.uint32](_unregistered=ctx, count=count)
+        assert_true(not fallback.registered())
+        owned_copies(ctx, fallback^, count)
+    failed_wait(ctx, HostWindow[.uint32](ctx, _LARGE))
+    failed_wait(ctx, HostWindow[.uint32](_unregistered=ctx, count=_LARGE))
+
+
+def owned_copies(
+    ctx: DeviceContext[], var host: HostWindow[.uint32], count: Int
+) raises:
+    var gpu = ctx.enqueue_create_buffer[.uint32](count)
+    for i in range(count):
+        host.span()[i] = UInt32(i ^ 0x5A5A)
+    host = host^.upload(ctx, gpu).wait()
+    for i in range(count):
+        host.span()[i] = 7
+    # A prefix leaves the rest of the destination alone, in both directions.
+    var part = count // 2
+    host = host^.download(ctx, gpu, count=part).wait()
+    for i in range(count):
+        assert_equal(host.span()[i], UInt32(i ^ 0x5A5A) if i < part else 7)
+    host = host^.upload(ctx, gpu, count=0).wait()
+    host = host^.download(ctx, gpu).wait()
+    for i in range(count):
+        assert_equal(host.span()[i], UInt32(i ^ 0x5A5A))
+    for bad in [-1, count + 1, Int.max]:
+        with assert_raises(contains="count"):
+            var window = HostWindow[.uint32](ctx, count)
+            _ = window^.upload(ctx, gpu, count=bad).wait()
+    var longer = ctx.enqueue_create_buffer[.uint32](count + 1)
+    with assert_raises(contains="lengths differ"):
+        var window = HostWindow[.uint32](ctx, count)
+        _ = window^.upload(ctx, longer).wait()
+    with assert_raises(contains="lengths differ"):
+        var window = HostWindow[.uint32](ctx, count)
+        _ = window^.download(ctx, longer).wait()
+    with assert_raises(contains="count"):
+        _ = host^.download(ctx, longer, count=count + 1).wait()
+
+
+comptime _LARGE = 16 << 20
+
+
+def _broken(ctx: DeviceContext[]) raises:
+    raise Error("Injected fence failure")
+
+
+def failed_wait(ctx: DeviceContext[], var host: HostWindow[.uint32]) raises:
+    """A failed wait must drain the stream before it releases the window."""
+    var gpu = ctx.enqueue_create_buffer[.uint32](_LARGE)
+    gpu.enqueue_fill(41)
+    var witness = HostWindow[.uint32](ctx, _LARGE)
+    witness.span()[_LARGE - 1] = 0
+    ctx.synchronize()
+    var copy = host^.download(ctx, gpu)
+    # Queued behind the owned copy. It is only complete after a full drain.
+    # A raising call may not skip wait, so its error is handled here.
+    var queued = True
+    try:
+        ctx.enqueue_copy(witness.span().unsafe_ptr(), gpu)
+    except:
+        queued = False
+    with assert_raises(contains="Injected"):
+        _ = copy^.wait[_broken]()
+    assert_true(queued)
+    var last = witness.span()[_LARGE - 1]
+    ctx.synchronize()
+    assert_equal(last, 41)
 
 
 def main() raises:

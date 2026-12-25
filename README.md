@@ -252,17 +252,31 @@ def main() raises:
     var values = host.span()
     for i in range(len(values)):
         values[i] = UInt32(i)
-    try:
-        ctx.enqueue_copy(gpu, values.unsafe_ptr())
-    finally:
-        ctx.synchronize()                # finish the copy first
-        _ = host^                        # then release the memory
+    var copy = host^.upload(ctx, gpu)    # host can't be used from here
+    host = copy^.wait()                  # until the copy is done
+
+    host = host^.download(ctx, gpu).wait()
+    print("last value:", host.span()[len(host) - 1])
 ```
 
-The memory starts uninitialized. Copies are asynchronous, so synchronize
-every stream that uses the buffer before you reuse or drop it, even after an
-error. Only use its pointer as the host side of a copy. If registration
-fails, `HostWindow` uses a MAX host buffer and `registered()` returns false.
+Copies run in the background, and `upload` and `download` take the window
+until `wait` gives it back. Using the window too early, or forgetting to
+`wait`, is a compile error.
+
+- The device buffer must have the same length as the window. To copy only the
+  first `n` elements of both, pass `count=n`.
+- `wait` finishes all work queued on that context, not only the copy.
+- Calls that can raise an error don't compile between the copy and `wait`,
+  because an error would skip the `wait`. Handle it there with `try`, or call
+  `wait` first.
+- If `upload`, `download` or `wait` raises an error, the window is gone. Make
+  a new one.
+- The memory starts uninitialized. If registration fails, `HostWindow` uses a
+  MAX host buffer and `registered()` returns false.
+
+To run several copies from one window at once, pass `span().unsafe_ptr()` to
+`ctx.enqueue_copy` yourself. Nothing is checked then. Synchronize every
+stream that uses the window before you reuse or drop it, even after an error.
 
 ## Move buffers between two GPUs
 
@@ -320,7 +334,9 @@ tuning.
 
 **`Window`**: `offset`, `bytes`, `body()`, `len()`
 
-**`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`
+**`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`,
+`upload(ctx, dst, count=None)`, `download(ctx, src, count=None)`. The last two
+return a `HostCopy`, whose only method is `wait()`.
 
 **`DeviceLink[dtype](a, b, *, method=.auto, window_bytes=16 << 20, overlap=True)`**:
 `send(src, dst)`, `exchange(send_a, send_b, receive_a, receive_b)`,
