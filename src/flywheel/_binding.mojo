@@ -26,11 +26,11 @@ struct Binding(Movable):
     def __init__(
         out self,
         ctx: DeviceContext[],
-        address: Int,
-        length: Int,
+        host: MutSpan[Byte, _],
         *,
         share: Bool,
     ) raises:
+        """Register host, unless it is empty. The owner drops this first."""
         comptime if CAN_BIND:
             self.ctx = ctx.copy()
         else:
@@ -38,15 +38,13 @@ struct Binding(Movable):
         self.pending = False
         self.cache = None
         self.pages = .unregistered()
-        if length:
-            # SAFETY: FileWindows owns this aligned, writable region. It
-            # drops the registration and waits before unmapping the pages.
-            var p = MutPointer[UInt8, MutUntrackedOrigin](
-                unsafe_from_address=address
-            )
+        if len(host):
+            # SAFETY: the owner's region is aligned and writable. It drops
+            # the registration and waits before unmapping the pages.
+            var p = host.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             var pages: Bytes
             try:
-                pages = ctx.wrap_host_memory[.uint8](p, length)
+                pages = ctx.wrap_host_memory[.uint8](p, len(host))
             except:
                 if share:
                     raise Error("Device cannot share the file staging area")
@@ -58,7 +56,7 @@ struct Binding(Movable):
                 # virtual address. Only hand out a view when the driver
                 # can resolve this particular allocation back to our pages.
                 try:
-                    shared = Int(pages.unsafe_host_ptr()) == address
+                    shared = Int(pages.unsafe_host_ptr()) == Int(p)
                 except:
                     pass
                 if share and not shared:
@@ -69,7 +67,7 @@ struct Binding(Movable):
             else:
                 self.pages = .pinned(pages^)
 
-    def enqueue(mut self, src: ImmSpan[UInt8, _], index: Int) raises -> Bytes:
+    def enqueue(mut self, src: ImmSpan[Byte, _], index: Int) raises -> Bytes:
         self.pending = True
         match self.pages:
             case .shared(ref pages) if index >= 0:

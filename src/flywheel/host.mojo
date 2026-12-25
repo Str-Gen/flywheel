@@ -51,7 +51,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
         if count <= 0 or count > Int.max // item:
             raise Error("Invalid host staging length")
         var memory = Region(-1, count * item)
-        var binding = Binding(ctx, memory.address, memory.length, share=False)
+        var binding = Binding(ctx, memory.bytes(), share=False)
         if binding.registered():
             self._backing = .mapping(_Registered(binding^, memory^))
             self._count = count
@@ -79,20 +79,26 @@ struct HostWindow[dtype: DType](Movable, Sized):
 
     def span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]:
         """Borrow the host range with the same mutability as this handle."""
-        var address: Int
+        comptime Item = Pointer[Scalar[Self.dtype], origin_of(self)]
+        # SAFETY: the backing store lives as long as this handle, holds
+        # _count elements and is page or runtime aligned. The device mapping
+        # may use a different virtual address.
         match self._backing:
             case .mapping(ref mapping):
-                address = mapping.memory.address
+                var bytes = mapping.memory.bytes().unsafe_ptr()
+                return Span(
+                    unsafe_ptr=bytes.unsafe_bitcast[
+                        Scalar[Self.dtype]
+                    ]().unsafe_origin_cast[origin_of(self)](),
+                    length=self._count,
+                )
             case .buffer(ref buffer):
-                address = Int(buffer.unsafe_ptr())
-        # SAFETY: the backing store lives as long as this handle. The device
-        # mapping may use a different virtual address.
-        return Span(
-            unsafe_ptr=Pointer[Scalar[Self.dtype], origin_of(self)](
-                unsafe_from_address=address
-            ),
-            length=self._count,
-        )
+                return Span(
+                    unsafe_ptr=Item(
+                        unsafe_from_address=Int(buffer.unsafe_ptr())
+                    ),
+                    length=self._count,
+                )
 
     def upload(
         deinit self,

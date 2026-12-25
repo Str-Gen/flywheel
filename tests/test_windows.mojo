@@ -358,12 +358,11 @@ def stalled_submit(path: String) raises:
     var file = open(path, "r")
     var fd = RawFileDescriptor(file)._raw()
     var data = List[UInt8](length=4096, fill=0)
-    var address = Int(data.unsafe_ptr())
     var ring = Ring()
-    ring.submit[_stalled](fd, address, 0, 4096, 4096)
+    ring.submit[_stalled](fd, Span(data), 0, 4096)
     assert_equal(ring.finish(), Int(ErrNo.EIO.value))
     # The unconsumed entry was retracted, so the ring stays usable.
-    ring.submit(fd, address, 0, 4096, 4096)
+    ring.submit(fd, Span(data), 0, 4096)
     assert_equal(ring.finish(), 0)
     check(Span(data), 0)
     _ = file^

@@ -116,17 +116,24 @@ struct Ring(Movable):
     ](
         mut self,
         fd: Int32,
-        address: Int,
+        dst: MutSpan[Byte, _],
         offset: Int,
         count: Int,
-        padded: Int,
         *,
         background: Bool = False,
     ):
-        # SAFETY: the owner drains this batch before releasing, resizing or
-        # exposing the destination. Each SQE writes a disjoint chunk. The tag
-        # gives the required length, excluding alignment padding after EOF.
+        """Start reading count bytes into dst, which may be longer to pad EOF.
+
+        The kernel writes to dst after this returns, which its origin cannot
+        express. The owner must call finish before it releases, resizes or
+        exposes dst.
+        """
         debug_assert(self._pending == 0)
+        var padded = len(dst)
+        # SAFETY: submission entries hold plain addresses. Each one covers a
+        # disjoint chunk of dst. The tag gives the required length, excluding
+        # alignment padding after EOF.
+        var address = Int(dst.unsafe_ptr())
         var entries = MutPointer[_Entry, MutUntrackedOrigin](
             unsafe_from_address=self._entries.address
         )
@@ -197,12 +204,16 @@ struct Ring(Movable):
                             unsafe_from_address=self._entries.address
                         ).unsafe_offset(c.tag >> 32)[]
                         var n = max(0, Int(c.result))
+                        # SAFETY: this entry's chunk of dst, which the owner
+                        # keeps alive until the batch is finished.
+                        var chunk = MutSpan[Byte, MutUntrackedOrigin](
+                            unsafe_ptr=MutPointer[Byte, MutUntrackedOrigin](
+                                unsafe_from_address=e.address
+                            ),
+                            length=Int(e.length),
+                        )
                         self._error = pread_all(
-                            e.fd,
-                            e.address + n,
-                            e.offset + n,
-                            wanted - n,
-                            Int(e.length) - n,
+                            e.fd, chunk[n:], e.offset + n, wanted - n
                         )
                 self._head += 1
                 self._pending -= 1

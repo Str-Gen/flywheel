@@ -212,13 +212,13 @@ struct FileWindows(Movable):
             (count + 4095) & ~4095
         ) if self._method == .direct else count
         var fd = self._fd()
+        var background = self._method == .uring and count >= (1 << 20)
         self._ring.value().submit(
             fd,
-            self._storage.address + slot,
+            self._storage.bytes()[slot : slot + padded],
             pos,
             count,
-            padded,
-            background=self._method == .uring and count >= (1 << 20),
+            background=background,
         )
 
     def _drain(mut self, pos: Int) raises -> Bool:
@@ -256,20 +256,22 @@ struct FileWindows(Movable):
             raise Error("File range out of bounds")
         if not len(dst):
             return
-        var address = Int(dst.unsafe_ptr())
-        if self._method == .direct and ((offset | address | len(dst)) & 4095):
+        if self._method == .direct and (
+            (offset | Int(dst.unsafe_ptr()) | len(dst)) & 4095
+        ):
             raise Error("Unaligned direct I/O request")
         self._finish()
         var fd = self._fd()
         for i in range(0, len(dst), 1 << 30):
             var n = min(len(dst) - i, 1 << 30)
+            var part = dst[i : i + n]
             if self._ring:
                 # This drain is mandatory even on errors. The caller may
                 # immediately reuse or drop dst on return.
-                self._ring.value().submit(fd, address + i, offset + i, n, n)
+                self._ring.value().submit(fd, part, offset + i, n)
                 _ = self._drain(offset + i)
             if not self._ring:
-                var err = pread_all(fd, address + i, offset + i, n, n)
+                var err = pread_all(fd, part, offset + i, n)
                 if err:
                     raise Error(
                         String("pread at ", offset + i, " failed, errno ", err)
@@ -330,11 +332,11 @@ struct FileWindows(Movable):
                 self._submit(start, self._slot)
                 _ = self._drain(start)
             if not self._ring:
+                var fd = self._fd()
                 var rc = _read_window(
-                    self._fd(),
-                    self._storage.address + self._slot,
+                    fd,
+                    self._storage.bytes()[self._slot : self._slot + count],
                     start,
-                    count,
                     self._readers,
                 )
                 if rc:
@@ -391,11 +393,13 @@ struct FileWindows(Movable):
             return
         # The previous select fenced the old slot before switching. Only
         # the current slot can still be borrowed by an accelerator.
+        var fd = self._fd()
+        var slot = self._stride - self._slot
+        var count = self._count(self._limit)
         var rc = _read_window(
-            self._fd(),
-            self._storage.address + (self._stride - self._slot),
+            fd,
+            self._storage.bytes()[slot : slot + count],
             self._limit,
-            self._count(self._limit),
             self._readers,
         )
         if rc:
@@ -403,13 +407,23 @@ struct FileWindows(Movable):
         else:
             self._idle = .ready(self._limit)
 
-    def _window(self) -> Int:
-        """Host address of the byte at _start."""
+    def _window(self) -> ImmSpan[Byte, _WindowOrigin[origin_of(self)]]:
+        """The selected bytes from _start, including lookahead."""
+        var count = self._end - self._start
+        comptime origin = _WindowOrigin[origin_of(self)]
+        # SAFETY: self owns both regions. The cast only narrows the origin,
+        # so that any change to self ends the borrow.
         match self._spill:
             case .some(ref spill):
-                return spill.address
+                var p = spill.bytes().unsafe_ptr()
+                return Span(
+                    unsafe_ptr=p.unsafe_origin_cast[origin](), length=count
+                )
             case .none:
-                return self._storage.address + self._slot
+                var p = self._storage.bytes()[self._slot :].unsafe_ptr()
+                return Span(
+                    unsafe_ptr=p.unsafe_origin_cast[origin](), length=count
+                )
 
     def view(
         self, offset: Int
@@ -426,13 +440,7 @@ struct FileWindows(Movable):
             raise Error("Offset outside selected window")
         if offset == self._end:
             return {}
-        var p = self._window()
-        return Span(
-            unsafe_ptr=ImmPointer[Byte, _WindowOrigin[origin_of(self)]](
-                unsafe_from_address=p + (offset - self._start)
-            ),
-            length=self._end - offset,
-        )
+        return self._window()[offset - self._start :]
 
     def use_mapping(mut self) raises:
         """Switch to sparse, mapped reads on the same open file.
@@ -492,7 +500,7 @@ struct FileWindows(Movable):
                 self._storage = Region(self._fd(), n, writable=True)
         if n == 0 and share and self._size:
             raise Error("Explicit sharing requires a writable staging window")
-        self._device = Binding(ctx, self._storage.address, n, share=share)
+        self._device = Binding(ctx, self._storage.bytes()[:n], share=share)
 
     def transfer_kind(self) -> TransferKind:
         """The normal path to the device, or host if none is attached."""
@@ -526,18 +534,21 @@ struct FileWindows(Movable):
         if count <= 0 or pos < self._start or count > self._end - pos:
             raise Error("Invalid transfer range")
         var index = -1 if self._spill else self._slot + pos - self._start
-        var p = self._window()
+        var start = pos - self._start
+        var bytes = self._window()[start : start + count]
+        # SAFETY: device is borrowed mutably below, so this borrow of self
+        # must end. The pages stay in place until the copy is fenced.
+        var src = ImmSpan[Byte, ImmUntrackedOrigin](
+            unsafe_ptr=bytes.unsafe_ptr().unsafe_origin_cast[
+                ImmUntrackedOrigin
+            ](),
+            length=count,
+        )
         guard case .some(ref device) = self._device else:
             raise Error("Call attach before enqueue")
         if case .some(ref cache) = device.cache:
             device.pending = True
             return cache.create_sub_buffer[.uint8](pos - self._start, count)
-        var src = ImmSpan[Byte, ImmUntrackedOrigin](
-            unsafe_ptr=ImmPointer[Byte, ImmUntrackedOrigin](
-                unsafe_from_address=p + (pos - self._start)
-            ),
-            length=count,
-        )
         return device.enqueue(src, index)
 
     def synchronize(mut self) raises:
@@ -615,11 +626,12 @@ struct FileWindows(Movable):
 
 
 def _read_window(
-    fd: Int32, address: Int, start: Int, count: Int, readers: Int
+    fd: Int32, dst: MutSpan[Byte, _], start: Int, readers: Int
 ) -> Int:
+    var count = len(dst)
     var tasks = min(readers, count >> 19)
     if tasks <= 1:
-        return pread_all(fd, address, start, count, count)
+        return pread_all(fd, dst, start, count)
     var errors = List[Int](length=tasks, fill=0)
     var results = errors.unsafe_ptr()
 
@@ -629,7 +641,7 @@ def _read_window(
         var lo = i * count // tasks
         var n = (i + 1) * count // tasks - lo
         results.unsafe_offset(i)[] = pread_all(
-            fd, address + lo, start + lo, n, n
+            fd, dst[lo : lo + n], start + lo, n
         )
 
     parallelize(read_part, tasks, tasks)
