@@ -58,14 +58,14 @@ def check(
     for i in range(195):
         var pos = (32539 * i) % (len(data) - width - 3)
         var n = width + 3 if i % 17 == 0 else i % 19
-        ranges.append(FileRange(Int64(pos), n))
-        ranges.append(FileRange(Int64.max, 0))
+        ranges.append(FileRange(pos, n))
+        ranges.append(FileRange(Int.max, 0))
         for j in range(n):
             expected.append(data[pos + j])
     var sink = Collect(len(expected))
     var bad: Array[FileRange, 2] = [
         FileRange(0, width + 1),
-        FileRange(Int64.max, 1),
+        FileRange(Int.max, 1),
     ]
     with assert_raises(contains="overflows"):
         feed.stream(file, Span(bad), sink)
@@ -82,7 +82,7 @@ def check(
         # The preceding complete window may be observed, but the incomplete
         # request must not be sent even when the kernel read a short prefix.
         bad[0] = FileRange(0, width)
-        bad[1] = FileRange(Int64(len(data) - 2), 3)
+        bad[1] = FileRange(len(data) - 2, 3)
         sink.stop = 0
         with assert_raises(contains="unexpected EOF"):
             feed.stream(file, Span(bad), sink)
@@ -120,7 +120,7 @@ def main() raises:
         for slots in [1, 2, 3]:
             for sync in [True, False]:
                 var reader = PositionedReader.synchronous() if sync else PositionedReader(
-                    require_ring=require
+                    allow_fallback=not require
                 )
                 var width = 511 if slots == 1 else 65537
                 var feed = PositionedFeed(

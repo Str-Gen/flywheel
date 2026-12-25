@@ -25,6 +25,10 @@ def run(
     feed.stream(file, Span(ranges), sink)
 ```
 
+`PositionedReader()` raises an error if io_uring is unavailable. Pass
+`allow_fallback=True` to use `pread` instead. `feed.method()` reports which
+one is in use.
+
 The example delivers 1,541 bytes starting at logical offset zero. Offsets
 describe the concatenation. Duplicate source bytes appear twice. A consumer
 can receive multiple ranges together and a range can span multiple calls.
@@ -58,7 +62,10 @@ succeeds, this experiment does not demonstrate direct storage-to-device I/O.
 ## Build and verification
 
 Use a separate `io_uring` checkout with `FileRange.total_bytes` and
-`PositionedReader.read_many_into_at` (tested at `b73fbc3`). From the
+`PositionedReader.read_many_into_at`. This version was tested with commits
+`82f3525` and `a6117dd`, which are newer than `main` (`fffa66a`). It needs
+`82f3525` or later, where offsets are `Int` and `allow_fallback` replaces
+`require_ring`. From the
 Flywheel directory, set `IO` to that checkout and use Mojo 1.3.0 and
 MAX 26.8.0. No dependency changes to either environment are needed.
 
@@ -72,7 +79,8 @@ pixi run --locked mojo build -I build -I "$IO/build" -I examples "$p/benchmark.m
 ```
 
 On a host that denies ring setup, replace `--require-ring` with
-`--require-fallback`. The latter verifies automatic selection of `pread`.
+`--require-fallback`. The latter verifies that `allow_fallback=True` selects
+`pread`.
 Both tests also force a synchronous reader. Each verifies every byte in
 logical order with guard bytes, zero-length and overlapping ranges,
 partial tails, an invalid late offset, cancellation after a queued copy,

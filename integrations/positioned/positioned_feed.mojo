@@ -117,7 +117,7 @@ struct PositionedFeed(Movable):
                 var r = ranges[at]
                 var n = min(r.length - used, self._width - count, self._chunk)
                 if n:
-                    requests.append(FileRange(r.offset + Int64(used), n))
+                    requests.append(FileRange(r.offset + used, n))
                     count += n
                     used += n
                 if used == r.length:

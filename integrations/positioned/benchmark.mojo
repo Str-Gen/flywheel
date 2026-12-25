@@ -43,13 +43,13 @@ def main() raises:
     for i in range(pieces):
         var index = i // 2 + (i % 2) * ceildiv(pieces, 2) if permuted else i
         var pos = index * block
-        ranges.append(FileRange(Int64(pos), min(size - pos, block)))
+        ranges.append(FileRange(pos, min(size - pos, block)))
     var start = perf_counter()
     var ctx = DeviceContext()
     var ready = perf_counter()
     var reader = (
         PositionedReader.synchronous() if method
-        == "pread" else PositionedReader(require_ring=method == "uring")
+        == "pread" else PositionedReader(allow_fallback=method == "auto")
     )
     var feed = PositionedFeed(ctx, reader^, width, slots=slots, chunk=block)
     ctx.synchronize()
