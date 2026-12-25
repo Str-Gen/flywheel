@@ -6,6 +6,29 @@ from ._binding import Binding
 from ._posix import Region
 
 
+struct _Registered(Movable):
+    """A private mapping and the device registration that borrows it."""
+
+    var binding: Binding
+    var memory: Region
+
+    def __init__(out self, var binding: Binding, var memory: Region):
+        self.binding = binding^
+        self.memory = memory^
+
+    def __deinit__(deinit self):
+        # Binding joins the queued unregistration before Region unmaps.
+        _ = self.binding^
+        _ = self.memory^
+
+
+union _Backing[dtype: DType](Movable):
+    """The one allocation behind a HostWindow."""
+
+    case mapping(_Registered)
+    case buffer(HostBuffer[Self.dtype])
+
+
 struct HostWindow[dtype: DType](Movable, Sized):
     """Fixed-capacity staging with borrowed access to uninitialized host data.
 
@@ -18,9 +41,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
     it. The device registration never owns the mapping.
     """
 
-    var _memory: Region
-    var _binding: Binding
-    var _fallback: Optional[HostBuffer[Self.dtype]]
+    var _backing: _Backing[Self.dtype]
     var _count: Int
 
     def __init__(out self, ctx: DeviceContext[], count: Int) raises:
@@ -28,39 +49,46 @@ struct HostWindow[dtype: DType](Movable, Sized):
         comptime assert item > 0
         if count <= 0 or count > Int.max // item:
             raise Error("Invalid host staging length")
-        self._count = count
-        self._memory = Region(-1, count * item)
-        self._binding = Binding(
-            ctx, self._memory.address, self._memory.length, share=False
+        var memory = Region(-1, count * item)
+        var binding = Binding(ctx, memory.address, memory.length, share=False)
+        if binding.registered():
+            self._backing = .mapping(_Registered(binding^, memory^))
+            self._count = count
+        else:
+            self = Self(_unregistered=ctx, count=count)
+
+    def __init__(
+        out self, *, _unregistered: DeviceContext[], count: Int
+    ) raises:
+        self._backing = .buffer(
+            _unregistered.enqueue_create_host_buffer[Self.dtype](count)
         )
-        self._fallback = None
-        if not self._binding.registered():
-            self._memory = Region(-1, 0)
-            self._fallback = ctx.enqueue_create_host_buffer[Self.dtype](count)
+        self._count = count
 
     def __len__(self) -> Int:
         return self._count
 
     def registered(self) -> Bool:
         """Whether the private mapping was registered directly."""
-        return self._binding.registered()
+        match self._backing:
+            case .mapping(_):
+                return True
+            case .buffer(_):
+                return False
 
     def span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]:
         """Borrow the host range with the same mutability as this handle."""
-        var address = self._memory.address
-        if case .some(ref host) = self._fallback:
-            address = Int(host.unsafe_ptr())
-        # SAFETY: exactly one backing store is alive for the owner's entire
-        # lifetime. The device mapping may use a different virtual address.
+        var address: Int
+        match self._backing:
+            case .mapping(ref mapping):
+                address = mapping.memory.address
+            case .buffer(ref buffer):
+                address = Int(buffer.unsafe_ptr())
+        # SAFETY: the backing store lives as long as this handle. The device
+        # mapping may use a different virtual address.
         return Span(
             unsafe_ptr=Pointer[Scalar[Self.dtype], origin_of(self)](
                 unsafe_from_address=address
             ),
             length=self._count,
         )
-
-    def __deinit__(deinit self):
-        # Binding joins the queued unregistration before Region unmaps.
-        _ = self._binding^
-        _ = self._fallback^
-        _ = self._memory^
