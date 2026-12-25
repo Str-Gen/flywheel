@@ -173,11 +173,13 @@ struct FileWindows(Movable):
             case .uring | .direct:
                 ring = Ring()
             case .auto:
-                try:
-                    ring = Ring()
-                    self._method = .uring
-                except:
-                    self._method = .pread
+                self._method = .pread
+                comptime if CompilationTarget.is_linux():
+                    try:
+                        ring = Ring()
+                        self._method = .uring
+                    except:
+                        pass
             case .mmap | .pread:
                 pass
         self._size = size

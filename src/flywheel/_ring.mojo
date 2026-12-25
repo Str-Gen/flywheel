@@ -138,6 +138,8 @@ struct Ring(Movable):
     def __init__(out self) raises:
         comptime assert size_of[_Entry]() == 64 and size_of[_Result]() == 16
         comptime assert size_of[_Params]() == 120
+        comptime if not CompilationTarget.is_linux():
+            raise Error("io_uring requires Linux")
         var params = _Params()
         var rc = _syscall(_SYS_IO_URING_SETUP, _DEPTH, Int(Pointer(to=params)))
         if rc < 0:
