@@ -1,12 +1,19 @@
 """Positioned reads and overlapping windows for stable regular files."""
 
+from std.math import align_up
 from std.ffi import external_call, get_errno
 from std.io import FileHandle, RawFileDescriptor
 from std.sys.info import CompilationTarget
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.algorithm import parallelize
 from ._binding import Binding, CAN_BIND
-from ._posix import Region, pread_all
+from ._posix import (
+    CHUNK_BYTES,
+    DIRECT_ALIGN,
+    MAX_READ_BYTES,
+    Region,
+    pread_all,
+)
 from ._ring import Ring
 from .method import ReadMethod, TransferKind
 
@@ -16,6 +23,13 @@ from .method import ReadMethod, TransferKind
 # _get_owned_interior is private to the standard library. Keep it in this one
 # alias so that a Mojo upgrade has one place to fix.
 comptime _WindowOrigin[origin: Origin] = origin._get_owned_interior["window"]
+
+
+# fcntl commands.
+comptime _F_GETFL = Int32(3)
+comptime _F_SETFL = Int32(4)
+# Give each parallel reader at least this much.
+comptime _READER_BYTES = 512 << 10
 
 
 trait DeviceConsumer:
@@ -70,13 +84,13 @@ def _can_map(ctx: DeviceContext[]) raises -> Bool:
 
 def _direct(fd: Int32, enabled: Bool = True) raises:
     comptime if CompilationTarget.is_linux():
-        # F_GETFL / F_SETFL. Linux arm64 inherits the ARM open flag layout.
+        # O_DIRECT. Linux arm64 inherits the ARM open flag layout.
         comptime flag = Int32(
             0o200000 if CompilationTarget.is_arm() else 0o40000
         )
-        var old = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
+        var old = external_call["fcntl", Int32](fd, _F_GETFL, Int32(0))
         var flags = (old | flag) if enabled else (old & ~flag)
-        if old < 0 or external_call["fcntl", Int32](fd, Int32(4), flags) < 0:
+        if old < 0 or external_call["fcntl", Int32](fd, _F_SETFL, flags) < 0:
             raise Error(String("O_DIRECT unavailable: ", get_errno()))
     else:
         raise Error("O_DIRECT requires Linux")
@@ -132,15 +146,15 @@ struct FileWindows(Movable):
         var file = open(path, "r")
         var size = Int(file.seek(0, 2))
         var fd = RawFileDescriptor(file)._raw()
-        var page = max(4096, Int(external_call["getpagesize", Int32]()))
+        var page = max(DIRECT_ALIGN, Int(external_call["getpagesize", Int32]()))
         if (
             size < 0
             or readers < 1
             or readers > 256
             or window_bytes < 1
-            or window_bytes > (1 << 30)
+            or window_bytes > MAX_READ_BYTES
             or lookahead < 0
-            or lookahead > (1 << 30)
+            or lookahead > MAX_READ_BYTES
         ):
             raise Error("Invalid file or window size")
         if method == .direct:
@@ -209,10 +223,10 @@ struct FileWindows(Movable):
     def _submit(mut self, pos: Int, slot: Int):
         var count = self._count(pos)
         var padded = (
-            (count + 4095) & ~4095
-        ) if self._method == .direct else count
+            align_up(count, DIRECT_ALIGN) if self._method == .direct else count
+        )
         var fd = self._fd()
-        var background = self._method == .uring and count >= (1 << 20)
+        var background = self._method == .uring and count >= CHUNK_BYTES
         self._ring.value().submit(
             fd,
             self._storage.bytes()[slot : slot + padded],
@@ -257,13 +271,13 @@ struct FileWindows(Movable):
         if not len(dst):
             return
         if self._method == .direct and (
-            (offset | Int(dst.unsafe_ptr()) | len(dst)) & 4095
+            (offset | Int(dst.unsafe_ptr()) | len(dst)) % DIRECT_ALIGN
         ):
             raise Error("Unaligned direct I/O request")
         self._finish()
         var fd = self._fd()
-        for i in range(0, len(dst), 1 << 30):
-            var n = min(len(dst) - i, 1 << 30)
+        for i in range(0, len(dst), MAX_READ_BYTES):
+            var n = min(len(dst) - i, MAX_READ_BYTES)
             var part = dst[i : i + n]
             if self._ring:
                 # This drain is mandatory even on errors. The caller may
@@ -629,7 +643,7 @@ def _read_window(
     fd: Int32, dst: MutSpan[Byte, _], start: Int, readers: Int
 ) -> Int:
     var count = len(dst)
-    var tasks = min(readers, count >> 19)
+    var tasks = min(readers, count // _READER_BYTES)
     if tasks <= 1:
         return pread_all(fd, dst, start, count)
     var errors = List[Int](length=tasks, fill=0)

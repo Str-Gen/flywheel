@@ -4,6 +4,22 @@ from std.ffi import ErrNo, external_call, get_errno
 from std.sys.info import CompilationTarget
 
 
+# Offsets, lengths and addresses of direct reads are multiples of this.
+comptime DIRECT_ALIGN = 4096
+# Split a ring batch into chunks of at least this size.
+comptime CHUNK_BYTES = 1 << 20
+# Bound a single read request, and so the window and lookahead sizes.
+comptime MAX_READ_BYTES = 1 << 30
+
+comptime _PROT_READ = Int32(1)
+comptime _PROT_WRITE = Int32(2)
+comptime _MAP_SHARED = Int32(1)
+comptime _MAP_PRIVATE = Int32(2)
+comptime _MAP_ANONYMOUS = Int32(
+    0x20 if CompilationTarget.is_linux() else 0x1000
+)
+
+
 struct Region(Movable):
     """An owned mapping. Pages mapped from a file are read-only by default."""
 
@@ -22,10 +38,12 @@ struct Region(Movable):
         # File mappings are private. Ring mappings are shared
         # with the kernel. Anonymous pages are aligned for direct disk reads
         # and for registration with a device.
-        var flags: Int32 = 1 if shared else 2
+        var flags = _MAP_SHARED if shared else _MAP_PRIVATE
         if fd == -1:
-            flags |= Int32(0x20 if CompilationTarget.is_linux() else 0x1000)
-        var prot: Int32 = 3 if shared or writable or fd == -1 else 1
+            flags |= _MAP_ANONYMOUS
+        var prot = _PROT_READ
+        if shared or writable or fd == -1:
+            prot |= _PROT_WRITE
         if size == 0:
             self.address = 0
             self.length = 0
@@ -76,7 +94,10 @@ def pread_all(
     while done < count:
         var rest = dst[done:]
         var n = external_call["pread", Int](
-            fd, rest.unsafe_ptr(), min(1 << 30, len(rest)), position + done
+            fd,
+            rest.unsafe_ptr(),
+            min(MAX_READ_BYTES, len(rest)),
+            position + done,
         )
         if n < 0:
             var err = get_errno()
