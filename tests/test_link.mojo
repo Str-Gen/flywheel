@@ -83,7 +83,7 @@ def exercise[
     var empty_b = y.create_sub_buffer[dt](0, 0)
     link.send(empty_a, empty_b)
     link.exchange(empty_a, empty_b, empty_a, empty_b)
-    var fresh = DeviceLink[dt](link)
+    var fresh = link.fresh()
     assert_equal(fresh.staged_bytes(), 0)
     assert_equal(fresh.uses_peer(), link.uses_peer())
     var outsider = DeviceContext(0)
@@ -275,7 +275,7 @@ def large(
                 assert_equal(link.staging_slots(), 1)
             elif require:
                 assert_true(link.staging_slots() > 1)
-    var fresh = DeviceLink[.uint32](link)
+    var fresh = link.fresh()
     assert_equal(fresh.staging_slots(), 0)
     print("Staging slots", link.staging_slots(), "overlap requested", overlap)
 

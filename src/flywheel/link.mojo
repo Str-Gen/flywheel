@@ -225,21 +225,24 @@ struct DeviceLink[dtype: DType](Movable):
         self._from_a = None
         self._from_b = None
 
-    def __init__(out self, other: Self):
-        """Start a fresh workspace on the same pair of streams.
-
-        This shares contexts only. All calls using those streams still need
-        external serialization.
-        """
-        self._width = other._width
-        self._allow_overlap = other._allow_overlap
+    def __init__(out self, *, _like: Self):
+        self._width = _like._width
+        self._allow_overlap = _like._allow_overlap
         self._pipeline = None
-        self._peer = other._peer
-        self._same_device = other._same_device
-        self._a = other._a.copy()
-        self._b = other._b.copy()
+        self._peer = _like._peer
+        self._same_device = _like._same_device
+        self._a = _like._a.copy()
+        self._b = _like._b.copy()
         self._from_a = None
         self._from_b = None
+
+    def fresh(self) -> Self:
+        """Make a link on the same pair of streams with no staging storage.
+
+        The two links share only their contexts. All calls using those
+        streams still need external serialization.
+        """
+        return Self(_like=self)
 
     def uses_peer(self) -> Bool:
         """True for MAX device copies. Hardware counters establish the physical route.

@@ -27,8 +27,8 @@ kernel here dereferences a remote device pointer.
   16 MiB per direction, rounded down to an element boundary. Each active
   direction grows on demand. `staged_bytes()` returns the retained payload
   capacity. A one-way call uses one window. Both directions can progress
-  together during a two-way call. `DeviceLink[dtype](link)` shares the two
-  contexts and starts with empty staging buffers.
+  together during a two-way call. `link.fresh()` makes a second link on the
+  same two contexts, with empty staging buffers.
 - With at least 2 MiB in the window and in the larger message, the link
   tries to create an upload stream per device. Three slots share the same
   window. The link targets three to six chunks, one per MiB rounded
