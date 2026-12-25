@@ -1,6 +1,6 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
-from flywheel import DeviceConsumer, FileWindows
+from flywheel import DeviceConsumer, FileWindows, ReadMethod
 from flywheel._ring import Ring
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -36,7 +36,7 @@ def check(data: ImmSpan[UInt8, _], offset: Int, mask: UInt8 = 0) raises:
             raise Error(String("Bad byte at offset ", i + offset))
 
 
-def host(path: String, mode: String) raises:
+def host(path: String, mode: ReadMethod) raises:
     var src = FileWindows(
         path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
     )
@@ -63,7 +63,7 @@ def host(path: String, mode: String) raises:
     src.select(5)
     check(src.view(5)[:91], 5)
     var data = List[UInt8](length=_WIDTH + 25, fill=91)
-    if mode != "direct":
+    if mode != .direct:
         src.read_into(83, Span(data)[3 : len(data) - 7])
         check(Span(data)[3 : len(data) - 7], 83)
         assert_equal(data[2], 91)
@@ -88,12 +88,12 @@ def host(path: String, mode: String) raises:
     print("host", mode, src.method, "OK")
     # Switch while lookahead is in flight. A former direct descriptor
     # must accept ordinary unaligned positioned reads again.
-    if src.method != "mmap":
+    if src.method != .mmap:
         src.select(11)
     src.use_mapping()
     src.select(src.size, minimum=0)
     src.use_mapping()
-    assert_equal(src.method, "mmap")
+    assert_true(src.method == .mmap)
     assert_equal(src.limit, src.size)
     check(src.view(11), 11)
     src.read_into(83, Span(data)[3:71])
@@ -133,7 +133,7 @@ struct Collect(DeviceConsumer):
             raise Error("Consumer stopped")
 
 
-def gpu(path: String, mode: String, share: Bool) raises:
+def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     var ctx = DeviceContext()
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.attach(ctx, share=share)
@@ -185,13 +185,13 @@ def gpu(path: String, mode: String, share: Bool) raises:
     check(Span(host)[:_WIDTH], 0)
 
 
-def early_drop(path: String, mode: String) raises:
+def early_drop(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.select(0)
     check(src.view(1)[:128], 1)
 
 
-def short_read(path: String, mode: String) raises:
+def short_read(path: String, mode: ReadMethod) raises:
     # A range accepted at open time may encounter EOF at completion. Use
     # positioned reads only. A mapping must never be truncated in use.
     write_file(path, _SIZE)
@@ -210,9 +210,9 @@ def short_read(path: String, mode: String) raises:
     check(src.view(0), 0)
 
 
-def unselected_view(path: String, mode: String) raises:
+def unselected_view(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
-    if src.method == "mmap":
+    if src.method == .mmap:
         # A mapping is available in full from the start.
         check(src.view(0)[:128], 0)
         return
@@ -222,7 +222,7 @@ def unselected_view(path: String, mode: String) raises:
     check(src.view(0)[:128], 0)
 
 
-def keep_lookahead(path: String, mode: String) raises:
+def keep_lookahead(path: String, mode: ReadMethod) raises:
     write_file(path, _SIZE)
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.select(0)
@@ -269,7 +269,7 @@ def stalled_submit(path: String) raises:
 
 def speculative_eof(path: String) raises:
     write_file(path, _SIZE)
-    var src = FileWindows(path, method="pread", window_bytes=_WIDTH, readers=3)
+    var src = FileWindows(path, method=.pread, window_bytes=_WIDTH, readers=3)
     src.select(0)
     # Force an error in the idle slot. Until it is selected the caller
     # can still finish using the current, fully initialized window.
@@ -284,7 +284,11 @@ def speculative_eof(path: String) raises:
 
 
 def run(path: String) raises:
-    var modes: List[String] = ["auto", "mmap", "pread"]
+    var modes: List[ReadMethod] = [.auto, .mmap, .pread]
+    for name in ["auto", "mmap", "pread", "uring", "direct"]:
+        assert_equal(String(ReadMethod.parse(name)), name)
+    with assert_raises(contains="Choose"):
+        _ = ReadMethod.parse("Mmap")
     var with_gpu = False
     var share = False
     var args = argv()
@@ -294,9 +298,9 @@ def run(path: String) raises:
         elif args[i] == "--share":
             share = True
         elif args[i] == "--uring":
-            modes.append("uring")
+            modes.append(.uring)
         elif args[i] == "--direct":
-            modes.append("direct")
+            modes.append(.direct)
         else:
             raise Error("Expected --uring, --direct, --gpu or --share")
     write_file(path, 0)
@@ -313,15 +317,15 @@ def run(path: String) raises:
         for _ in range(4):
             early_drop(path, mode)
         unselected_view(path, mode)
-        if mode != "mmap":
+        if mode != .mmap:
             short_read(path, mode)
             keep_lookahead(path, mode)
-        if mode == "uring":
+        if mode == .uring:
             stalled_submit(path)
         if with_gpu:
             comptime if _GPU:
                 gpu(path, mode, False)
-                if share and mode != "mmap":
+                if share and mode != .mmap:
                     gpu(path, mode, True)
             else:
                 raise Error("No GPU in this build")

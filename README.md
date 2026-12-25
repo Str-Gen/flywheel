@@ -132,7 +132,8 @@ See [the checksum example](examples/throughput.mojo) for a real kernel.
 ## Choose how the file is read
 
 Start with the default, `auto`. Print `src.method` to see what it chose. To
-pick one yourself, use `FileWindows(path, method="mmap")`.
+pick one yourself, use `FileWindows(path, method=.mmap)`. For a name from the
+command line, use `method=ReadMethod.parse(name)`.
 
 | Method | Try it when | Works on |
 | --- | --- | --- |
@@ -225,7 +226,7 @@ tuning.
 
 ## API at a glance
 
-**`FileWindows(path, *, method="auto", window_bytes=8 << 20, lookahead=0, readers=1)`**
+**`FileWindows(path, *, method=.auto, window_bytes=8 << 20, lookahead=0, readers=1)`**
 
 | Member | What it does |
 | --- | --- |
@@ -244,9 +245,15 @@ tuning.
 
 **`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`
 
-**`DeviceLink[dtype](a, b, *, method="auto", window_bytes=16 << 20, overlap=True)`**:
+**`DeviceLink[dtype](a, b, *, method=.auto, window_bytes=16 << 20, overlap=True)`**:
 `send(src, dst)`, `exchange(send_a, send_b, receive_a, receive_b)`,
 `uses_peer()`, `staged_bytes()`, `staging_slots()`
+
+**`ReadMethod`**: `.auto`, `.mmap`, `.pread`, `.uring`, `.direct`
+
+**`LinkMethod`**: `.auto`, `.peer`, `.staged`
+
+Both have `parse(name)` and print as the plain name, such as `mmap`.
 
 ## More documentation
 

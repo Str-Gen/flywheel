@@ -2,21 +2,17 @@
 
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceEvent
 from .host import HostWindow
+from .method import LinkMethod
 from std.sys import size_of
 
 
 def _peer(
-    a: DeviceContext[], b: DeviceContext[], method: StringSpan
+    a: DeviceContext[], b: DeviceContext[], method: LinkMethod
 ) raises -> Bool:
     if a == b:
         raise Error("Expected distinct device contexts")
-    match method:
-        case "staged":
-            return False
-        case "auto" | "peer":
-            pass
-        case _:
-            raise Error("Choose auto, peer or staged for device transfers")
+    if method == .staged:
+        return False
     if a.device().id == b.device().id:
         raise Error("Same-device checks require explicit staged mode")
     try:
@@ -25,9 +21,9 @@ def _peer(
         ) and b.device().can_access_peer(a.device()):
             return True
     except e:
-        if method == "peer":
+        if method == .peer:
             raise e^
-    if method == "peer":
+    if method == .peer:
         raise Error("Bidirectional peer access unavailable")
     return False
 
@@ -206,7 +202,7 @@ struct DeviceLink[dtype: DType](Movable):
         a: DeviceContext[],
         b: DeviceContext[],
         *,
-        method: StringSpan = "auto",
+        method: LinkMethod = .auto,
         window_bytes: Int = 16 << 20,
         overlap: Bool = True,
     ) raises:

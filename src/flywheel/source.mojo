@@ -8,6 +8,7 @@ from max.algorithm import parallelize
 from ._binding import Binding, Bytes, CAN_BIND
 from ._posix import Region, pread_all
 from ._ring import Ring
+from .method import ReadMethod
 
 
 trait DeviceConsumer(Movable):
@@ -65,7 +66,7 @@ struct FileWindows(Movable):
 
     var size: Int
     var limit: Int
-    var method: String
+    var method: ReadMethod
     var _file: FileHandle
     var _storage: Region
     var _ring: Optional[Ring]
@@ -85,7 +86,7 @@ struct FileWindows(Movable):
         out self,
         path: StringSpan,
         *,
-        method: StringSpan = "auto",
+        method: ReadMethod = .auto,
         window_bytes: Int = 8 << 20,
         lookahead: Int = 0,
         readers: Int = 1,
@@ -104,33 +105,28 @@ struct FileWindows(Movable):
             or lookahead > (1 << 30)
         ):
             raise Error("Invalid file or window size")
-        match method:
-            case "auto" | "mmap" | "pread" | "uring":
-                pass
-            case "direct":
-                _direct(fd)
-                if window_bytes % page:
-                    raise Error("Direct windows must be page multiples")
-            case _:
-                raise Error("Choose auto, mmap, pread, uring or direct")
+        if method == .direct:
+            _direct(fd)
+            if window_bytes % page:
+                raise Error("Direct windows must be page multiples")
         var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
-        var mapped = method == "mmap"
+        var mapped = method == .mmap
         var storage = Region(
             fd if mapped else Int32(-1),
             size if mapped else stride * (1 if size <= window_bytes else 2),
         )
         var ring: Optional[Ring] = None
-        self.method = String(method)
+        self.method = method
         match method:
-            case "uring" | "direct":
+            case .uring | .direct:
                 ring = Ring()
-            case "auto":
+            case .auto:
                 try:
                     ring = Ring()
-                    self.method = "uring"
+                    self.method = .uring
                 except:
-                    self.method = "pread"
-            case _:
+                    self.method = .pread
+            case .mmap | .pread:
                 pass
         self.size = size
         self._file = file^
@@ -142,7 +138,7 @@ struct FileWindows(Movable):
         self._width = window_bytes
         self._ahead = lookahead
         self._stride = stride
-        self._fallback = method == "auto"
+        self._fallback = method == .auto
         self._slot = 0
         self._start = 0
         self._idle = .empty()
@@ -159,7 +155,7 @@ struct FileWindows(Movable):
         var count = self._count(pos)
         var padded = (
             (count + 4095) & ~4095
-        ) if self.method == "direct" else count
+        ) if self.method == .direct else count
         var fd = self._fd()
         self._ring.value().submit(
             fd,
@@ -167,7 +163,7 @@ struct FileWindows(Movable):
             pos,
             count,
             padded,
-            background=self.method == "uring" and count >= (1 << 20),
+            background=self.method == .uring and count >= (1 << 20),
         )
 
     def _drain(mut self, pos: Int) raises -> Bool:
@@ -182,7 +178,7 @@ struct FileWindows(Movable):
                 String("io_uring read at ", pos, " failed, errno ", err)
             )
         self._ring = None
-        self.method = "pread"
+        self.method = .pread
         return False
 
     def _finish(mut self) raises:
@@ -206,7 +202,7 @@ struct FileWindows(Movable):
         if not len(dst):
             return
         var address = Int(dst.unsafe_ptr())
-        if self.method == "direct" and ((offset | address | len(dst)) & 4095):
+        if self.method == .direct and ((offset | address | len(dst)) & 4095):
             raise Error("Unaligned direct I/O request")
         self._finish()
         var fd = self._fd()
@@ -255,7 +251,7 @@ struct FileWindows(Movable):
             self._end = pos
             self.limit = pos
             return
-        if self.method == "mmap":
+        if self.method == .mmap:
             self._start = 0
             self._end = self.size
             self.limit = self.size
@@ -304,7 +300,7 @@ struct FileWindows(Movable):
         or an active ring. A failed speculative read is retried on demand.
         """
         if (
-            self.method != "pread"
+            self.method != .pread
             or self._spill
             or not self.limit
             or self.limit >= self.size
@@ -362,12 +358,12 @@ struct FileWindows(Movable):
         """
         self._finish()
         self.synchronize()
-        if self.method == "mmap":
+        if self.method == .mmap:
             # A selection at EOF may have narrowed the view to zero bytes.
             self._start = 0
             return
         var region = Region(self._fd(), self.size)
-        if self.method == "direct":
+        if self.method == .direct:
             _direct(self._fd(), False)
         comptime if CAN_BIND:
             if case .some(ref device) = self._device:
@@ -388,7 +384,7 @@ struct FileWindows(Movable):
         self._start = 0
         self._end = self.size
         self.limit = self.size
-        self.method = "mmap"
+        self.method = .mmap
 
     def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
         """Register staging pages, or share a host-addressable mapping."""
@@ -398,12 +394,12 @@ struct FileWindows(Movable):
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
             self._ring = None
-            self.method = "mmap"
+            self.method = .mmap
             self._storage = Region(self._fd(), self.size)
             self.limit = self.size
             self._end = self.size
-        var n = 0 if self.method == "mmap" else self._storage.length
-        if self.method == "mmap" and self.size and _can_map(ctx):
+        var n = 0 if self.method == .mmap else self._storage.length
+        if self.method == .mmap and self.size and _can_map(ctx):
             # A unified accelerator can read a private mapping in place.
             # Register whole pages, while exposing at most the file length.
             var page = Int(external_call["getpagesize", Int32]())
@@ -432,7 +428,7 @@ struct FileWindows(Movable):
         Shared pages and mappings need no separate staging allocation.
         """
         self.select(pos)
-        if self._spill or self.method == "mmap":
+        if self._spill or self.method == .mmap:
             return
         if case .some({pages = .pinned(_), cache = .none}) = self._device:
             var bytes = self.enqueue(self._start, self._end - self._start)

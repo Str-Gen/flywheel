@@ -8,7 +8,7 @@ from std.time import perf_counter
 from max.gpu import WARP_SIZE, global_idx, thread_idx
 from max.gpu.primitives import block
 from max.gpu.host import DeviceContext, DeviceBuffer
-from flywheel import FileWindows, DeviceConsumer
+from flywheel import FileWindows, DeviceConsumer, ReadMethod
 
 comptime _THREADS = WARP_SIZE * 4
 comptime _LOAD = 16
@@ -96,7 +96,7 @@ def main() raises:
             "throughput FILE cpu|gpu [auto|mmap|uring|direct|pread]"
             " [WINDOW_MiB] [RUNS]"
         )
-    var method = String(args[3]) if len(args) > 3 else String("auto")
+    var method = ReadMethod.parse(args[3]) if len(args) > 3 else ReadMethod.auto
     var width = Int(args[4]) if len(args) > 4 else 8
     var runs = Int(args[5]) if len(args) > 5 else 1
     if runs < 1 or width < 1 or width > 1024:

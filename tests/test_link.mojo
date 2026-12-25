@@ -3,7 +3,7 @@
 from std.sys import argv, size_of
 from std.testing import assert_true, assert_equal, assert_raises
 from max.gpu.host import DeviceContext, DeviceBuffer
-from flywheel import DeviceLink, HostWindow
+from flywheel import DeviceLink, HostWindow, LinkMethod
 from flywheel.link import _join
 
 
@@ -45,12 +45,12 @@ def check[dt: DType](buf: DeviceBuffer[dt], n: Int, expected: Int) raises:
 
 def exercise[
     dt: DType
-](a: DeviceContext[], b: DeviceContext[], method: String) raises:
+](a: DeviceContext[], b: DeviceContext[], method: LinkMethod) raises:
     comptime item = size_of[Scalar[dt]]()
     var link = DeviceLink[dt](a, b, method=method, window_bytes=17 * item)
     assert_equal(link.staged_bytes(), 0)
-    if method != "auto":
-        assert_equal(link.uses_peer(), method == "peer")
+    if method != .auto:
+        assert_equal(link.uses_peer(), method == .peer)
     var x = a.enqueue_create_buffer[dt](128)
     var y = b.enqueue_create_buffer[dt](128)
     var u = a.enqueue_create_buffer[dt](128)
@@ -120,7 +120,9 @@ def exercise[
         assert_equal(Int(data[64]), 58)
 
 
-def patterned(a: DeviceContext[], b: DeviceContext[], method: String) raises:
+def patterned(
+    a: DeviceContext[], b: DeviceContext[], method: LinkMethod
+) raises:
     comptime n = 4099
     comptime m = 518
     var x = a.enqueue_create_buffer[.uint32](n)
@@ -167,7 +169,7 @@ def check_range(
 def external_aliases(a: DeviceContext[], b: DeviceContext[]) raises:
     # Same-device contexts can wrap overlapping ranges of one allocation
     # with different stream identities. Keep the true owner alive throughout.
-    var link = DeviceLink[.uint32](a, b, method="staged")
+    var link = DeviceLink[.uint32](a, b, method=.staged)
     var x = a.enqueue_create_buffer[.uint32](40)
     var y = b.enqueue_create_buffer[.uint32](12)
     var z = a.enqueue_create_buffer[.uint32](12)
@@ -201,7 +203,7 @@ def external_aliases(a: DeviceContext[], b: DeviceContext[]) raises:
 def large(
     a: DeviceContext[],
     b: DeviceContext[],
-    method: String,
+    method: LinkMethod,
     overlap: Bool,
     require: Bool,
 ) raises:
@@ -312,28 +314,32 @@ def main() raises:
     check_join()
     var args = argv()
     var ordinal = Int(args[1]) if len(args) > 1 else 0
-    var method = String(args[2]) if len(args) > 2 else String("staged")
+    var method = (
+        LinkMethod.parse(args[2]) if len(args) > 2 else LinkMethod.staged
+    )
     var a = DeviceContext(0)
     var b = DeviceContext(ordinal)
     staging(a)
     with assert_raises(contains="distinct"):
-        _ = DeviceLink[.uint8](a, a, method="staged")
+        _ = DeviceLink[.uint8](a, a, method=.staged)
     with assert_raises(contains="window"):
         _ = DeviceLink[.uint32](a, b, method=method, window_bytes=3)
+    for name in ["auto", "peer", "staged"]:
+        assert_equal(String(LinkMethod.parse(name)), name)
     with assert_raises(contains="Choose"):
-        _ = DeviceLink[.uint32](a, b, method="unknown")
+        _ = LinkMethod.parse("unknown")
     if ordinal == 0:
         external_aliases(a, b)
         with assert_raises(contains="Same-device"):
-            _ = DeviceLink[.uint8](a, b, method="peer")
+            _ = DeviceLink[.uint8](a, b, method=.peer)
     exercise[.uint8](a, b, method)
     exercise[.float32](a, b, method)
     exercise[.uint64](a, b, method)
     patterned(a, b, method)
     var require = len(args) > 3 and args[3] == "--require-overlap"
     if require:
-        assert_equal(method, String("staged"))
+        assert_true(method == .staged)
     large(a, b, method, True, require)
-    if method == "staged":
+    if method == .staged:
         large(a, b, method, False, False)
     print("Transfer tests passed", ordinal, method)

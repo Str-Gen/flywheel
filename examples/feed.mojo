@@ -5,7 +5,7 @@ from std.sys import argv
 from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu.host import DeviceContext
-from flywheel import FileWindows
+from flywheel import FileWindows, ReadMethod
 from throughput import Checksum
 
 
@@ -21,7 +21,7 @@ struct Range(Movable):
     def __init__(
         out self,
         path: StaticString,
-        method: StaticString,
+        method: ReadMethod,
         width: Int,
         readers: Int,
         index: Int,
@@ -103,7 +103,8 @@ def main() raises:
         or first_device > Int.max - devices
     ):
         raise Error("Invalid window, device or repetition count")
-    if args[2] == "mmap":
+    var method = ReadMethod.parse(args[2])
+    if method == .mmap:
         raise Error("Use a bounded staging method")
     var setup = perf_counter()
     var jobs = List[Range](capacity=devices)
@@ -111,7 +112,7 @@ def main() raises:
         jobs.append(
             Range(
                 args[1],
-                args[2],
+                method,
                 width << 20,
                 readers,
                 i,
@@ -127,7 +128,7 @@ def main() raises:
         if (
             job.first >= job.stop
             or job.file.size != size
-            or job.file.method == "mmap"
+            or job.file.method == .mmap
         ):
             raise Error("Need at least one staged window per device")
         if (
