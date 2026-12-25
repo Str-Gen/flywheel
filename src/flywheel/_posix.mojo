@@ -51,6 +51,15 @@ struct Region(Movable):
             length=self.length,
         )
 
+    def unsafe_at[
+        T: AnyType
+    ](self, offset: Int) -> MutPointer[T, MutUntrackedOrigin]:
+        """Point at a T that the kernel shares through this mapping.
+
+        SAFETY: the caller keeps the region alive and the offset in bounds.
+        """
+        return {unsafe_from_address = self.address + offset}
+
     def __deinit__(deinit self):
         if self.length:
             _ = external_call["munmap", Int32](self.address, self.length)

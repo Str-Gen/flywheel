@@ -92,16 +92,14 @@ struct Ring(Movable):
         var bytes = max(Int(p[16]) + 4 * _DEPTH, Int(p[25]) + 16 * Int(p[1]))
         var q = Region(fd.fd, bytes, shared=True)
         var e = Region(fd.fd, 64 * _DEPTH, 0x10000000, shared=True)
-        var slots = _Word(unsafe_from_address=q.address + Int(p[16]))
+        var slots = q.unsafe_at[UInt32](Int(p[16]))
         for i in range(_DEPTH):
             slots.unsafe_offset(i)[] = UInt32(i)
-        self._sq_head = _Word(unsafe_from_address=q.address + Int(p[10]))
-        self._sq_tail = _Word(unsafe_from_address=q.address + Int(p[11]))
-        self._cq_head = _Word(unsafe_from_address=q.address + Int(p[20]))
-        self._cq_tail = _Word(unsafe_from_address=q.address + Int(p[21]))
-        self._results = type_of(self._results)(
-            unsafe_from_address=q.address + Int(p[25])
-        )
+        self._sq_head = q.unsafe_at[UInt32](Int(p[10]))
+        self._sq_tail = q.unsafe_at[UInt32](Int(p[11]))
+        self._cq_head = q.unsafe_at[UInt32](Int(p[20]))
+        self._cq_tail = q.unsafe_at[UInt32](Int(p[21]))
+        self._results = q.unsafe_at[_Result](Int(p[25]))
         self._mask = p[1] - 1
         self._tail = 0
         self._head = 0
@@ -134,9 +132,7 @@ struct Ring(Movable):
         # disjoint chunk of dst. The tag gives the required length, excluding
         # alignment padding after EOF.
         var address = Int(dst.unsafe_ptr())
-        var entries = MutPointer[_Entry, MutUntrackedOrigin](
-            unsafe_from_address=self._entries.address
-        )
+        var entries = self._entries.unsafe_at[_Entry](0)
         var chunk = max(
             1 << 20, ((padded + _DEPTH - 1) // _DEPTH + 4095) & ~4095
         )
@@ -200,9 +196,9 @@ struct Ring(Movable):
                         self._error = -Int(c.result)
                     else:
                         # Keep the queue drained and resume just this range.
-                        var e = ImmPointer[_Entry, ImmUntrackedOrigin](
-                            unsafe_from_address=self._entries.address
-                        ).unsafe_offset(c.tag >> 32)[]
+                        var e = self._entries.unsafe_at[_Entry](
+                            size_of[_Entry]() * (c.tag >> 32)
+                        )[]
                         var n = max(0, Int(c.result))
                         # SAFETY: this entry's chunk of dst, which the owner
                         # keeps alive until the batch is finished.
