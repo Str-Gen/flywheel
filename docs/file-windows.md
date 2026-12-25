@@ -90,7 +90,8 @@ attached context before selecting another window. Call `view` again if you
 need the host bytes after `enqueue`. Call `synchronize()` before reading
 asynchronous results.
 
-`for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file.
+`for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
+at most `window_bytes()` at a time, even with `mmap`.
 Both keep the first error and wait for queued work before raising it.
 `for_each` attaches `ctx` with the default policy if nothing is attached, and
 the source stays attached. After `attach(ctx, share=True)` it keeps sharing.

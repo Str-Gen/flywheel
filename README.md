@@ -63,8 +63,25 @@ covers the whole file.
 ### Records that cross a window boundary
 
 If you can process a record in pieces, keep a running value outside the loop.
-To find the longest line, for example, carry the current line's length into
-the next window. Records can then be any length.
+Records can then be any length. This example finds the longest line:
+
+```mojo
+from flywheel import FileWindows
+
+def main() raises:
+    var src = FileWindows("input.bin")
+    var longest = 0
+    var current = 0                      # carried into the next window
+    while case .some(window) = src.next_window():
+        for byte in window.body():
+            if byte == 10:
+                longest = max(longest, current)
+                current = 0
+            else:
+                current += 1
+    longest = max(longest, current)      # the last line may lack a newline
+    print("longest line:", longest)
+```
 
 If you need a whole record at once, ask for `lookahead` bytes. Finish the
 last record there, then use `seek` to start the next window right after it.
@@ -144,7 +161,13 @@ def main() raises:
     print("uppercase bytes:", total)
 ```
 
-- No window is larger than `window_bytes()`, so use it to size buffers.
+- `for_each` never delivers more than `window_bytes()` bytes at once, so use
+  that to size buffers. This isn't true for `next_window` with `mmap`, which
+  returns the whole file.
+- Keep the `[]` in `DeviceContext[]`. Without it, the function doesn't match
+  the type `for_each` expects.
+- The list in braces after `raises` names every outside variable the function
+  uses: `mut` for the ones it changes, `imm` for the rest.
 - **You rarely need `ctx.synchronize()` inside the function.** Work on `ctx`
   runs in order, so every window here can reuse `output`. Synchronize only if
   the CPU needs a window's result before the next window. It is allowed, but
@@ -180,7 +203,8 @@ Neither call includes lookahead. If records can cross windows, use `select`,
 
 Start with the default, `auto`. Print `src.method()` to see what it chose. To
 pick one yourself, use `FileWindows(path, method=.mmap)`. For a name from the
-command line, use `method=ReadMethod.parse(name)`.
+command line, import `ReadMethod` from `flywheel` and use
+`method=ReadMethod.parse(name)`.
 
 | Method | Try it when | Works on |
 | --- | --- | --- |

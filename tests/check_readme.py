@@ -24,6 +24,7 @@ def main():
     expected = {
         "sum of all bytes:": str(sum(data)),
         "lines:": str(len(lines)),
+        "longest line:": str(max(map(len, data.split(b"\n")))),
         "uppercase bytes:": str(sum(data.upper())),
     }
     blocks = re.findall(r"^```mojo\n(.*?)^```", (ROOT / "README.md").read_text(), re.M | re.S)
