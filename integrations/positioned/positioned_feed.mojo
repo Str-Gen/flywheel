@@ -1,10 +1,15 @@
-"""Optional Linux x86-64 bridge between exact positioned reads and Flywheel."""
+"""Optional Linux bridge between exact positioned reads and Flywheel."""
 
 from std.io import FileHandle
 from std.sys import size_of
 from max.gpu.host import DeviceContext, DeviceEvent, DeviceBuffer
-from io_uring import FileRange, PositionedReader
+from io_uring import DirectFile, FileRange, PositionedReader
 from flywheel import DeviceConsumer, HostWindow
+
+# Ranges packed into one slot. The reader keeps 32 reads in flight and takes
+# the next as each finishes, so small ranges need many more than 32 per call.
+# This bounds the request list to 64 KiB.
+comptime _MAX_REQUESTS = 4096
 
 
 struct _Slot(Movable):
@@ -81,6 +86,31 @@ struct PositionedFeed(Movable):
     ) raises:
         """Deliver all requested bytes in order with offsets relative to the batch.
         """
+        self._drained(file, ranges, consumer)
+
+    def stream(
+        mut self,
+        file: DirectFile,
+        ranges: Span[FileRange, _],
+        mut consumer: Some[DeviceConsumer],
+    ) raises:
+        """Deliver the ranges without filling the page cache.
+
+        Ranges whose offsets and lengths are multiples of
+        file.offset_alignment() are read straight into the staging slots, as
+        long as every range before them in the slot is too. Others are copied
+        once more.
+        """
+        self._drained(file, ranges, consumer)
+
+    def _drained[
+        File: AnyType, //
+    ](
+        mut self,
+        file: File,
+        ranges: Span[FileRange, _],
+        mut consumer: Some[DeviceConsumer],
+    ) raises:
         _ = FileRange.total_bytes(ranges)
         self._drain()
         self._busy = True
@@ -96,13 +126,15 @@ struct PositionedFeed(Movable):
             raise e^
         self._drain()
 
-    def _stream(
+    def _stream[
+        File: AnyType, //
+    ](
         mut self,
-        file: FileHandle,
+        file: File,
         ranges: Span[FileRange, _],
         mut consumer: Some[DeviceConsumer],
     ) raises:
-        var requests = List[FileRange](capacity=32)
+        var requests = List[FileRange](capacity=_MAX_REQUESTS)
         var at = 0
         var used = 0
         var offset = 0
@@ -112,7 +144,9 @@ struct PositionedFeed(Movable):
             var count = 0
             requests.clear()
             while (
-                at < len(ranges) and count < self._width and len(requests) < 32
+                at < len(ranges)
+                and count < self._width
+                and len(requests) < _MAX_REQUESTS
             ):
                 var r = ranges[at]
                 var n = min(r.length - used, self._width - count, self._chunk)
@@ -130,7 +164,14 @@ struct PositionedFeed(Movable):
                 # Only this slot's upload must have finished to refill it.
                 slot.uploaded.synchronize()
             var dst = slot.host.span()[:count]
-            self._reader.read_many_into_at(file, Span(requests), dst)
+            comptime if File == DirectFile:
+                self._reader.read_many_into_at(
+                    rebind[DirectFile](file), Span(requests), dst
+                )
+            else:
+                self._reader.read_many_into_at(
+                    rebind[FileHandle](file), Span(requests), dst
+                )
             # The next upload to this device allocation is on the same
             # stream as the previous consumer, so it cannot overtake it.
             var data = slot.device.create_sub_buffer[DType.uint8](0, count)

@@ -1,0 +1,3 @@
+[submodule "deps/io_uring"]
+	path = deps/io_uring
+	url = https://github.com/Str-Gen/io_uring.git

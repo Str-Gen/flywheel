@@ -17,7 +17,7 @@ def main():
             marker, expected = path.read_text().splitlines()[0].split(": ", 1)
             assert marker == "# expect", path
             result = subprocess.run(
-                ["mojo", "build", "-I", ROOT / "src", path, "-o", Path(folder) / "probe"],
+                ["mojo", "build", "-I", ROOT / "src", "-I", ROOT / "deps/io_uring", path, "-o", Path(folder) / "probe"],
                 capture_output=True, text=True,
             )
             output = result.stdout + result.stderr

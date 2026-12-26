@@ -46,7 +46,7 @@ def main():
             source = Path(folder) / "example.mojo"
             source.write_text(block)
             output = subprocess.run(
-                ["mojo", "run", "-I", ROOT / "src", source],
+                ["mojo", "run", "-I", ROOT / "src", "-I", ROOT / "deps/io_uring", source],
                 cwd=folder, check=True, stdout=subprocess.PIPE, text=True,
             ).stdout
             for label, value in expected.items():

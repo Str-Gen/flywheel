@@ -1,13 +1,10 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
 from flywheel import DeviceConsumer, FileWindows, ReadMethod
-from flywheel._ring import Ring
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv
 from max.gpu.host.info import try_default_accelerator_succeeds
-from std.ffi import ErrNo
-from std.io import RawFileDescriptor
 from std.sys import argv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_true, assert_raises
@@ -64,12 +61,12 @@ def host(path: String, mode: ReadMethod) raises:
     src.select(5)
     check(src.view(5)[:91], 5)
     var data = List[UInt8](length=_WIDTH + 25, fill=91)
-    if mode != .direct:
-        src.read_into(83, Span(data)[3 : len(data) - 7])
-        check(Span(data)[3 : len(data) - 7], 83)
-        assert_equal(data[2], 91)
-        assert_equal(data[len(data) - 7], 91)
-        check(src.view(5)[:91], 5)
+    # Direct reads accept unaligned ranges too.
+    src.read_into(83, Span(data)[3 : len(data) - 7])
+    check(Span(data)[3 : len(data) - 7], 83)
+    assert_equal(data[2], 91)
+    assert_equal(data[len(data) - 7], 91)
+    check(src.view(5)[:91], 5)
     src.read_into(src.size(), Span(data)[:0])
     for offset in [-1, _SIZE, Int.max]:
         var failed = False
@@ -349,25 +346,6 @@ def next_windows(path: String, mode: ReadMethod) raises:
     assert_true(not src.next_window())
 
 
-def _stalled(fd: Int32, count: Int) -> Int:
-    return 0
-
-
-def stalled_submit(path: String) raises:
-    write_file(path, _SIZE)
-    var file = open(path, "r")
-    var fd = RawFileDescriptor(file)._raw()
-    var data = List[UInt8](length=4096, fill=0)
-    var ring = Ring()
-    ring.submit[_stalled](fd, Span(data), 0, 4096)
-    assert_equal(ring.finish(), Int(ErrNo.EIO.value))
-    # The unconsumed entry was retracted, so the ring stays usable.
-    ring.submit(fd, Span(data), 0, 4096)
-    assert_equal(ring.finish(), 0)
-    check(Span(data), 0)
-    _ = file^
-
-
 def speculative_eof(path: String) raises:
     write_file(path, _SIZE)
     var src = FileWindows(path, method=.pread, window_bytes=_WIDTH, readers=3)
@@ -382,6 +360,42 @@ def speculative_eof(path: String) raises:
     write_file(path, _SIZE)
     src.select(_WIDTH)
     check(src.view(_WIDTH), _WIDTH)
+
+
+def failed_lookahead(path: String, mode: ReadMethod) raises:
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    # The first window is intact, but the one after it ends early.
+    write_file(path, _WIDTH + 113)
+    src.select(0)
+    src.prepare_next()
+    check(src.view(0), 0)
+    # The failure surfaces only when its window is selected.
+    with assert_raises():
+        src.select(_WIDTH)
+    write_file(path, _SIZE)
+    src.select(_WIDTH)
+    check(src.view(_WIDTH), _WIDTH)
+    # Two reads ran at once, so check that no slot got the other's bytes.
+    src.select(2 * _WIDTH)
+    check(src.view(2 * _WIDTH), 2 * _WIDTH)
+    src.select(3 * _WIDTH)
+    check(src.view(3 * _WIDTH), 3 * _WIDTH)
+
+
+def many_windows(path: String, mode: ReadMethod) raises:
+    # Small windows keep both slots busy, and each must hold its own bytes.
+    comptime width = 64 << 10
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method=mode, window_bytes=width, lookahead=5)
+    for jump in [1, 3, 2]:
+        for i in range(0, _SIZE, jump * width):
+            src.select(i)
+            check(src.view(i), i)
+    # Leave the lookahead of an abandoned position running, then go back.
+    for i in [9, 40, 10, 0, 41, 42, 9]:
+        src.select(i * width + 3)
+        check(src.view(i * width + 3), i * width + 3)
 
 
 def run(path: String) raises:
@@ -427,8 +441,8 @@ def run(path: String) raises:
         if mode != .mmap:
             short_read(path, mode)
             keep_lookahead(path, mode)
-        if mode == .uring:
-            stalled_submit(path)
+            failed_lookahead(path, mode)
+            many_windows(path, mode)
         if with_gpu:
             comptime if _GPU:
                 gpu(path, mode, False)

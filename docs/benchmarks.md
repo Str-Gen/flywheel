@@ -26,20 +26,44 @@ creation, context setup and registering memory are timed separately by the
 example or performed outside the measurement.
 
 On the local Ryzen 9 5950X and RTX 5090 with PCIe 4.0 ×16 and a Btrfs
-filesystem, the GPU checksum of 2,147,484,631 bytes was `3226356160` on
-every run. These are medians of five measurements per mode with 8 MiB
-windows, using the Linux command above on 2026-12-18.
+filesystem on a Samsung 970 EVO, the checksum of 2,147,484,631 bytes was
+`3226356160` on every run. These are medians of five measurements per mode
+with 8 MiB windows, using the Linux command above with `--backends cpu gpu` on
+2026-12-26.
 
-| Transport | Transfer | Warm GB/s | After eviction hint GB/s |
-| --- | --- | ---: | ---: |
-| `mmap` | Pageable | 13.53 | 3.06 |
-| `uring` | Pinned | 12.52 | 3.19 |
-| `direct` | Pinned | 3.08 | 3.11 |
-| `pread` | Pinned | 9.02 | 3.00 |
+| Method | CPU, warm | CPU, after eviction hint | GPU, warm | GPU, after eviction hint |
+| --- | ---: | ---: | ---: | ---: |
+| `mmap` | 22.72 | 3.31 | 14.04 | 3.17 |
+| `uring` | 23.57 | 3.57 | 18.20 | 3.51 |
+| `direct` | 3.60 | 3.58 | 3.55 | 3.54 |
+| `pread` | 13.13 | 3.19 | 17.67 | 3.24 |
+
+All rates are in GB/s. The GPU copied from pinned memory, except with `mmap`.
 
 These are full-read rates for this machine. A parser that skips payload
 pages can favor a different transport. Measure with the intended file size
 and cache state before choosing an explicit mode.
+
+## Replacing the built-in ring
+
+Flywheel used its own io_uring code until it switched to the `io_uring` package
+at v0.3.0. Both builds read a 4 GiB file in alternation on the machine above.
+Decimal GB/s, before → after. Values are medians of five rounds, or of three for
+32 MiB windows and for buffered and cached 128 MiB windows.
+
+| Cache, window | CPU `uring` | CPU `direct` | GPU `uring` | GPU `direct` |
+| --- | ---: | ---: | ---: | ---: |
+| Cold, 8 MiB | 3.42 → 3.61 | 3.02 → 3.61 | 3.18 → 3.57 | 3.06 → 3.57 |
+| Cold, 128 MiB | 3.35 → 3.27 | 2.31 → 3.57 | | 3.51 → 3.56 |
+| Cached, 8 MiB | 23.14 → 23.88 | | 17.54 → 18.34 | |
+| Cached, 32 MiB | 11.35 → 11.22 | | 12.77 → 12.83 | |
+| Cached, 128 MiB | 9.42 → 8.31 | | 10.58 → 8.88 | |
+
+- **3.6 GB/s is the most this drive delivered in any test.** A SATA SSD stayed
+  at its limit of 0.56 to 0.57 GB/s with both.
+- **Cached windows of 64 MiB and more got 10 to 16% slower**, because only 32
+  pieces run at once. Allowing more slowed cold buffered reads by up to 26%.
+  Windows of 8 MiB are more than twice as fast anyway.
 
 ## Feeding multiple accelerators
 

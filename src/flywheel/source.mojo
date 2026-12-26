@@ -2,19 +2,18 @@
 
 from std.math import align_up
 from std.ffi import external_call, get_errno
-from std.io import FileHandle, RawFileDescriptor
+from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.algorithm import parallelize
 from ._binding import Binding, CAN_BIND
 from ._posix import (
-    CHUNK_BYTES,
     DIRECT_ALIGN,
     MAX_READ_BYTES,
     Region,
     pread_all,
 )
-from ._ring import Ring
+from ._reads import OpenFile, Reads, RequestId
 from .method import ReadMethod, TransferKind
 
 
@@ -82,25 +81,26 @@ def _can_map(ctx: DeviceContext[]) raises -> Bool:
         return False
 
 
-def _direct(fd: Int32, enabled: Bool = True) raises:
+def _use_page_cache(fd: Int32) raises:
+    """Clear O_DIRECT, which would require aligned positioned reads."""
     comptime if CompilationTarget.is_linux():
-        # O_DIRECT. Linux arm64 inherits the ARM open flag layout.
+        # Linux arm64 inherits the ARM open flag layout.
         comptime flag = Int32(
             0o200000 if CompilationTarget.is_arm() else 0o40000
         )
         var old = external_call["fcntl", Int32](fd, _F_GETFL, Int32(0))
-        var flags = (old | flag) if enabled else (old & ~flag)
-        if old < 0 or external_call["fcntl", Int32](fd, _F_SETFL, flags) < 0:
-            raise Error(String("O_DIRECT unavailable: ", get_errno()))
-    else:
-        raise Error("O_DIRECT requires Linux")
+        if (
+            old < 0
+            or external_call["fcntl", Int32](fd, _F_SETFL, old & ~flag) < 0
+        ):
+            raise Error(String("Cannot clear O_DIRECT: ", get_errno()))
 
 
 union _Lookahead(Movable):
     """What the idle staging slot holds. Payloads are window offsets."""
 
     case empty()
-    case reading(Int)
+    case reading(Int, RequestId)
     case ready(Int)
 
 
@@ -109,7 +109,8 @@ struct FileWindows(Movable):
 
     Loop over next_window, or call select before borrowing view. The window
     ends at limit, with up to lookahead extra bytes available to finish a
-    record. A sequential select consumes the previously submitted read.
+    record. A sequential select consumes the read that is already running, and
+    first starts the one after it in the slot that it releases.
 
     Every method that can change the window takes mut self and invalidates
     borrowed bytes. The compiler rejects their use after such a call.
@@ -118,9 +119,10 @@ struct FileWindows(Movable):
     var _size: Int
     var _limit: Int
     var _method: ReadMethod
-    var _file: FileHandle
-    var _storage: Region
-    var _ring: Optional[Ring]
+    var _file: OpenFile
+    # Shared only with reads in flight, never between sources.
+    var _storage: ArcPointer[Region]
+    var _reads: Optional[Reads]
     var _device: Optional[Binding]
     var _spill: Optional[Region]
     var _width: Int
@@ -143,13 +145,12 @@ struct FileWindows(Movable):
         lookahead: Int = 0,
         readers: Int = 1,
     ) raises:
-        var file = open(path, "r")
-        var size = Int(file.seek(0, 2))
-        var fd = RawFileDescriptor(file)._raw()
+        var file = OpenFile(path, direct=method == .direct)
+        var size = file.size()
+        var fd = file.fd()
         var page = max(DIRECT_ALIGN, Int(external_call["getpagesize", Int32]()))
         if (
-            size < 0
-            or readers < 1
+            readers < 1
             or readers > 256
             or window_bytes < 1
             or window_bytes > MAX_READ_BYTES
@@ -157,26 +158,29 @@ struct FileWindows(Movable):
             or lookahead > MAX_READ_BYTES
         ):
             raise Error("Invalid file or window size")
-        if method == .direct:
-            _direct(fd)
-            if window_bytes % page:
-                raise Error("Direct windows must be page multiples")
+        if method == .direct and window_bytes % page:
+            raise Error("Direct windows must be page multiples")
         var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
         var mapped = method == .mmap
         var storage = Region(
             fd if mapped else Int32(-1),
             size if mapped else stride * (1 if size <= window_bytes else 2),
         )
-        var ring: Optional[Ring] = None
+        if method == .direct:
+            # btrfs reads through the page cache into untouched pages.
+            var bytes = storage.bytes()
+            for i in range(0, len(bytes), page):
+                bytes[i] = 0
+        var reads: Optional[Reads] = None
         self._method = method
         match method:
             case .uring | .direct:
-                ring = Ring()
+                reads = Reads(direct=method == .direct)
             case .auto:
                 self._method = .pread
                 comptime if CompilationTarget.is_linux():
                     try:
-                        ring = Ring()
+                        reads = Reads(direct=False)
                         self._method = .uring
                     except:
                         pass
@@ -184,10 +188,10 @@ struct FileWindows(Movable):
                 pass
         self._size = size
         self._file = file^
-        self._storage = storage^
+        self._storage = ArcPointer(storage^)
         self._device = None
         self._spill = None
-        self._ring = ring^
+        self._reads = reads^
         self._readers = readers
         self._width = window_bytes
         self._ahead = lookahead
@@ -217,81 +221,86 @@ struct FileWindows(Movable):
         return self._width
 
     def _fd(self) -> Int32:
-        return RawFileDescriptor(self._file)._raw()
+        return self._file.fd()
 
     def _count(self, pos: Int) -> Int:
         return min(self._size - pos, self._width + self._ahead)
 
-    def _submit(mut self, pos: Int, slot: Int):
+    def _start_read(mut self, pos: Int, slot: Int) raises -> RequestId:
         var count = self._count(pos)
-        var padded = (
-            align_up(count, DIRECT_ALIGN) if self._method == .direct else count
-        )
-        var fd = self._fd()
-        var background = self._method == .uring and count >= CHUNK_BYTES
-        self._ring.value().submit(
-            fd,
-            self._storage.bytes()[slot : slot + padded],
-            pos,
-            count,
-            background=background,
+        if self._method == .direct:
+            # Read whole blocks in place, except at the end of the file.
+            count = min(align_up(count, DIRECT_ALIGN), self._size - pos)
+        return self._reads.value().start(
+            self._file, pos, self._storage, slot, count
         )
 
-    def _drain(mut self, pos: Int) raises -> Bool:
-        """Retire the batch at pos. False means auto fell back to pread."""
-        guard case .some(ref ring) = self._ring else:
-            return False
-        var err = ring.finish()
-        if not err:
-            return True
-        if not self._fallback:
-            raise Error(
-                String("io_uring read at ", pos, " failed, errno ", err)
-            )
-        self._ring = None
-        self._method = .pread
-        return False
+    def _wait(mut self, id: RequestId) -> Optional[Error]:
+        """Wait for one read and return its error.
 
-    def _finish(mut self) raises:
-        """Retire any lookahead and keep its bytes for the next select."""
-        guard case .reading(var pos) = self._idle else:
+        Lookahead that finishes first becomes ready. If it failed, forget it,
+        so that selecting its window reads again and reports the error.
+        """
+        while True:
+            var done = self._reads.value().wait()
+            if case .reading(var pos, == done.id) = self._idle:
+                self._idle = .empty() if done.error else .ready(pos)
+            if done.id == id:
+                return done.error.copy()
+
+    def _finish(mut self):
+        """Wait for any lookahead and keep its bytes for the next select."""
+        if case .reading(_, var id) = self._idle:
+            _ = self._wait(id)
+
+    def _read_ahead(mut self, pos: Int) raises:
+        """Start reading the window at pos into the idle slot."""
+        if not self._reads or pos >= self._size:
             return
-        self._idle = .empty()
-        if self._drain(pos):
-            self._idle = .ready(pos)
+        match self._idle:
+            case .ready(== pos) | .reading(== pos, _):
+                return
+            case _:
+                # Unused lookahead still owns the slot until it finishes.
+                self._finish()
+        self._idle = .reading(
+            pos, self._start_read(pos, self._stride - self._slot)
+        )
+
+    def _use_pread(mut self):
+        """Give up on io_uring after auto chose it and a read failed."""
+        self._finish()
+        self._reads = None
+        self._method = .pread
 
     def read_into(mut self, offset: Int, dst: MutSpan[Byte, _]) raises:
         """Fill caller-owned storage without disturbing the current window.
 
         Any lookahead completes first and is kept for the next select.
 
-        For direct I/O the pointer, byte count and offset must be multiples
-        of 4096. Use select to handle an unaligned file tail automatically.
+        Direct reads accept any range. Those whose offset, length and address
+        are multiples of 4096 avoid a copy.
         """
         if offset < 0 or offset > self._size or len(dst) > self._size - offset:
             raise Error("File range out of bounds")
         if not len(dst):
             return
-        if self._method == .direct and (
-            (offset | Int(dst.unsafe_ptr()) | len(dst)) % DIRECT_ALIGN
-        ):
-            raise Error("Unaligned direct I/O request")
         self._finish()
-        var fd = self._fd()
+        if self._reads:
+            try:
+                self._reads.value().read_now(self._file, offset, dst)
+                return
+            except e:
+                if not self._fallback:
+                    raise e^
+                self._use_pread()
         for i in range(0, len(dst), MAX_READ_BYTES):
             var n = min(len(dst) - i, MAX_READ_BYTES)
-            var part = dst[i : i + n]
-            if self._ring:
-                # This drain is mandatory even on errors. The caller may
-                # immediately reuse or drop dst on return.
-                self._ring.value().submit(fd, part, offset + i, n)
-                _ = self._drain(offset + i)
-            if not self._ring:
-                var err = pread_all(fd, part, offset + i, n)
-                if err:
-                    raise Error(
-                        String("pread at ", offset + i, " failed, errno ", err)
-                    )
+            var err = pread_all(self._fd(), dst[i : i + n], offset + i, n)
+            if err:
+                raise Error(
+                    String("pread at ", offset + i, " failed, errno ", err)
+                )
 
     def select(mut self, pos: Int, *, minimum: Int = 1) raises:
         """Make pos available. A rare oversized record gets its own mapping."""
@@ -308,11 +317,8 @@ struct FileWindows(Movable):
             and minimum <= self._end - pos
         ):
             return
-        # Always finish a speculative read before repurposing its slot.
-        self._finish()
+        # Once the device is done, the current slot is free as well.
         self.synchronize()
-        var idle = self._idle^
-        self._idle = .empty()
         if case .some(ref device) = self._device:
             device.cache = None
         self._spill = None
@@ -341,30 +347,43 @@ struct FileWindows(Movable):
             self._end = pos + minimum
             self._limit = self._end
             return
-        if case .ready(== start) = idle:
+        var limit = start + min(self._size - start, self._width)
+        var loaded = False
+        if case .ready(== start) = self._idle:
             self._slot = self._stride - self._slot
-        else:
-            if self._ring:
-                self._submit(start, self._slot)
-                _ = self._drain(start)
-            if not self._ring:
-                var fd = self._fd()
-                var rc = _read_window(
-                    fd,
-                    self._storage.bytes()[self._slot : self._slot + count],
-                    start,
-                    self._readers,
-                )
-                if rc:
-                    raise Error(
-                        String("pread at ", start, " failed, errno ", rc)
-                    )
+            self._idle = .empty()
+            loaded = True
+        elif self._reads:
+            var id: RequestId
+            if case .reading(== start, var running) = self._idle:
+                # Take over the running read. Start the one after it before
+                # waiting, so that the disk always has work queued.
+                id = running
+                self._slot = self._stride - self._slot
+                self._idle = .empty()
+                self._read_ahead(limit)
+            else:
+                id = self._start_read(start, self._slot)
+            var error = self._wait(id)
+            if case .some(ref e) = error:
+                if not self._fallback:
+                    raise e.copy()
+                self._use_pread()
+            else:
+                loaded = True
+        if not loaded:
+            var rc = _read_window(
+                self._fd(),
+                self._storage[].bytes()[self._slot : self._slot + count],
+                start,
+                self._readers,
+            )
+            if rc:
+                raise Error(String("pread at ", start, " failed, errno ", rc))
         self._start = start
         self._end = start + count
-        self._limit = start + min(self._size - start, self._width)
-        if self._ring and self._limit < self._size:
-            self._submit(self._limit, self._stride - self._slot)
-            self._idle = .reading(self._limit)
+        self._limit = limit
+        self._read_ahead(limit)
 
     def next_window(
         mut self,
@@ -414,7 +433,7 @@ struct FileWindows(Movable):
         var count = self._count(self._limit)
         var rc = _read_window(
             fd,
-            self._storage.bytes()[slot : slot + count],
+            self._storage[].bytes()[slot : slot + count],
             self._limit,
             self._readers,
         )
@@ -436,9 +455,12 @@ struct FileWindows(Movable):
                     unsafe_ptr=p.unsafe_origin_cast[origin](), length=count
                 )
             case .none:
-                var p = self._storage.bytes()[self._slot :].unsafe_ptr()
+                var p = self._storage[].bytes()[self._slot :].unsafe_ptr()
                 return Span(
-                    unsafe_ptr=p.unsafe_origin_cast[origin](), length=count
+                    unsafe_ptr=p.unsafe_mut_cast[False]().unsafe_origin_cast[
+                        origin
+                    ](),
+                    length=count,
                 )
 
     def view(
@@ -472,7 +494,7 @@ struct FileWindows(Movable):
             return
         var region = Region(self._fd(), self._size)
         if self._method == .direct:
-            _direct(self._fd(), False)
+            _use_page_cache(self._fd())
         comptime if CAN_BIND:
             if case .some(ref device) = self._device:
                 var ctx = device.ctx.copy()
@@ -484,9 +506,9 @@ struct FileWindows(Movable):
     def _replace_mapping(mut self, var region: Region):
         # Drop all registrations before relinquishing the old backing.
         self._device = None
-        self._ring = None
+        self._reads = None
         self._spill = None
-        self._storage = region^
+        self._storage = ArcPointer(region^)
         self._idle = .empty()
         self._slot = 0
         self._start = 0
@@ -501,22 +523,23 @@ struct FileWindows(Movable):
         self._device = None
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
-            self._ring = None
+            self._reads = None
+            self._idle = .empty()
             self._method = .mmap
-            self._storage = Region(self._fd(), self._size)
+            self._storage = ArcPointer(Region(self._fd(), self._size))
             self._limit = self._size
             self._end = self._size
-        var n = 0 if self._method == .mmap else self._storage.length
+        var n = 0 if self._method == .mmap else self._storage[].length
         if self._method == .mmap and self._size and _can_map(ctx):
             # A unified accelerator can read a private mapping in place.
             # Register whole pages, while exposing at most the file length.
             var page = Int(external_call["getpagesize", Int32]())
             if self._size <= Int.max - page:
                 n = (self._size + page - 1) & -page
-                self._storage = Region(self._fd(), n, writable=True)
+                self._storage = ArcPointer(Region(self._fd(), n, writable=True))
         if n == 0 and share and self._size:
             raise Error("Explicit sharing requires a writable staging window")
-        self._device = Binding(ctx, self._storage.bytes()[:n], share=share)
+        self._device = Binding(ctx, self._storage[].bytes()[:n], share=share)
 
     def transfer_kind(self) -> TransferKind:
         """The normal path to the device, or host if none is attached."""
@@ -636,7 +659,7 @@ struct FileWindows(Movable):
 
     def __deinit__(deinit self):
         # Drop in this order even when a consumer throws or stops early.
-        _ = self._ring^
+        _ = self._reads^
         _ = self._device^
         _ = self._storage^
 

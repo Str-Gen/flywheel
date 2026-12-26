@@ -6,14 +6,11 @@ from std.sys.info import CompilationTarget
 
 # Offsets, lengths and addresses of direct reads are multiples of this.
 comptime DIRECT_ALIGN = 4096
-# Split a ring batch into chunks of at least this size.
-comptime CHUNK_BYTES = 1 << 20
 # Bound a single read request, and so the window and lookahead sizes.
 comptime MAX_READ_BYTES = 1 << 30
 
 comptime _PROT_READ = Int32(1)
 comptime _PROT_WRITE = Int32(2)
-comptime _MAP_SHARED = Int32(1)
 comptime _MAP_PRIVATE = Int32(2)
 comptime _MAP_ANONYMOUS = Int32(
     0x20 if CompilationTarget.is_linux() else 0x1000
@@ -32,17 +29,15 @@ struct Region(Movable):
         size: Int,
         offset: Int = 0,
         *,
-        shared: Bool = False,
         writable: Bool = False,
     ) raises:
-        # File mappings are private. Ring mappings are shared
-        # with the kernel. Anonymous pages are aligned for direct disk reads
-        # and for registration with a device.
-        var flags = _MAP_SHARED if shared else _MAP_PRIVATE
+        # Mappings are private. Anonymous pages are aligned for direct disk
+        # reads and for registration with a device.
+        var flags = _MAP_PRIVATE
         if fd == -1:
             flags |= _MAP_ANONYMOUS
         var prot = _PROT_READ
-        if shared or writable or fd == -1:
+        if writable or fd == -1:
             prot |= _PROT_WRITE
         if size == 0:
             self.address = 0
@@ -68,15 +63,6 @@ struct Region(Movable):
             ),
             length=self.length,
         )
-
-    def unsafe_at[
-        T: AnyType
-    ](self, offset: Int) -> MutPointer[T, MutUntrackedOrigin]:
-        """Point at a T that the kernel shares through this mapping.
-
-        SAFETY: the caller keeps the region alive and the offset in bounds.
-        """
-        return {unsafe_from_address = self.address + offset}
 
     def __deinit__(deinit self):
         if self.length:

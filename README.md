@@ -31,9 +31,13 @@ You need Mojo 1.3 and MAX 26.8, on Linux (x86-64 or AArch64) or macOS on
 Apple silicon. Clone the source and add it to your include path:
 
 ```sh
-git clone https://github.com/Str-Gen/flywheel.git
-mojo run -I flywheel/src app.mojo
+git clone --recurse-submodules https://github.com/Str-Gen/flywheel.git
+mojo run -I flywheel/src -I flywheel/deps/io_uring app.mojo
 ```
+
+The second path is the [`io_uring` package](https://github.com/Str-Gen/io_uring),
+which comes with the clone. It is needed to compile on every platform, including
+macOS, where it is never used.
 
 If your program only uses the CPU, add `--target-accelerator=none`.
 
@@ -212,7 +216,7 @@ command line, import `ReadMethod` from `flywheel` and use
 | `mmap` | You skip around the file, or it is already cached | Everywhere |
 | `pread` | You want simple, predictable reads | Everywhere |
 | `uring` | You want read-ahead and require io_uring | Linux |
-| `direct` | You want to request `O_DIRECT` reads | Linux, if the filesystem supports it |
+| `direct` | You read once from a fast disk, or the file is larger than memory | Linux, if the filesystem supports it |
 
 No method is fastest everywhere. In
 [our measurements](docs/benchmarks.md) the order changed with the state of
@@ -220,8 +224,9 @@ the page cache, so test with your own files.
 
 ### Do I need io_uring?
 
-**No, and there is nothing to install.** Flywheel includes the small amount
-of code it needs to talk to the Linux kernel directly.
+**Your system doesn't.** Compiling needs the `io_uring` package from the clone,
+but a program runs without kernel support unless you ask for `uring` or
+`direct`.
 
 - `auto` tries io_uring and falls back to `pread` if it isn't available.
   Containers often block it. On a GPU that shares memory with the CPU, `auto`
@@ -230,9 +235,8 @@ of code it needs to talk to the Linux kernel directly.
   Linux 5.6 or newer.
 - macOS never uses it.
 
-The separate [`io_uring` package](https://github.com/Str-Gen/io_uring) is only
-needed for the optional [positioned feed](integrations/positioned/README.md),
-which sends a list of chosen file ranges to a GPU on Linux x86-64.
+The optional [positioned feed](integrations/positioned/README.md) uses the same
+package to send a list of chosen file ranges to a GPU on Linux.
 
 ## Reuse a host buffer for GPU copies
 
@@ -374,10 +378,9 @@ pixi run --locked bench /path/to/file gpu
 ```
 
 Add `--uring --direct` to `test` or `test-gpu` to require those methods on
-Linux. `pixi run --locked build` writes the compiled package to `build/`. Use
-it with `-I build` and the same compiler version.
+Linux. `pixi run --locked build` writes Flywheel and `io_uring` to `build/` as
+compiled packages. Use both with `-I build` and the same compiler version.
 
 ## License
 
-See [LICENSE](LICENSE) and [NOTICE](NOTICE). The io_uring code is adapted from
-[Str-Gen/io_uring](https://github.com/Str-Gen/io_uring).
+See [LICENSE](LICENSE) and [NOTICE](NOTICE).
