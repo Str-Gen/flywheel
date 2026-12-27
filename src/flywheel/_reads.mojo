@@ -47,7 +47,9 @@ struct OpenFile(Movable):
             return RawFileDescriptor(self._file)._raw()
 
     def size(self) raises -> Int:
-        comptime _SEEK_END = Int32(2)
+        # The standard library declares lseek with a 64-bit whence. Match it, as
+        # two signatures for one C function in a program do not compile.
+        comptime _SEEK_END = 2
         var size = external_call["lseek", Int](self.fd(), Int(0), _SEEK_END)
         if size < 0:
             raise Error("Cannot determine the file size")

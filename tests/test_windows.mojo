@@ -398,6 +398,23 @@ def many_windows(path: String, mode: ReadMethod) raises:
         check(src.view(i * width + 3), i * width + 3)
 
 
+def beside_file_handle(path: String) raises:
+    """Use FileHandle.seek and FileWindows in one program.
+
+    Both call lseek. Mojo rejects a program that declares one C function with
+    two signatures, so this fails to compile if they differ.
+    """
+    var file = open(path, "r")
+    assert_equal(Int(file.seek(0, 2)), _SIZE)
+    _ = file.seek(41)
+    var src = FileWindows(path, window_bytes=_WIDTH)
+    assert_equal(src.size(), _SIZE)
+    src.select(7)
+    check(src.view(7)[:19], 7)
+    # Neither moves the other's position.
+    check(Span(file.read_bytes(19)), 41)
+
+
 def run(path: String) raises:
     var modes: List[ReadMethod] = [.auto, .mmap, .pread]
     for name in ["auto", "mmap", "pread", "uring", "direct"]:
@@ -432,6 +449,8 @@ def run(path: String) raises:
         with assert_raises(contains="Seek position"):
             empty.seek(1)
     speculative_eof(path)
+    write_file(path, _SIZE)
+    beside_file_handle(path)
     for mode in modes:
         host(path, mode)
         for _ in range(4):
