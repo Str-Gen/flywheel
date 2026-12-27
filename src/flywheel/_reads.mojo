@@ -47,13 +47,17 @@ struct OpenFile(Movable):
             return RawFileDescriptor(self._file)._raw()
 
     def size(self) raises -> Int:
-        # The standard library declares lseek with a 64-bit whence. Match it, as
-        # two signatures for one C function in a program do not compile.
         comptime _SEEK_END = 2
-        var size = external_call["lseek", Int](self.fd(), Int(0), _SEEK_END)
-        if size < 0:
-            raise Error("Cannot determine the file size")
-        return size
+        comptime if _LINUX:
+            # The standard library declares lseek with a 64-bit whence here.
+            # Match it, as two signatures for one C function do not compile.
+            var size = external_call["lseek", Int](self.fd(), Int(0), _SEEK_END)
+            if size < 0:
+                raise Error("Cannot determine the file size")
+            return size
+        else:
+            # Its declaration differs on macOS, so let it make the call.
+            return Int(self._file.seek(0, _SEEK_END))
 
 
 struct _Loan(IoBuffer):
