@@ -3,7 +3,7 @@
 **Process large files in Mojo one window at a time, on the CPU or a GPU.**
 
 Flywheel reads a file into a small, reused set of buffers. Your code handles
-one window, and with read-ahead the next can load while it works. The same
+one window, and on Linux the next one loads while it works. The same
 source can upload each window to a GPU, so you don't have to write the
 staging and synchronization yourself.
 
@@ -27,8 +27,9 @@ Flywheel gives you bytes. Parsing and decompression are up to you.
 
 ## Install
 
-You need Mojo 1.3 and MAX 26.8, on Linux (x86-64 or AArch64) or macOS on
-Apple silicon. Clone the source and add it to your include path:
+You need Linux on x86-64 or AArch64, Mojo 1.3 and MAX 26.8. macOS is
+[not supported yet](#what-about-macos). Clone the source and add it to your
+include path:
 
 ```sh
 git clone --recurse-submodules https://github.com/Str-Gen/flywheel.git
@@ -36,8 +37,7 @@ mojo run -I flywheel/src -I flywheel/deps/io_uring app.mojo
 ```
 
 The second path is the [`io_uring` package](https://github.com/Str-Gen/io_uring),
-which comes with the clone. It is needed to compile on every platform, including
-macOS, where it is never used.
+which comes with the clone.
 
 If your program only uses the CPU, add `--target-accelerator=none`.
 
@@ -233,10 +233,18 @@ but a program runs without kernel support unless you ask for `uring` or
   uses `mmap` instead when you attach before the first read.
 - `uring` and `direct` raise an error instead of falling back. They need
   Linux 5.6 or newer.
-- macOS never uses it.
 
 The optional [positioned feed](integrations/positioned/README.md) uses the same
 package to send a list of chosen file ranges to a GPU on Linux.
+
+### What about macOS?
+
+Flywheel is built for Linux. Support for Apple silicon is on the roadmap. Until
+then CI checks that the code compiles for it, but nobody has run it there.
+
+macOS has no io_uring, so `uring` and `direct` raise an error, and `auto` uses
+`pread`, or `mmap` with a GPU that shares memory with the CPU. With `pread`,
+Flywheel doesn't load the next window in the background.
 
 ## Reuse a host buffer for GPU copies
 
@@ -374,6 +382,8 @@ pixi run --locked test-gpu        # needs a GPU
 pixi run --locked test-link       # DeviceLink, needs a GPU
 pixi run --locked test-readme     # every example above, needs a GPU
 pixi run --locked test-compile-fail  # misuse the compiler must reject
+pixi run --locked check-macos     # compile for Apple silicon, without running
+pixi run --locked -e packaging conda-build  # build and test the Conda package
 pixi run --locked bench /path/to/file gpu
 ```
 

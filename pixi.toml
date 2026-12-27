@@ -72,7 +72,26 @@ description = "Check that stale views and other misuse do not compile"
 cmd = "python tests/check_compile_fail.py"
 depends-on = ["deps"]
 
+[tasks.check-macos]
+description = "Compile the CPU tests for Apple silicon on any host, without running them"
+cmd = "mkdir -p build && mojo build --emit object --target-triple arm64-apple-macosx14.0.0 --target-cpu apple-m1 --target-accelerator=none -I src -I deps/io_uring tests/test_windows.mojo -o build/macos.o"
+depends-on = ["deps"]
+
 [tasks.test-readme]
 description = "Run every README example, or only the CPU ones with --cpu"
 cmd = "python tests/check_readme.py"
 depends-on = ["deps"]
+
+[feature.packaging]
+platforms = ["linux-64", "linux-aarch64"]
+
+[feature.packaging.dependencies]
+rattler-build = "==0.76.1"
+
+[feature.packaging.tasks.conda-build]
+description = "Build the io_uring and Flywheel packages and test them once installed"
+cmd = "rattler-build build --recipe deps/io_uring/conda.recipe/recipe.yaml --output-dir build/conda -c https://conda.modular.com/max -c conda-forge && rattler-build build --recipe conda.recipe/recipe.yaml --output-dir build/conda -c https://conda.modular.com/max -c conda-forge"
+depends-on = ["deps"]
+
+[environments]
+packaging = ["packaging"]

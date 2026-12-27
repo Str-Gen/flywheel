@@ -1,13 +1,29 @@
 name: CI
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  PIXI_VERSION: v0.87.0
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -15,9 +31,49 @@ jobs:
           submodules: true
       - uses: prefix-dev/setup-pixi@v0.11.4
         with:
-          pixi-version: v0.87.0
+          pixi-version: ${{ env.PIXI_VERSION }}
           locked: true
       - run: pixi run --locked test --uring --direct
       - run: pixi run --locked test-package
       - run: pixi run --locked test-compile-fail
       - run: pixi run --locked test-readme --cpu
+      # Nothing here runs on a Mac. This only keeps the code compiling for it.
+      - run: pixi run --locked check-macos
+
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: prefix-dev/setup-pixi@v0.11.4
+        with:
+          pixi-version: ${{ env.PIXI_VERSION }}
+          environments: packaging
+          locked: true
+      - name: Build the Conda packages and test isolated installations
+        run: pixi run --locked -e packaging conda-build
+      - name: Record package checksums and source revision
+        shell: bash
+        run: |
+          cd build/conda/${{ matrix.platform }}
+          sha256sum ./*.conda > SHA256SUMS
+          git rev-parse HEAD > SOURCE_COMMIT
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mojo-flywheel-conda-${{ matrix.platform }}
+          path: |
+            build/conda/${{ matrix.platform }}/*.conda
+            build/conda/${{ matrix.platform }}/SHA256SUMS
+            build/conda/${{ matrix.platform }}/SOURCE_COMMIT
+          if-no-files-found: error
