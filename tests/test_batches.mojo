@@ -4,6 +4,7 @@ from std.sys import argv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
+from flywheel.batch import _CachedReads
 from flywheel import Batch, BatchReader, ReadMethod, Sample
 
 
@@ -137,6 +138,43 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
     print("batches", mode, reader.method(), depth, reader.stats())
 
 
+def cached_choice() raises:
+    for cost in [50, 99, 150]:
+        var trial = _CachedReads()
+        for ns in [100, cost]:
+            assert_true(not trial.observe(0, 0))
+            var n = trial._SETTLE + trial._SAMPLES
+            for i in range(n):
+                # Isolated slow batches should not decide a long run.
+                var duration = 10000 if i % 7 == 0 else ns
+                assert_equal(trial.observe(100, duration), i == n - 1)
+        assert_equal(trial.method == .uring, cost == 50)
+
+
+def million_records(paths: List[String]) raises:
+    # A million indexed samples. Neither reader nor caller retains an epoch.
+    var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
+    var requests = [Sample(1, i, 1) for i in range(256)]
+    var capacity = 0
+    for step in range(4096):
+        var offset = step % 1024
+        for i in range(len(requests)):
+            requests[i].offset = offset + i
+        var batch = reader.read(requests)
+        if step == 0:
+            capacity = reader._slots[0].samples.capacity()
+        assert_equal(len(batch.bytes), 256)
+        assert_equal(len(batch), 256)
+        for i in range(256):
+            if batch[i][0] != byte_at(1, offset + i):
+                raise Error("wrong byte in long run")
+    assert_equal(reader.stats().reads, 4096)
+    assert_equal(reader.stats().opens, 1)
+    assert_equal(len(reader._slots), 1)
+    assert_equal(reader._slots[0].samples.capacity(), capacity)
+    assert_equal(reader._slots[0].storage.count(), 1)
+
+
 def main() raises:
     var tmp = TemporaryDirectory()
     try:
@@ -149,6 +187,8 @@ def main() raises:
             write(path, i, size(i))
             paths.append(path^)
         paths.append(String(t"{tmp.name}/missing"))
+        cached_choice()
+        million_records(paths)
         for bad in [0, -1, Int.max]:
             with assert_raises():
                 _ = BatchReader([], max_bytes=bad)

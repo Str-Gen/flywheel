@@ -3,6 +3,7 @@
 from std.ffi import external_call
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
+from std.time import perf_counter_ns
 
 from ._posix import (
     MAX_READ_BYTES,
@@ -104,6 +105,49 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var peak_pending: Int
 
 
+struct _CachedReads(Movable):
+    """Compare two methods once, on actual batches of cached loose files."""
+
+    comptime _SETTLE = 4
+    comptime _SAMPLES = 20
+
+    var method: ReadMethod
+    var sample: Int
+    var costs: Array[Float64, Self._SAMPLES]
+    var baseline: Float64
+    var measuring: Bool
+    var submit_ns: Int
+
+    def __init__(out self):
+        self.method = .pread
+        self.sample = -Self._SETTLE
+        self.costs = Array[Float64, Self._SAMPLES](fill=0)
+        self.baseline = 0
+        self.measuring = False
+        self.submit_ns = 0
+
+    def observe(mut self, count: Int, ns: Int) -> Bool:
+        """Return whether to reconsider the method before the next batch."""
+        if not count:
+            return False
+        if self.sample >= 0:
+            self.costs[self.sample] = Float64(ns) / Float64(count)
+        self.sample += 1
+        if self.sample < len(self.costs):
+            return False
+        sort(Span(self.costs))
+        var mid = len(self.costs) // 2
+        var median = (self.costs[mid - 1] + self.costs[mid]) / 2
+        if self.method == .pread:
+            self.baseline = median
+            self.sample = -Self._SETTLE
+            self.method = .uring
+        elif median * 1.05 >= self.baseline:
+            self.method = .pread
+        self.measuring = False
+        return True
+
+
 struct _Engine(Movable):
     """One thread owns the cache and queue, even with multiple consumers."""
 
@@ -123,6 +167,7 @@ struct _Engine(Movable):
     var fallback: Optional[String]
     var retry: Bool
     var order: List[Int]
+    var cached: _CachedReads
 
     def __init__(
         out self,
@@ -165,6 +210,7 @@ struct _Engine(Movable):
         self.probe_in = 0
         self.fallback = None
         self.order = []
+        self.cached = _CachedReads()
         self.retry = False
         match method:
             case .auto:
@@ -243,10 +289,16 @@ struct _Engine(Movable):
         if self.probe_in:
             self.probe_in -= 1
             return
+        self.cached.measuring = False
         var first = requests[0]
         if first.file < 0 or first.file >= len(self.paths):
             return
-        var index = self._open(first.file)
+        var index: Int
+        try:
+            index = self._open(first.file)
+        except:
+            # Report input errors with sample identity in _issue.
+            return
         guard case .some(ref entry) = self.files[index] else:
             return
         var n = first.count.or_else(entry.size)
@@ -277,16 +329,19 @@ struct _Engine(Movable):
             and len(requests) >= 8
             and len(self.paths) > self.max_open
         ):
-            choice = .uring
+            choice = self.cached.method
+            self.cached.measuring = self.cached.sample < len(self.cached.costs)
         self._switch(choice)
 
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
         self.automatic = False
+        self.cached.measuring = False
         self.fallback = String(reason)
         self.retry = False
 
     def finish(mut self, mut slot: _Slot) raises:
+        var t = perf_counter_ns() if self.cached.measuring else 0
         try:
             self.drain()
         except e:
@@ -301,6 +356,11 @@ struct _Engine(Movable):
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, again)
+        if self.cached.measuring:
+            # Exclude user work between submit and finish from the sample.
+            var ns = self.cached.submit_ns + perf_counter_ns() - t
+            if self.cached.observe(slot.used, ns):
+                self.probe_in = 0
 
     def _group(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) -> Bool:
         # Exact sizes give final destinations before any opens. Group
@@ -430,6 +490,7 @@ struct _Engine(Movable):
                 self._choose(requests)
             except e:
                 self._fallback(e)
+        var t = perf_counter_ns() if self.cached.measuring else 0
         try:
             self._issue(slot, requests)
         except e:
@@ -442,6 +503,8 @@ struct _Engine(Movable):
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, requests)
+        if self.cached.measuring:
+            self.cached.submit_ns = perf_counter_ns() - t
 
 
 struct BatchReader(Movable):

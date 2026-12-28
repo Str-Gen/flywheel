@@ -51,10 +51,15 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   On Linux, auto checks the first requested page with `mincore` every
   32 batches, skipping small jobs. This reads no file contents. Cold large
   requests favor direct I/O. Small cold reads usually use buffered io_uring.
-  Cached requests use pread except for large batches of loose files, where
-  the ring can overlap copies. The sample is advisory and mixed workloads
-  can defeat it. Setup failure or a failed direct open allows fallback to
-  pread. A failed completion can retry only after draining all loans.
+  Cached requests favor pread. For at least eight whole files starting at
+  16 KiB or more, when the catalogue exceeds the open-file budget, the
+  reader compares pread with buffered io_uring once. It uses four settling
+  batches and twenty timed batches per method, all real requests. It
+  excludes caller work between submit and finish. The ring must improve
+  median time per byte by about 5% to stay selected. No extra payload is
+  read. Cache sampling is advisory and mixed workloads can defeat it.
+  Setup failure or a failed direct open allows fallback to pread. A failed
+  completion can retry only after draining all loans.
   Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits.
