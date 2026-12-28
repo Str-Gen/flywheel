@@ -304,11 +304,12 @@ struct _Scatter(Movable):
         self.demand = 0
         self.hinted = 0
 
-    def _budget(mut self, samples: ImmSpan[SampleInfo, _]) -> Int:
+    def _budget(mut self, samples: ImmSpan[SampleInfo, _]) -> Tuple[Int, Int]:
+        """Return the byte allowance and required start pages per area."""
         var spread: UInt64 = 0
         var fresh = 0
         for sample in samples:
-            if not 512 <= sample.count <= 3 * Self.PAGE:
+            if not 256 <= sample.count <= 3 * Self.PAGE:
                 continue
             var page = sample.offset // Self.PAGE
             var bit = UInt64(1) << UInt64(page % 64)
@@ -323,7 +324,7 @@ struct _Scatter(Movable):
             self.demand += sample.count
         self.seen += fresh
         if fresh * 8 < len(samples):
-            return 0
+            return 0, 0
         self.groups += 1
         var pages = ceildiv(self.size, Self.PAGE)
         # A dense shuffle has roughly seen**2 / pages neighbouring
@@ -338,17 +339,22 @@ struct _Scatter(Movable):
                 and fresh * 8 < len(samples) * 7
             )
         ):
-            return 0
+            return 0, 0
         # Wait for substantial coverage by bytes or by distinct pages.
-        # Sub-page records can share most of their storage.
+        # Several short records can share each page.
         var limit = Self.PER_GROUP * Self.BLOCK
-        if self.seen * 3 >= pages:
-            return limit
+        if self.seen * 3 >= pages or (
+            self.seen * 4 >= pages
+            and self.demand <= self.seen * (Self.PAGE // 4)
+        ):
+            return limit, 2
         if self.demand * 8 <= self.size:
-            return 0
+            # A shuffle confined to a narrow part of the shard can be
+            # dense locally. Require 48 of this area's 128 start pages.
+            return limit, 48
         if self.groups <= 16:
             limit = Self.BLOCK
-        return min(limit, 4 * self.demand - self.hinted)
+        return min(limit, 4 * self.demand - self.hinted), 2
 
     def hint(
         mut self,
@@ -365,7 +371,8 @@ struct _Scatter(Movable):
         ):
             return False
         var group = samples[: min(256, len(samples))]
-        var budget = min(capacity, self._budget(group))
+        var allowance, required = self._budget(group)
+        var budget = min(capacity, allowance)
         if budget < Self.BLOCK:
             return False
         var selected = Array[Int, Self.PER_GROUP](fill=0)
@@ -377,10 +384,10 @@ struct _Scatter(Movable):
                 continue
             var i = sample.offset // Self.BLOCK
             ref area = self.areas[i]
-            if (
-                area.hinted
-                or pop_count(area.starts[0]) + pop_count(area.starts[1]) < 2
-            ):
+            if area.hinted:
+                continue
+            var pages = pop_count(area.starts[0]) + pop_count(area.starts[1])
+            if Int(pages) < required:
                 continue
             selected[jobs] = i
             jobs += 1
@@ -809,13 +816,22 @@ struct _Engine(Movable):
         start -= start % page
         var end = start + RESIDENCY_PAGES * page
         var middle = requests[min(len(requests), 64) // 2].offset
+        var until = 0
+        var last = high - 1
+        if case .some(ref history) = self.scatter:
+            # A few hinted areas can satisfy every single-page probe
+            # while leaving expensive faults between them. Sample the
+            # neighbourhoods inside the requested range as well.
+            if 0 < history.hinted < size - _Scatter.BLOCK:
+                until = high
+                last = max(low, high - RESIDENCY_PAGES * page)
         if (
             (self.method != .mmap and not cache_visible(fd, size, page))
-            or (low < start and not resident(fd, low).or_else(False))
-            or (high > end and not resident(fd, high - 1).or_else(False))
+            or (low < start and not resident(fd, low, until).or_else(False))
+            or (high > end and not resident(fd, last, until).or_else(False))
             or (
                 not start <= middle < end
-                and not resident(fd, middle).or_else(False)
+                and not resident(fd, middle, until).or_else(False)
             )
         ):
             return .uring if runs > 1 else .pread
@@ -1015,12 +1031,15 @@ struct _Engine(Movable):
             and not self.scatter
             and self.depth >= 16
             and len(requests) >= 32
-            and 512 <= n <= 3 * _Scatter.PAGE
+            and 256 <= n <= 3 * _Scatter.PAGE
             and self.capacity >= _Scatter.BLOCK
             and 4 << 20 <= size <= 256 << 20
             and external_call["getpagesize", Int32]() == _Scatter.PAGE
         ):
             self.scatter = _Scatter(size)
+            # Start with exact hints to limit kernel readahead around
+            # dispersed sub-page records.
+            self.advise = self.advise or n < _Scatter.PAGE
 
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
@@ -1322,11 +1341,15 @@ struct _Engine(Movable):
             queue.submit()
             if case .some(ref history) = self.scatter:
                 if case .some(ref f) = self.files[0]:
+                    var groups = history.groups
                     if history.hint(f, slot.samples, self.capacity, self.stats):
                         # Sampling the just-hinted pages can hide a cold
                         # interior. Give the ring time to fill those holes.
                         var left = history.size - history.hinted
                         self.probe_in = 2 if left <= _Scatter.BLOCK else 31
+                    if history.groups == groups:
+                        # Repeated pages no longer need per-record hints.
+                        self.advise = False
         if self.method == .direct or self.advise:
             if case .some(ref history) = self.reuse:
                 history.mark(slot.samples)

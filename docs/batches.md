@@ -133,19 +133,28 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   On Linux with 4 KiB pages and direct alignment, a cold buffered queue
   can also warm nearby ranges in one compact shard of 4–256 MiB. This
   needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
-  tracks distinct start pages for small ranges in the first 256 samples
-  of each group. It looks for a dense shuffle over more than eight
-  groups, with requests for over an eighth of the file or starts on at
-  least a third of its pages. Short loops and isolated strides rarely
-  qualify. It can hint each 512 KiB area once, only for areas requested
-  in the group and with at least two observed start pages. These extra
-  hints cover at most the smaller of 4 MiB and one slot per group. They
+  tracks distinct start pages for ranges from 256 bytes to 12 KiB in
+  the first 256 samples of each group. For sub-page records it can
+  start with hints for just the requested ranges, stopping when few
+  new pages appear.
+
+  After eight groups with fresh starts, a dense shuffle can qualify
+  for larger hints. The reader looks for requests covering over an
+  eighth of the file by byte count, or starts on at least a third of
+  its pages (a quarter for records averaging at most 1 KiB per new
+  start page). It can hint each 512 KiB area once, only for areas
+  requested in the group and with at least two observed start pages.
+  Below both thresholds, a dense region within a larger shard needs
+  at least 48 of its own 128 start pages. Short loops and isolated
+  strides rarely qualify. These extra hints cover at most the smaller
+  of 4 MiB and one slot per group. They
   can increase physical reads if the job stops partway through the file.
   Large hints can block, so up to two runtime workers can issue them
   together. They share the open file and finish before returning to the
-  caller. Only the reader thread submits to the queue. Once at most
-  one area remains, auto gives the reads two more groups to finish
-  before checking for a cached shard.
+  caller. Only the reader thread submits to the queue. While more than
+  one area remains after a hint, cache probes include neighbouring pages
+  inside the requested range. Once at most one area remains, auto gives
+  the reads two more groups to finish before checking for a cached shard.
   The history uses at most 512 entries (12 KiB on x86-64). It borrows
   no payload and disappears when the reader changes methods.
 

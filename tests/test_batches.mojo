@@ -398,6 +398,47 @@ def cold_shuffle(path: String) raises:
     write(path, 0, size)
     for blocks in [1, _Scatter.PER_GROUP]:
         check_shuffle(path, size, blocks * _Scatter.BLOCK)
+    localized_shuffle(path, size)
+
+
+def localized_shuffle(path: String, size: Int) raises:
+    comptime page = _Scatter.PAGE
+    var reader = BatchReader([path.copy()], method=.uring)
+    reader._io.scatter = _Scatter(size)
+    for group in range(8):
+        var requests = [
+            Sample(0, (group * 128 + i) * page, 1280) for i in range(32)
+        ]
+        check(reader.read(requests), requests)
+    assert_equal(reader.stats().hint_bytes, 0)
+    # These three areas now have 48, 47 and 33 known starts. Only the
+    # first qualifies. A filesystem can refuse advice altogether.
+    var next = [Sample(0, (32 + i) * page, 1280) for i in range(16)]
+    for i in range(15):
+        next.append(Sample(0, (164 + i) * page, 1280))
+    next.append(Sample(0, 291 * page, 1280))
+    check(reader.read(next), next)
+    guard case .some(ref history) = reader._io.scatter else:
+        raise Error("Lost the localized history")
+    assert_true(not history.areas[1].hinted and not history.areas[2].hinted)
+    assert_equal(reader.stats().hints, Int(history.areas[0].hinted))
+    assert_equal(
+        reader.stats().hint_bytes, reader.stats().hints * _Scatter.BLOCK
+    )
+    if not reader.stats().hints:
+        _ = reader._io._advise(next, 0, 0, False)
+        assert_equal(reader.stats().hints, 0)
+
+    reader._io.scatter = _Scatter(size)
+    reader._io.advise = True
+    var shorts = [Sample(0, i * page, 256) for i in range(32)]
+    check(reader.read(shorts), shorts)
+    assert_true(reader._io.advise)
+    check(reader.read(shorts), shorts)
+    assert_true(not reader._io.advise)
+    var hints = reader.stats().hints
+    check(reader.read(shorts), shorts)
+    assert_equal(reader.stats().hints, hints)
 
 
 def check_shuffle(path: String, size: Int, capacity: Int) raises:
