@@ -309,9 +309,15 @@ struct FileWindows(Movable):
             case _:
                 # Unused lookahead still owns the slot until it finishes.
                 self._finish()
-        self._idle = .reading(
-            pos, self._start_read(pos, self._stride - self._slot)
-        )
+        try:
+            self._idle = .reading(
+                pos, self._start_read(pos, self._stride - self._slot)
+            )
+        except:
+            # A refused speculative submission owns no pages. The current
+            # read may already be running. Never skip its wait to report a
+            # lookahead error. Retry when that window is actually selected.
+            self._idle = .empty()
 
     def _use_pread(mut self, reason: Error) raises:
         """Give up on io_uring after auto chose it and a read failed."""

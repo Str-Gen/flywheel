@@ -49,11 +49,30 @@ def quarantine(path: String) raises:
     assert_equal(src._storage.count(), 2)
 
 
+def declined_lookahead(path: String) raises:
+    with open(path, "w") as f:
+        f.write("abc")
+    var src = FileWindows(path, method=.uring, window_bytes=2)
+    var foreground = src._start_read(0, 0)
+    # Simulate the end of a huge file. The dependency refuses a range
+    # whose end leaves no room for alignment, before submitting an SQE.
+    src._size = Int.max
+    with assert_raises():
+        _ = src._start_read(Int.max - 1, src._stride)
+    src._read_ahead(Int.max - 1)
+    assert_equal(src._reads.value().pending(), 1)
+    assert_equal(Bool(src._wait(foreground)), False)
+    assert_equal(src._storage.count(), 1)
+    src._size = 3
+    assert_equal(src.view_at(2, 1)[0], Byte(99))
+
+
 def main() raises:
     var tmp = TemporaryDirectory()
     try:
         partial_cache(String(t"{tmp.name}/sparse"))
         quarantine(String(t"{tmp.name}/data"))
+        declined_lookahead(String(t"{tmp.name}/declined"))
     finally:
         tmp.__exit__()
     var file = OpenFile("/dev/zero")
