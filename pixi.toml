@@ -100,3 +100,8 @@ depends-on = ["deps"]
 
 [environments]
 packaging = ["packaging"]
+
+[tasks.test-reads]
+description = "Inject a terminal completion wait failure on Linux with io_uring"
+cmd = "mojo run -I src -I deps/io_uring tests/test_reads.mojo"
+depends-on = ["deps"]

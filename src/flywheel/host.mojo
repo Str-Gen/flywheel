@@ -1,6 +1,7 @@
 """Caller-sized host staging on a single MAX context."""
 
 from std.sys import size_of
+from std.os import abort
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from ._binding import Binding
 from ._posix import Region
@@ -198,7 +199,7 @@ def _drain[dt: DType](ctx: DeviceContext[], var host: HostWindow[dt]):
     try:
         ctx.synchronize()
     except:
-        pass
+        abort("Host copy still pending after a failed final drain")
     # Mojo destroys values after their last use. This one keeps the memory
     # alive until the stream has drained.
     _ = host^

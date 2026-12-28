@@ -88,21 +88,31 @@ struct _Loan(IoBuffer):
         )
 
 
+def _collect(mut queue: ReadQueue[_Loan]) raises -> Optional[Finished[_Loan]]:
+    return queue.wait()
+
+
 struct Reads(Movable):
     """An io_uring queue. Construction raises where io_uring is unavailable."""
 
     var _queue: ReadQueue[_Loan] if _LINUX else NoneType
 
-    def __init__(out self, *, direct: Bool) raises:
+    var _failed: Bool
+
+    def __init__(out self, *, direct: Bool, depth: Optional[Int] = None) raises:
+        self._failed = False
         comptime if _LINUX:
             # Pieces in flight, up to 1 MiB each or 512 KiB for direct reads.
             # Doubling either slowed cold 64 and 128 MiB windows on an NVMe
             # drive by 13 to 26%. Two 8 MiB windows never fill the queue.
             try:
-                self._queue = ReadQueue[_Loan](depth=64 if direct else 32)
-            except:
+                self._queue = ReadQueue[_Loan](
+                    depth=depth.or_else(64 if direct else 32)
+                )
+            except e:
                 raise Error(
-                    "io_uring is unavailable. Use method=.auto to allow pread"
+                    t"io_uring is unavailable ({e}). Use method=.auto to allow"
+                    t" pread"
                 )
         else:
             raise Error("io_uring requires Linux")
@@ -114,38 +124,73 @@ struct Reads(Movable):
         storage: ArcPointer[Region],
         slot: Int,
         count: Int,
+        *,
+        submit: Bool = True,
     ) raises -> RequestId:
         """Start reading count bytes to position slot of storage.
 
         Do not read, write or lend out those bytes before wait returns the ID.
         """
         var dst = storage[].bytes()[slot : slot + count]
-        return self._start(file, offset, _Loan(dst, storage.copy()))
+        return self._start(
+            file, offset, _Loan(dst, storage.copy()), submit=submit
+        )
 
     def _start(
-        mut self, file: OpenFile, offset: Int, var loan: _Loan
+        mut self,
+        file: OpenFile,
+        offset: Int,
+        var loan: _Loan,
+        *,
+        submit: Bool = True,
     ) raises -> RequestId:
         comptime if _LINUX:
+            if self._failed:
+                raise Error("Completion wait failed. Reopen the reader")
             var id = self._queue.read(
                 file._file, FileRange(offset, loan.length), loan^
             )
-            self._queue.submit()
+            if submit:
+                self._queue.submit()
             return id
         else:
             raise Error("io_uring requires Linux")
 
-    def wait(mut self) -> Finished[_Loan]:
-        """Return any finished read. At least one must be pending."""
+    def submit(mut self):
         comptime if _LINUX:
-            while True:
+            self._queue.submit()
+
+    def pending(self) -> Int:
+        comptime if _LINUX:
+            return self._queue.pending()
+        else:
+            return 0
+
+    def wait[
+        collect: def(mut ReadQueue[_Loan]) thin raises -> Optional[
+            Finished[_Loan]
+        ] = _collect
+    ](mut self) raises -> Finished[_Loan]:
+        """Hand back one loan, or quarantine the queue on terminal failure."""
+        comptime if _LINUX:
+            if self._failed:
+                raise Error("Completion wait failed. Reopen the reader")
+            try:
+                if case .some(var done) = collect(self._queue):
+                    return done^
+            except:
+                # The dependency handles EINTR. Retry a failed wait once.
                 try:
-                    if case .some(var done) = self._queue.wait():
-                        return done^
-                    abort("no read is pending")
-                except:
-                    # Waiting failed, so the kernel may still write to memory
-                    # that our caller is about to reuse. Do not return early.
-                    pass
+                    if case .some(var retry) = collect(self._queue):
+                        return retry^
+                except e:
+                    # No more submissions to these pages. ReadQueue retains
+                    # the file and region if even its final drain fails.
+                    self._failed = True
+                    raise Error(
+                        t"Reopen after terminal completion failure: {e}"
+                    )
+            abort("no read is pending")
         else:
             abort("io_uring requires Linux")
 
@@ -154,4 +199,11 @@ struct Reads(Movable):
     ) raises:
         """Fill dst before returning. Nothing else may be pending."""
         _ = self._start(file, offset, _Loan(dst, None))
-        _ = self.wait().take()
+        var done: Finished[_Loan]
+        try:
+            done = self.wait()
+        except:
+            # Unlike a region loan, this arbitrary caller span cannot be
+            # quarantined. Returning would allow a concurrent kernel write.
+            abort("Cannot confirm completion of a read into borrowed memory")
+        _ = done^.take()

@@ -248,7 +248,7 @@ struct FileWindows(Movable):
             self._file, pos, self._storage, slot, count
         )
 
-    def _wait(mut self, id: RequestId) -> Optional[Error]:
+    def _wait(mut self, id: RequestId) raises -> Optional[Error]:
         """Wait for one read and return its error.
 
         Lookahead that finishes first becomes ready. If it failed, forget it,
@@ -261,7 +261,7 @@ struct FileWindows(Movable):
             if done.id == id:
                 return done.error.copy()
 
-    def _finish(mut self):
+    def _finish(mut self) raises:
         """Wait for any lookahead and keep its bytes for the next select."""
         if case .reading(_, var id) = self._idle:
             _ = self._wait(id)
@@ -280,7 +280,7 @@ struct FileWindows(Movable):
             pos, self._start_read(pos, self._stride - self._slot)
         )
 
-    def _use_pread(mut self):
+    def _use_pread(mut self) raises:
         """Give up on io_uring after auto chose it and a read failed."""
         self._finish()
         self._reads = None

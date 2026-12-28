@@ -139,3 +139,16 @@ registered host memory for experiments.
 
 Linux direct I/O controls page-cache behavior. With a discrete GPU the data
 still passes through host memory. No storage-to-VRAM peer DMA is assumed.
+
+### Terminal failures
+
+A refused or short read reports an error on completion. If waiting itself
+fails twice, the reader stops issuing requests on that queue. Drop the
+reader and reopen. A queue that cannot drain at destruction may retain its
+loans and file handles permanently to protect outstanding writes.
+
+A kernel write into arbitrary caller storage in `read_into` cannot be
+quarantined. Flywheel aborts if it cannot confirm completion after retrying
+the wait. It also aborts if a final device drain fails before registered
+pages or a pending host copy would be freed. Ordinary I/O errors, callback
+errors and cancellation do not require this.

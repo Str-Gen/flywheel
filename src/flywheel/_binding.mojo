@@ -1,6 +1,7 @@
 """A registration is borrowed by the accelerator until the stream drains."""
 
 from max.gpu.host.info import try_default_accelerator_succeeds
+from std.os import abort
 from max.gpu.host import DeviceContext, DeviceBuffer
 
 comptime CAN_BIND = try_default_accelerator_succeeds()
@@ -97,8 +98,9 @@ struct Binding(Movable):
     def __deinit__(deinit self):
         comptime if CAN_BIND:
             if self.registered() or self.pending:
-                _ = self.pages^
+                # Release the registration before waiting for its queued removal.
+                self.pages = .unregistered()
                 try:
                     self.ctx.synchronize()
                 except:
-                    pass
+                    abort("Cannot safely release registered device pages")
