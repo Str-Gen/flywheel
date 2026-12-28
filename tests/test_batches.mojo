@@ -142,7 +142,7 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
 def cached_choice() raises:
     for cost in [50, 99, 150]:
         var trial = _CachedReads()
-        var last = trial._CHECKS if cost == 50 else 1
+        var last = trial._CHECKS if cost == 50 else 2
         for turn in range(last + 1):
             assert_true(not trial.observe(0, 0))
             var n = trial._SAMPLES - trial.sample
@@ -154,7 +154,23 @@ def cached_choice() raises:
                 assert_equal(
                     trial.observe(100, duration), decide and i == n - 1
                 )
-        assert_equal(trial.method == .uring, cost == 50)
+        assert_equal(trial.queued, cost == 50)
+    # Confirm a slow start, then compare again on real batches.
+    var late = _CachedReads()
+    for turn in range(3):
+        var ns = 100 if not turn else (120 if turn == 1 else 50)
+        var n = late._SAMPLES - late.sample
+        for _ in range(n):
+            _ = late.observe(100, ns)
+    assert_true(late.queued)
+    assert_equal(late.slow, 0)
+    late.workers = 1
+    assert_equal(late.choose(.pread), ReadMethod.pread)
+    late.workers = 2
+    assert_equal(late.choose(.mmap), ReadMethod.mmap)
+    assert_equal(late.choose(.pread), ReadMethod.uring)
+    late.workers = 3
+    assert_equal(late.choose(.mmap), ReadMethod.uring)
     # A queue can initially win, then stall on a minority of requests.
     # Its median stays favourable even as overall throughput drops.
     var trial = _CachedReads()
@@ -165,7 +181,7 @@ def cached_choice() raises:
             if (turn == 2 or turn >= 5) and i % 5 == 0:
                 ns = 400
             _ = trial.observe(100, ns)
-        assert_equal(trial.method == .uring, turn < 6)
+        assert_equal(trial.queued, turn < 6)
 
 
 def collisions(paths: List[String], mode: ReadMethod) raises:

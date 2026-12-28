@@ -93,11 +93,19 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   independent reads with depth at least four, the reader can compare
   the synchronous method with buffered io_uring once. A mapping enters
   this comparison only with CPU lookahead (`submit` or `for_each`) and
-  a first range larger than 16 KiB. The pread comparison covers loose files starting
-  at 16 KiB when the catalogue exceeds the file budget, and separate
-  indexed reads starting at 1 KiB. It allows four batches for synchronous reads
-  and twenty for the ring to settle before timing twenty batches each. It
-  excludes caller work between submit and finish. A ring that improves
+  a first range larger than 16 KiB. The pread comparison covers loose files
+  starting at 16 KiB when the catalogue exceeds the file budget, and separate
+  indexed reads starting at 1 KiB.
+
+  The comparison allows four batches for synchronous reads and twenty for
+  the ring to settle before timing twenty batches each. After the synchronous
+  trial the reader checks available CPU cores once. It skips the queue trial
+  if performance cores are in the minority, or there are fewer than two
+  (three for a mapped shard). This restriction applies only to cached reads.
+  The timing includes the preceding callback in `for_each`, where workers
+  can slow down the consumer. It excludes arbitrary delays between manual
+  `submit` and `finish` calls. A losing first group gets a second check
+  to account for worker startup. A ring that improves
   median time per byte by about 5% gets up to seven further groups of
   twenty real batches to confirm that it keeps up. Two consecutive
   groups averaging more than 15% above the synchronous baseline (ignoring the

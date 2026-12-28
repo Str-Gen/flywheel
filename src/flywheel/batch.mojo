@@ -2,7 +2,11 @@
 
 from std.ffi import external_call
 from std.memory import ArcPointer
-from std.sys.info import CompilationTarget
+from std.sys.info import (
+    CompilationTarget,
+    num_performance_cores,
+    num_physical_cores,
+)
 from std.time import perf_counter_ns
 
 from ._posix import (
@@ -146,7 +150,7 @@ struct _CachedReads(Movable):
     comptime _SAMPLES = 20
     comptime _CHECKS = 8
 
-    var method: ReadMethod
+    var queued: Bool
     var sample: Int
     var costs: Array[Float64, Self._SAMPLES]
     var baseline: Float64
@@ -154,9 +158,10 @@ struct _CachedReads(Movable):
     var slow: Int
     var measuring: Bool
     var submit_ns: Int
+    var workers: Int
 
     def __init__(out self):
-        self.method = .pread
+        self.queued = False
         self.sample = -Self._SETTLE
         self.costs = Array[Float64, Self._SAMPLES](fill=0)
         self.baseline = 0
@@ -164,6 +169,20 @@ struct _CachedReads(Movable):
         self.slow = 0
         self.measuring = False
         self.submit_ns = 0
+        self.workers = -1
+
+    def choose(mut self, synchronous: ReadMethod) -> ReadMethod:
+        # A performance-core query can take milliseconds on a hybrid CPU.
+        # Do it once, only after the synchronous trial. Prefer synchronous
+        # copies when workers compete for a minority of fast cores.
+        if self.queued and self.workers < 0:
+            var fast = num_performance_cores()
+            self.workers = fast if 2 * fast >= num_physical_cores() else 0
+        if self.queued and self.workers < (3 if synchronous == .mmap else 2):
+            self.measuring = False
+            return synchronous
+        self.measuring = self.sample < len(self.costs)
+        return .uring if self.queued else synchronous
 
     def observe(mut self, count: Int, ns: Int) -> Bool:
         """Return whether to reconsider the method before the next batch."""
@@ -177,14 +196,20 @@ struct _CachedReads(Movable):
         sort(Span(self.costs))
         var mid = len(self.costs) // 2
         var median = (self.costs[mid - 1] + self.costs[mid]) / 2
-        if self.method == .pread:
+        if not self.queued:
             self.baseline = median
             # The first queued batches include worker startup even when
             # the input is cached. Measure after they have settled.
             self.sample = -Self._RING_SETTLE
-            self.method = .uring
+            self.queued = True
         elif not self.checks and median * 1.05 >= self.baseline:
-            self.method = .pread
+            # Startup can spill into the first timed group. Confirm a loss
+            # before giving up lookahead for the rest of the run.
+            if not self.slow:
+                self.slow = 1
+                self.sample = 0
+                return False
+            self.queued = False
         else:
             # A fast median can hide frequent long waits for a worker.
             # Check sustained cost, ignoring a single outlier per group.
@@ -198,7 +223,7 @@ struct _CachedReads(Movable):
                 self.slow = 0
             self.checks += 1
             if self.slow >= 2:
-                self.method = .pread
+                self.queued = False
             elif self.checks < Self._CHECKS:
                 self.sample = 0
                 return False
@@ -485,13 +510,21 @@ struct _Engine(Movable):
             return
         # A previous buffered range may have pulled just this page in.
         # Check its neighbourhood before treating the shard as cached.
+        var separate = len(requests) >= 8
+        if separate:
+            if first.count:
+                var second = requests[1]
+                separate = second.file != first.file or (
+                    second.offset != first.offset + n
+                )
+            else:
+                separate = len(self.paths) > self.max_open
         var compact = (
-            len(self.paths) == 1
-            and len(requests) >= 8
+            separate
             and first.count
+            and len(self.paths) == 1
             and n <= 131072
             and entry.size <= self.map_limit
-            and requests[1].offset != first.offset + n
         )
         var check_more = self.method != .pread or self.advise or compact
         var end = entry.size if check_more and first.count else 0
@@ -503,33 +536,17 @@ struct _Engine(Movable):
             self.advise = not hot
             return
         self.advise = False
-        var choice = ReadMethod.pread
+        var choice = ReadMethod.mmap if compact else ReadMethod.pread
         if not hot:
             choice = self._cold(requests, n)
-        elif compact and (not overlap or n <= 16384 or self.depth < 4):
-            choice = .mmap
+        elif compact and (not overlap or n <= 16384):
             self.probe_in = 127
         elif (
-            self.depth >= 4
-            and len(requests) >= 8
+            separate
+            and self.depth >= 4
             and n >= (1024 if first.count else 16384)
         ):
-            var separate = len(self.paths) > self.max_open
-            if first.count:
-                var second = requests[1]
-                separate = second.file != first.file or (
-                    second.offset != first.offset + n
-                )
-            if separate:
-                # With lookahead a queued read can run while the callback
-                # consumes the previous batch. Compare it with the same
-                # synchronous path we would otherwise take.
-                choice = self.cached.method
-                if compact and choice == .pread:
-                    choice = .mmap
-                self.cached.measuring = self.cached.sample < len(
-                    self.cached.costs
-                )
+            choice = self.cached.choose(choice)
         self._switch(choice)
 
     def _fallback(mut self, reason: Error) raises:
@@ -557,7 +574,7 @@ struct _Engine(Movable):
             slot.used = 0
             self._issue(slot, again)
         if self.cached.measuring:
-            # Exclude user work between submit and finish from the sample.
+            # Exclude arbitrary delays between manual submit and finish.
             var ns = self.cached.submit_ns + perf_counter_ns() - t
             if self.cached.observe(slot.used, ns):
                 self.probe_in = 0
@@ -923,10 +940,16 @@ struct BatchReader(Movable):
         self._idle()
         if not 1 <= batch_size <= self._io.limit:
             raise Error("batch_size must be positive and within max_samples")
+        var consumer_ns = 0
         for i in range(0, len(requests), batch_size):
             var end = i + min(batch_size, len(requests) - i)
             if not self._pending:
                 self._start(requests[i:end], overlap=end < len(requests))
+            if self._io.cached.measuring:
+                # The previous callback is on the path to this result. A
+                # worker competing for the same cores can make the callback
+                # slower even when little time remains in finish().
+                self._io.cached.submit_ns += consumer_ns
             _ = self.finish()
             if self._io.queue and end < len(requests):
                 var limit = end + min(batch_size, len(requests) - end)
@@ -936,6 +959,7 @@ struct BatchReader(Movable):
                     # Preserve the same completed prefix as synchronous I/O.
                     body(self.current())
                     raise e^
+            var started = perf_counter_ns() if self._io.cached.measuring else 0
             try:
                 body(self.current())
             except e:
@@ -946,3 +970,4 @@ struct BatchReader(Movable):
                     # earlier consumer error, even if cancellation failed.
                     pass
                 raise e^
+            consumer_ns = perf_counter_ns() - started if started else 0
