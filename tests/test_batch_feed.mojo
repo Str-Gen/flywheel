@@ -181,7 +181,7 @@ def main() raises:
             paths.append(path^)
         drop_pending(ctx, paths)
         nested(ctx, paths)
-        var modes: List[ReadMethod] = [.auto, .pread]
+        var modes: List[ReadMethod] = [.auto, .pread, .mmap]
         for arg in argv()[1:]:
             if arg == "share":
                 exercise(ctx, paths, .auto, 2, True)

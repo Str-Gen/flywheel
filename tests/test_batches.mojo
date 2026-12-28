@@ -1,6 +1,7 @@
 """A byte oracle independent of both Flywheel and io_uring."""
 
 from std.sys import argv
+from std.ffi import external_call
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
@@ -290,6 +291,33 @@ def scoped(paths: List[String], mode: ReadMethod) raises:
     assert_equal(len(reader._slots), 2 if reader._io.queue else 1)
 
 
+def mapping(paths: List[String]) raises:
+    # Even a tiny budget must cover a sample that straddles a page.
+    var page = Int(external_call["getpagesize", Int32]())
+    var small = BatchReader(
+        paths.copy(), method=.mmap, max_bytes=37, max_open=1
+    )
+    for file in [1, 2, 1]:
+        for offset in [0, min(page - 1, 4095), size(file) - 37, 17]:
+            var group = [Sample(file, offset, 37)]
+            check(small.read(group), group)
+            ref mapped = small._io.mapping.value()
+            assert_equal(mapped.file, file)
+            assert_true(mapped.region.length < 8 * 37 + page)
+    assert_equal(small.stats().mapped_bytes, 3 * 4 * 37)
+    var reader = BatchReader([paths[1].copy()], method=.mmap)
+    var requests = [Sample(0, i * 31, 57) for i in range(32)]
+    var kept = List(reader.read(requests).bytes)
+    write(paths[1], 1, 0)
+    with assert_raises(contains="size changed"):
+        _ = reader.read(requests)
+    with assert_raises():
+        _ = reader.current()
+    write(paths[1], 1, size(1))
+    assert_equal(List(reader.read(requests).bytes), kept)
+    assert_equal(reader.stats().opens, 1)
+
+
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
     var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
@@ -331,6 +359,7 @@ def main() raises:
             assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
         fallback(paths)
+        mapping(paths)
         million_records(paths)
         for bad in [0, -1, Int.max]:
             with assert_raises():
@@ -341,7 +370,7 @@ def main() raises:
                 _ = BatchReader([], max_open=bad)
             with assert_raises():
                 _ = BatchReader([], depth=bad)
-        var modes: List[ReadMethod] = [.auto, .pread]
+        var modes: List[ReadMethod] = [.auto, .pread, .mmap]
         for arg in argv()[1:]:
             modes.append(ReadMethod.parse(arg))
         for mode in modes:

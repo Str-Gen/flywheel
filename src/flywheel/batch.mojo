@@ -9,6 +9,7 @@ from ._posix import (
     MAX_READ_BYTES,
     CachedFile,
     Region,
+    file_size,
     pread_all,
     resident,
 )
@@ -94,6 +95,37 @@ struct _Entry(Movable):
     var generation: UInt64
 
 
+struct _Mapped(Movable):
+    """One bounded, read-only source window shared by consecutive reads."""
+
+    var file: Int
+    var start: Int
+    var region: Region
+
+    def __init__(out self, entry: _Entry, offset: Int, limit: Int) raises:
+        var page = Int(external_call["getpagesize", Int32]())
+        if page <= 0:
+            raise Error("Could not determine mapping alignment")
+        self.file = entry.file
+        self.start = 0 if entry.size <= limit else offset - offset % page
+        self.region = Region(
+            entry.handle.fd(),
+            min(entry.size - self.start, limit + offset % page),
+            self.start,
+        )
+
+    def contains(self, file: Int, offset: Int, count: Int) -> Bool:
+        return (
+            self.file == file
+            and offset >= self.start
+            and offset - self.start <= self.region.length - count
+        )
+
+    def read(self, offset: Int, dst: MutSpan[Byte, _]):
+        var pos = offset - self.start
+        dst.copy_from(self.region.bytes()[pos : pos + len(dst)])
+
+
 @fieldwise_init
 struct BatchStats(ImplicitlyCopyable, Writable):
     """Cumulative scheduling counts. Bytes exclude direct-I/O padding."""
@@ -103,6 +135,7 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var bytes: Int
     var peak_pending: Int
     var hints: Int
+    var mapped_bytes: Int
 
 
 struct _CachedReads(Movable):
@@ -187,6 +220,8 @@ struct _Engine(Movable):
     var victim: Int
     var generation: UInt64
     var queue: Optional[Reads]
+    var mapping: Optional[_Mapped]
+    var map_limit: Int
     var stats: BatchStats
     var poisoned: Bool
     var automatic: Bool
@@ -240,7 +275,9 @@ struct _Engine(Movable):
         self.victim = 0
         self.generation = 1
         self.queue = None
-        self.stats = BatchStats(0, 0, 0, 0, 0)
+        self.mapping = None
+        self.map_limit = max(capacity, min(8 * capacity, 64 << 20))
+        self.stats = BatchStats(0, 0, 0, 0, 0, 0)
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
@@ -255,12 +292,7 @@ struct _Engine(Movable):
                 self.method = .pread
             case .uring | .direct:
                 self.queue = Reads(direct=method == .direct, depth=depth)
-            case .mmap:
-                raise Error(
-                    "Use FileWindows for mmap or choose pread for packed"
-                    " batches"
-                )
-            case .pread:
+            case .mmap | .pread:
                 pass
 
     def drain(mut self) raises:
@@ -300,7 +332,7 @@ struct _Engine(Movable):
     def _new_entry(mut self, file: Int) raises -> _Entry:
         # Elsewhere OpenFile already holds a plain standard file handle.
         comptime if CompilationTarget.is_linux():
-            if self.method == .pread:
+            if self.method == .pread or self.method == .mmap:
                 var plain = CachedFile(self.paths[file])
                 var size = plain.size()
                 return _Entry(file, .plain(plain^), size, 0)
@@ -323,6 +355,9 @@ struct _Engine(Movable):
                 return index
             if rotating:
                 self.locations[old.file] = -1
+            if case .some(ref mapped) = self.mapping:
+                if mapped.file == old.file:
+                    self.mapping = None
             self.files[index] = None
         self.files[index] = self._new_entry(file)
         self.stats.opens += 1
@@ -335,6 +370,10 @@ struct _Engine(Movable):
         # must never reach the ordinary pread path.
         if self.method == method:
             return
+        self.mapping = None
+        if not self.queue and (method == .pread or method == .mmap):
+            self.method = method
+            return
         for i in range(len(self.files)):
             if case .some(ref old) = self.files[i]:
                 if len(self.locations):
@@ -342,9 +381,9 @@ struct _Engine(Movable):
                 self.files[i] = None
         self.queue = None
         self.method = .pread
-        if method != .pread:
+        if method == .uring or method == .direct:
             self.queue = Reads(direct=method == .direct, depth=self.depth)
-            self.method = method
+        self.method = method
 
     def _cold(
         mut self, requests: ImmSpan[Sample, _], n: Int
@@ -428,7 +467,15 @@ struct _Engine(Movable):
             return
         # A previous buffered range may have pulled just this page in.
         # Check its neighbourhood before treating the shard as cached.
-        var check_more = self.method != .pread or self.advise
+        var compact = (
+            len(self.paths) == 1
+            and len(requests) >= 16
+            and first.count
+            and n <= 4096
+            and entry.size <= self.map_limit
+            and requests[1].offset != first.offset + n
+        )
+        var check_more = self.method != .pread or self.advise or compact
         var end = entry.size if check_more and first.count else 0
         guard case .some(hot) = resident(
             entry.handle.fd(), first.offset, end
@@ -441,6 +488,8 @@ struct _Engine(Movable):
         var choice = ReadMethod.pread
         if not hot:
             choice = self._cold(requests, n)
+        elif compact:
+            choice = .mmap
         elif (
             self.depth >= 4
             and len(requests) >= 8
@@ -564,6 +613,7 @@ struct _Engine(Movable):
     def _issue(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
         var grouped = self._group(slot, requests)
         var at = 0
+        var checked = -1
         var advised = 0 if self.advise else len(requests)
         while at < len(requests):
             comptime if CompilationTarget.is_linux():
@@ -641,6 +691,32 @@ struct _Engine(Movable):
                 if queue.pending() >= self.depth and at < len(requests):
                     queue.submit()
                     self.drain()
+            elif self.method == .mmap:
+                # Files must stay stable. Catch truncation between batches
+                # before touching a retained mapping, including on a hit.
+                if file != checked:
+                    if file_size(entry.handle.fd()) != entry.size:
+                        raise Error(
+                            t"file {file}: size changed before mapped read at"
+                            t" offset {offset}, count {n}"
+                        )
+                    checked = file
+                var hit = False
+                if case .some(ref window) = self.mapping:
+                    hit = window.contains(file, offset, n)
+                if not hit:
+                    self.mapping = None
+                    try:
+                        self.mapping = _Mapped(entry, offset, self.map_limit)
+                    except e:
+                        self.retry = True
+                        raise Error(
+                            t"file {file}: mapping at {offset}, count {n}: {e}"
+                        )
+                self.mapping.value().read(
+                    offset, slot.storage[].bytes()[start : start + n]
+                )
+                self.stats.mapped_bytes += n
             else:
                 var dst = slot.storage[].bytes()[start : start + n]
                 var rc = pread_all(entry.handle.fd(), dst, offset, n)

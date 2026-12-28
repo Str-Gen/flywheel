@@ -57,8 +57,18 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   storage per outstanding request. Unaligned direct reads can add one
   128 KiB bounce block per queue slot plus alignment in io_uring 0.3.0.
   They can read extra blocks and copy bytes into the destination.
+- `method=.mmap` keeps one read-only source mapping across requests.
+  It copies just the selected ranges to their packed positions. The
+  mapping covers up to eight times `max_bytes`, capped at 64 MiB unless
+  one slot is larger, in which case it can cover one slot. Allow up to
+  one page each for the unaligned start and end. Changing files or
+  leaving this range replaces the mapping. The reader checks the file
+  size before using it in each batch. **Never truncate a file during
+  a read.** As with FileWindows, changing a live mapping can cause
+  SIGBUS. Choose `.pread` or a queued method to avoid file mappings
+  for payload access.
 - `method=.auto` starts with synchronous positioned reads. Require a path
-  with `.pread`, `.uring` or `.direct`. Use FileWindows for `.mmap`.
+  with `.pread`, `.uring`, `.direct` or `.mmap`.
   On Linux, auto checks the first requested page with `mincore` every
   32 batches, skipping small jobs. Before switching from a queue or hinted reads to
   an apparently cached shard, it checks up to 256 pages from this position to avoid
@@ -74,7 +84,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   most `depth` samples, also observing the open-file budget. A refused hint
   is harmless. `stats().hints` counts accepted hints. It cannot say how
   many pages the kernel actually fetched. Explicit pread skips hints.
-  Cached requests favor pread. For sustained batches of eight or more
+  On one cached shard that fits the mapping limit, batches of at least
+  16 scattered ranges starting at 4 KiB or smaller favor a mapping.
+  Other cached requests favor pread. For sustained batches of eight or more
   independent reads with depth at least four, the reader can compare
   pread with buffered io_uring once. This covers loose files starting
   at 16 KiB when the catalogue exceeds the file budget, and separate
@@ -92,7 +104,8 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   completion can retry only after draining all loans.
   Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,
   including failed and discarded requests. They count logical bytes,
-  independent of physical storage and cache hits.
+  independent of physical storage and cache hits. `mapped_bytes` counts
+  bytes copied from a mapped file into the packed destination.
 
 ## Reproduce the synthetic CPU benchmark
 
@@ -130,8 +143,8 @@ Timed passes checksum the whole payload and vary method order to balance
 which method precedes each test. Setup
 includes path copies and queue construction on the first reader pass.
 First and elapsed include checksumming. The first three percentiles
-cover batch waits. The next three include the checksum. The final column
-counts accepted read-ahead hints. Use enough
+cover batch waits. The next three include the checksum. The final columns count
+accepted read-ahead hints and bytes copied from a mapping. Use enough
 batches for the requested tail. CPU time is
 process time. High-water memory and open descriptors include the whole
 process, including other readers held for reuse. Cold runs call fsync
@@ -146,7 +159,9 @@ path. Controls keep the same schedule with either setting.
 
 `sync` uses standard file reads. `raw` uses PositionedReader for a single
 shard. `windows` and `mapped` pack FileWindows views into scratch for the
-same contiguous result. Large shuffled trials omit the default window
+same contiguous result. The separate `mmap` row reuses a BatchReader
+mapping on a small hot shard. Cold runs release any mapping at the end
+of each pass so eviction can work. Large shuffled trials omit the default window
 control when it would repeatedly reread whole windows. The separate
 open/size/close probe uses groups of up to 32 files.
 

@@ -369,8 +369,13 @@ def measure(
         times[steps * 95 // 100],
         times[steps * 99 // 100],
         stats.hints - previous.hints,
+        stats.mapped_bytes - previous.mapped_bytes,
         sep=",",
     )
+    if cold and reader.method() == .mmap:
+        # A cold run can become hot within a pass. Unmap before evicting
+        # for the next measurement, including for a different control.
+        saved = None
 
 
 def trial_index(trial: Int, i: Int, n: Int) -> Int:
@@ -465,6 +470,16 @@ def main() raises:
         )
         metadata(data.paths)
         var modes: List[String] = ["auto", "pread", "sync"]
+        # A retained mapping can prevent DONTNEED from evicting later
+        # controls. Compare reuse on hot shards that fit a single mapping.
+        if (
+            temp == "warm"
+            and len(data.paths) == 1
+            and layout != "sparse"
+            and data.total <= 64 << 20
+        ):
+            data.verify(width, layout, group, .mmap, depth, overlap)
+            modes.append("mmap")
         if ring:
             modes.append("uring")
             if len(data.paths) == 1:
@@ -479,7 +494,7 @@ def main() raises:
             length=len(modes), fill_with=lambda i: Optional[BatchReader]()
         )
         print(
-            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns,hints"
+            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns,hints,mapped_bytes"
         )
         for trial in range(reps):
             for i in range(len(modes)):
