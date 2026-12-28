@@ -313,9 +313,11 @@ the page cache, so test with your own files.
 but a program runs without kernel support unless you ask for `uring` or
 `direct`.
 
-- `auto` tries io_uring and falls back to `pread` if it isn't available.
-  Containers often block it. On a GPU that shares memory with the CPU, `auto`
-  uses `mmap` instead when you attach before the first read.
+- On Linux, `FileWindows` in `auto` mode can map a CPU scan, use direct
+  I/O for cold aligned windows or overlap buffered reads with io_uring.
+  It can use `pread` without ring support. A GPU that shares memory with
+  the CPU can use a mapping when attached before the first read.
+  [How the choice works](docs/file-windows.md#automatic-selection)
 - `uring` and `direct` raise an error instead of falling back. They need
   Linux 5.6 or newer.
 
@@ -414,10 +416,13 @@ tuning.
 | --- | --- |
 | `next_window()` | Load the next window, or return `None` at the end of the file |
 | `seek(pos)` | Set where `next_window` continues |
+| `tell()` | Get the offset of the next sequential read |
 | `size()`, `window_bytes()`, `method()` | File size, configured window size, read method in use |
+| `fallback_reason()` | Inspect an automatic selection failure, if any |
 | `limit()` | Where the selected window ends |
 | `select(pos, minimum=1)` | Load the window containing `pos`, with at least `minimum` bytes from there |
 | `view(pos)` | Borrow the loaded bytes from `pos` as an `ImmSpan[Byte]`, including lookahead |
+| `view_at(offset, count)` | Borrow exactly this range without changing `tell()` |
 | `read_into(offset, span)` | Fill your own buffer without changing the window |
 | `use_mapping()` | Switch to `mmap` for sparse access |
 | `for_each(ctx, body)` | Call `body(ctx, offset, data)` for every window |

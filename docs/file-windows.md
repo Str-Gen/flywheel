@@ -22,6 +22,24 @@ range is valid at any offset from zero through `size()`. A nonempty
 `view_at` selects a window and may map a range that exceeds the lookahead.
 `read_into` preserves the selection. Use it when you need two ranges at once.
 
+## Automatic selection
+
+On Linux, `auto` samples the first page with `mincore` when the file and
+window are at least 1 MiB, the window is page aligned and lookahead is
+zero. A cold page favors direct I/O. Otherwise multiple windows use
+buffered io_uring when available. A single window needs no read-ahead
+and can use `pread`. The probe does not read the file. If the preferred
+method fails, inspect `fallback_reason()` and `method()`.
+
+For CPU scans without lookahead, the first `next_window()` from offset
+zero can map a file that fits in one window. A cached rescan can switch
+to a mapping up to the smaller of 32 windows or 256 MiB. This releases
+the staging buffers and returns the rest of the file as one window.
+Mappings use virtual address space and can make every accessed file
+page resident. Keep the file stable. Truncating a live mapping can fault
+the process. Require `.pread` or `.uring` for fixed staging boundaries.
+Attach a device before scanning to select its transfer policy up front.
+
 ## Windows and lookahead
 
 A staged source reads fixed windows into two reusable page-aligned slots,

@@ -464,6 +464,31 @@ def beside_file_handle(path: String) raises:
     check(Span(file.read_bytes(19)), 41)
 
 
+def auto_scan(path: String) raises:
+    # A single-window scan can skip staging. Exact positioned access and
+    # device attachment can still request the normal slot before scanning.
+    write_file(path, 8191)
+    var exact = FileWindows(path)
+    check(exact.view_at(73, 201), 73)
+    assert_equal(exact.tell(), 0)
+    for width in [1024, 8192]:
+        var src = FileWindows(path, window_bytes=width)
+        for _ in range(3):
+            var pos = 0
+            src.seek(0)
+            while case .some(window) = src.next_window():
+                assert_equal(window.offset, pos)
+                check(window.body(), pos)
+                pos += len(window)
+            assert_equal(pos, 8191)
+        check(src.view_at(8190, 1), 8190)
+    var changed = FileWindows(path)
+    write_file(path, 3)
+    with assert_raises():
+        _ = changed.next_window()
+    assert_equal(changed.tell(), 0)
+
+
 def run(path: String) raises:
     var modes: List[ReadMethod] = [.auto, .mmap, .pread]
     for name in ["auto", "mmap", "pread", "uring", "direct"]:
@@ -505,6 +530,7 @@ def run(path: String) raises:
         assert_true(not empty.next_window())
         with assert_raises(contains="Seek position"):
             empty.seek(1)
+    auto_scan(path)
     speculative_eof(path)
     write_file(path, _SIZE)
     beside_file_handle(path)

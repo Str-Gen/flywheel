@@ -12,6 +12,7 @@ from ._posix import (
     MAX_READ_BYTES,
     Region,
     pread_all,
+    resident,
 )
 from ._reads import OpenFile, Reads, RequestId
 from .method import ReadMethod, TransferKind
@@ -134,6 +135,7 @@ struct FileWindows(Movable):
     var _next: Int
     var _idle: _Lookahead
     var _fallback: Bool
+    var _reason: Optional[String]
     var _readers: Int
 
     def __init__(
@@ -172,33 +174,50 @@ struct FileWindows(Movable):
             )
         var file = OpenFile(path, direct=method == .direct)
         var size = file.size()
-        var fd = file.fd()
         var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
-        var mapped = method == .mmap
-        var storage = Region(
-            fd if mapped else Int32(-1),
-            size if mapped else stride * (1 if size <= window_bytes else 2),
-        )
-        if method == .direct:
-            # btrfs reads through the page cache into untouched pages.
-            var bytes = storage.bytes()
-            for i in range(0, len(bytes), page):
-                bytes[i] = 0
         var reads: Optional[Reads] = None
         self._method = method
+        self._reason = None
         match method:
             case .uring | .direct:
                 reads = Reads(direct=method == .direct)
             case .auto:
                 self._method = .pread
                 comptime if CompilationTarget.is_linux():
-                    try:
-                        reads = Reads(direct=False)
-                        self._method = .uring
-                    except:
-                        pass
+                    if (
+                        min(size, window_bytes) >= 1 << 20
+                        and not lookahead
+                        and not window_bytes % page
+                        and not resident(file.fd(), 0).or_else(True)
+                    ):
+                        try:
+                            var direct = OpenFile(path, direct=True)
+                            reads = Reads(direct=True)
+                            file = direct^
+                            self._method = .direct
+                        except e:
+                            self._reason = String(e)
+                    if not reads and size > window_bytes:
+                        try:
+                            reads = Reads(direct=False)
+                            self._method = .uring
+                        except e:
+                            self._reason = String(e)
             case .mmap | .pread:
                 pass
+        var mapped = method == .mmap
+        var reserve = stride * (1 if size <= window_bytes else 2)
+        if method == .auto and not reads and size <= window_bytes:
+            # A single CPU window may never need anonymous staging.
+            reserve = 0
+        var storage = Region(
+            file.fd() if mapped else Int32(-1), size if mapped else reserve
+        )
+        if self._method == .direct:
+            # btrfs reads through the page cache into untouched pages.
+            var bytes = storage.bytes()
+            for i in range(0, len(bytes), page):
+                bytes[i] = 0
         self._size = size
         self._file = file^
         self._storage = ArcPointer(storage^)
@@ -228,6 +247,14 @@ struct FileWindows(Movable):
     def method(self) -> ReadMethod:
         """The read method in use. Never auto."""
         return self._method
+
+    def fallback_reason(self) -> Optional[String]:
+        """Report a failed automatic selection, if any."""
+        return self._reason.copy()
+
+    def _ensure_staging(mut self) raises:
+        if self._method == .pread and self._size and not self._storage[].length:
+            self._storage = ArcPointer(Region(-1, self._stride))
 
     def window_bytes(self) -> Int:
         """The configured window size, and the most stream delivers at once."""
@@ -284,11 +311,14 @@ struct FileWindows(Movable):
             pos, self._start_read(pos, self._stride - self._slot)
         )
 
-    def _use_pread(mut self) raises:
+    def _use_pread(mut self, reason: Error) raises:
         """Give up on io_uring after auto chose it and a read failed."""
         self._finish()
+        if self._method == .direct:
+            _use_page_cache(self._fd())
         self._reads = None
         self._method = .pread
+        self._reason = String(reason)
 
     def _check_range(self, offset: Int, count: Int) raises:
         # Subtract only after checking offset so even Int.max is safe.
@@ -337,7 +367,7 @@ struct FileWindows(Movable):
             except e:
                 if not self._fallback:
                     raise e^
-                self._use_pread()
+                self._use_pread(e)
         for i in range(0, len(dst), MAX_READ_BYTES):
             var n = min(len(dst) - i, MAX_READ_BYTES)
             var err = pread_all(self._fd(), dst[i : i + n], offset + i, n)
@@ -409,10 +439,11 @@ struct FileWindows(Movable):
             if case .some(ref e) = error:
                 if not self._fallback:
                     raise e.copy()
-                self._use_pread()
+                self._use_pread(e)
             else:
                 loaded = True
         if not loaded:
+            self._ensure_staging()
             var rc = _read_window(
                 self._fd(),
                 self._storage[].bytes()[self._slot : self._slot + count],
@@ -426,6 +457,36 @@ struct FileWindows(Movable):
         self._limit = limit
         self._read_ahead(limit)
 
+    def _cached_scan(mut self) raises:
+        # A first large scan benefits from overlapping reads. On a rescan
+        # the same mapping can instead serve many passes without copying.
+        if (
+            self._device
+            or self._ahead
+            or self._method == .mmap
+            or self._method == .direct
+            or self._spill
+        ):
+            return
+        if self._size > self._width:
+            if (
+                self._end != self._size
+                or self._size > min(32 * self._width, 256 << 20)
+                or not resident(self._fd(), 0).or_else(False)
+            ):
+                return
+        elif self._end:
+            return
+        if case .reading(_, _) = self._idle:
+            return
+        self._finish()
+        if self._file.size() != self._size:
+            raise Error("File size changed before scan")
+        try:
+            self._replace_mapping(Region(self._fd(), self._size))
+        except e:
+            self._reason = String(e)
+
     def next_window(
         mut self,
     ) raises -> Optional[Window[_WindowOrigin[ImmOrigin(origin_of(self))]]]:
@@ -438,6 +499,9 @@ struct FileWindows(Movable):
         var pos = self._next
         if pos == self._size:
             return None
+        comptime if CompilationTarget.is_linux():
+            if self._fallback and not pos:
+                self._cached_scan()
         self.select(pos)
         self._next = self._limit
         return Window(pos, self.view(pos), self._limit - pos)
@@ -568,12 +632,8 @@ struct FileWindows(Movable):
         self._device = None
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
-            self._reads = None
-            self._idle = .empty()
-            self._method = .mmap
-            self._storage = ArcPointer(Region(self._fd(), self._size))
-            self._limit = self._size
-            self._end = self._size
+            self.use_mapping()
+        self._ensure_staging()
         var n = 0 if self._method == .mmap else self._storage[].length
         if self._method == .mmap and self._size and _can_map(ctx):
             # A unified accelerator can read a private mapping in place.
