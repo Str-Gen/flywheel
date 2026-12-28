@@ -4,11 +4,12 @@ from std.ffi import external_call
 from std.io import FileHandle, RawFileDescriptor
 from std.os import listdir
 from std.random import seed, shuffle
-from std.sys import argv, simd_width_of
+from std.sys import argv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal
 from std.time import perf_counter_ns
 
+from _checksum import checksum
 from flywheel import Batch, BatchReader, FileWindows, ReadMethod, Sample
 from io_uring import DirectFile, FileRange, PositionedReader
 
@@ -18,23 +19,6 @@ def byte_at(record: Int, i: Int) -> Byte:
     # doesn't turn the disk tests into reads of a short repeating pattern.
     var x = UInt32(i) * 2654435761 + UInt32(record) * 2246822519
     return Byte((x ^ (x >> 15)) * 3266489917 >> 24)
-
-
-def checksum(data: ImmSpan[Byte, _]) -> UInt32:
-    comptime width = simd_width_of[DType.uint32]()
-    var acc = SIMD[.uint32, width](0)
-    var i = 0
-    while i + width <= len(data):
-        # SAFETY: the loop bounds cover all lanes, even at unaligned offsets.
-        acc += (
-            data.unsafe_ptr()
-            .unsafe_load[width=width, alignment=1](i)
-            .cast[.uint32]()
-        )
-        i += width
-    for j in range(i, len(data)):
-        acc[0] += UInt32(data[j])
-    return acc.reduce_add()
 
 
 def read_bytes() raises -> Int:

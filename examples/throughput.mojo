@@ -3,11 +3,12 @@
 from std.atomic import Atomic
 from std.math import ceildiv
 from max.gpu.host.info import try_default_accelerator_succeeds
-from std.sys import argv, simd_width_of
+from std.sys import argv
 from std.time import perf_counter
 from max.gpu import WARP_SIZE, global_idx, thread_idx
 from max.gpu.primitives import block
 from max.gpu.host import DeviceContext, DeviceBuffer
+from _checksum import checksum
 from flywheel import FileWindows, DeviceConsumer, ReadMethod
 
 comptime _THREADS = WARP_SIZE * 4
@@ -64,23 +65,11 @@ struct Checksum(DeviceConsumer):
 
 
 def cpu(mut src: FileWindows) raises -> UInt32:
-    comptime width = simd_width_of[DType.uint32]()
-    var acc = SIMD[DType.uint32, width](0)
+    var result: UInt32 = 0
     src.seek(0)
     while case .some(window) = src.next_window():
-        var span = window.body()
-        var n = len(span)
-        var i = 0
-        while i + width <= n:
-            acc += (
-                span.unsafe_ptr()
-                .unsafe_load[width=width, alignment=1](i)
-                .cast[.uint32]()
-            )
-            i += width
-        for j in range(i, n):
-            acc[0] += UInt32(span[j])
-    return acc.reduce_add()
+        result += checksum(window.body())
+    return result
 
 
 def main() raises:
