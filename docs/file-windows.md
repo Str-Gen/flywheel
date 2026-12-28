@@ -40,6 +40,11 @@ page resident. Keep the file stable. Truncating a live mapping can fault
 the process. Require `.pread` or `.uring` for fixed staging boundaries.
 Attach a device before scanning to select its transfer policy up front.
 
+If a file fits in one window and is at most 8 MiB, the default can use
+the same mapping policy for a discrete GPU. Registering the host pages
+can take longer than the single copy. `attach(ctx, share=True)` still
+requests shared access.
+
 On Linux, attaching a discrete GPU before the first read can switch a
 multi-window file from buffered io_uring to parallel `pread`. With windows
 of at least 4 MiB and no lookahead, Flywheel checks up to 256 pages at
@@ -144,10 +149,11 @@ asynchronous results.
 
 `for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
 at most `window_bytes()` at a time, even with `mmap`.
-When a pinned file fits in one window and is at most 8 MiB, the first
+When a file fits in one window and is at most 8 MiB, the first
 scan keeps its upload for repeat scans. This retains one file's worth
 of device memory until the selection changes, the device is reattached
-or the source is dropped. An explicit `prefetch` can cache a larger window.
+or the source is dropped. Shared pages need no upload. An explicit
+`prefetch` can cache a larger pinned staging window.
 
 On a pinned multi-window scan, Flywheel records an event after each
 upload. Once the copy completes, the host can reuse the staging slot

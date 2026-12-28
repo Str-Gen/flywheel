@@ -644,6 +644,9 @@ struct FileWindows(Movable):
         self._limit = self._size
         self._method = .mmap
 
+    def _single_upload(self) -> Bool:
+        return 0 < self._size <= min(self._width, 8 << 20)
+
     def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
         """Register staging pages, or share a host-addressable mapping."""
         self._finish()
@@ -652,8 +655,13 @@ struct FileWindows(Movable):
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
             self.use_mapping()
+        var once = self._fallback and self._single_upload() and not share
         comptime if CompilationTarget.is_linux():
-            if (
+            if once:
+                # A small scan needs just one upload. Reuse the CPU scan
+                # mapping policy and avoid registering pages for one copy.
+                self._cached_scan()
+            elif (
                 self._fallback
                 and not self._end
                 and not self._ahead
@@ -673,7 +681,7 @@ struct FileWindows(Movable):
                     self._method = .pread
                     self._readers = workers
         self._ensure_staging()
-        var n = 0 if self._method == .mmap else self._storage[].length
+        var n = 0 if once or self._method == .mmap else self._storage[].length
         if self._method == .mmap and self._size and _can_map(ctx):
             # A unified accelerator can read a private mapping in place.
             # Register whole pages, while exposing at most the file length.
@@ -698,15 +706,21 @@ struct FileWindows(Movable):
                 return .pageable
 
     def prefetch(mut self, pos: Int) raises:
-        """Begin a pinned transfer before parsing the corresponding host view.
+        """Begin a transfer before parsing the corresponding host view.
 
         Calls to enqueue within this window reuse the in-flight allocation.
-        Shared pages and mappings need no separate staging allocation.
+        Cache pinned staging windows or one small file. Shared pages
+        need no separate staging allocation.
         """
         self.select(pos)
-        if self._spill or self._method == .mmap:
+        if self._spill:
             return
-        if case .some({pages = .pinned(_), cache = .none}) = self._device:
+        if self._single_upload():
+            if self.transfer_kind() == .shared:
+                return
+        elif self._method == .mmap or self.transfer_kind() != .pinned:
+            return
+        if case .some({cache = .none}) = self._device:
             var bytes = self.enqueue(self._start, self._end - self._start)
             self._device.value().cache = bytes^
 
@@ -790,10 +804,7 @@ struct FileWindows(Movable):
                 # The ordinary select path drains the stream before reuse.
                 pass
         try:
-            if (
-                0 < self._size <= min(self._width, 8 << 20)
-                and self.transfer_kind() == .pinned
-            ):
+            if self._single_upload():
                 # This one immutable window can serve repeated scans.
                 self.prefetch(0)
             var pos = 0

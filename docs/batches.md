@@ -213,7 +213,7 @@ Setup includes opening and device attachment. Elapsed time covers
 consumption through the final result. Include setup once for a short job.
 The last columns give useful GB/s, Linux storage bytes, process CPU
 microseconds and the active pread worker limit. One-window repeats can
-reuse the staged bytes. For a small pinned file, this includes the
+reuse the staged bytes. For a file up to 8 MiB, this includes the
 device upload.
 
 ## Device delivery

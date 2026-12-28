@@ -231,9 +231,9 @@ def closures(path: String, mode: ReadMethod, share: Bool) raises:
     assert_true(src.transfer_kind() == kind)
 
 
-def cached_stream(path: String) raises:
+def cached_stream(path: String, mode: ReadMethod) raises:
     var ctx = DeviceContext()
-    var src = FileWindows(path)
+    var src = FileWindows(path, method=mode)
     var bytes = List[Byte](length=_SIZE, fill=0)
     var stop = True
 
@@ -255,16 +255,25 @@ def cached_stream(path: String) raises:
         src.for_each(ctx, collect)
         check(Span(bytes), 0)
         assert_equal(src.tell(), 0)
-        if src.transfer_kind() == .pinned:
+        if src.transfer_kind() != .shared:
             assert_true(Bool(src._device.value().cache))
+    var slice = List[Byte](length=201, fill=0)
+    ctx.enqueue_copy(slice.unsafe_ptr(), src.enqueue(73, len(slice)))
+    src.synchronize()
+    check(Span(slice), 73)
     # Reattaching replaces the binding and its cached allocation.
     src.attach(ctx)
     assert_true(not src._device.value().cache)
+    bytes = List[Byte](length=_SIZE, fill=0)
     src.for_each(ctx, collect)
     check(Span(bytes), 0)
 
+
+def parallel_stream(path: String) raises:
     # A cached scan with more than one large window may use parallel
     # pread. The exact choice depends on affinity and residency.
+    var ctx = DeviceContext()
+    var bytes = List[Byte]()
     for method in [ReadMethod.auto, ReadMethod.pread]:
         var multi = FileWindows(path, method=method, window_bytes=4 << 20)
         multi.attach(ctx)
@@ -610,7 +619,7 @@ def run(path: String) raises:
     beside_file_handle(path)
     if with_gpu:
         comptime if _GPU:
-            cached_stream(path)
+            parallel_stream(path)
     for mode in modes:
         host(path, mode)
         for _ in range(4):
@@ -627,6 +636,7 @@ def run(path: String) raises:
             many_windows(path, mode)
         if with_gpu:
             comptime if _GPU:
+                cached_stream(path, mode)
                 gpu(path, mode, False)
                 closures(path, mode, False)
                 if share and mode != .mmap:
