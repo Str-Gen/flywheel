@@ -12,6 +12,7 @@ from std.sys.info import CompilationTarget
 from io_uring import (
     DirectFile,
     FileRange,
+    Finished,
     IoBuffer,
     ReadQueue,
     RequestId,
@@ -87,12 +88,6 @@ struct _Loan(IoBuffer):
         )
 
 
-@fieldwise_init
-struct Completed(Movable):
-    var id: RequestId
-    var error: Optional[Error]
-
-
 struct Reads(Movable):
     """An io_uring queue. Construction raises where io_uring is unavailable."""
 
@@ -125,27 +120,27 @@ struct Reads(Movable):
         Do not read, write or lend out those bytes before wait returns the ID.
         """
         var dst = storage[].bytes()[slot : slot + count]
-        return self._start(file, offset, _Loan(dst, storage.copy()), count)
+        return self._start(file, offset, _Loan(dst, storage.copy()))
 
     def _start(
-        mut self, file: OpenFile, offset: Int, var loan: _Loan, count: Int
+        mut self, file: OpenFile, offset: Int, var loan: _Loan
     ) raises -> RequestId:
         comptime if _LINUX:
             var id = self._queue.read(
-                file._file, FileRange(offset, count), loan^
+                file._file, FileRange(offset, loan.length), loan^
             )
             self._queue.submit()
             return id
         else:
             raise Error("io_uring requires Linux")
 
-    def wait(mut self) -> Completed:
+    def wait(mut self) -> Finished[_Loan]:
         """Return any finished read. At least one must be pending."""
         comptime if _LINUX:
             while True:
                 try:
                     if case .some(var done) = self._queue.wait():
-                        return Completed(done.id, done.error.copy())
+                        return done^
                     abort("no read is pending")
                 except:
                     # Waiting failed, so the kernel may still write to memory
@@ -158,7 +153,5 @@ struct Reads(Movable):
         mut self, file: OpenFile, offset: Int, dst: MutSpan[Byte, _]
     ) raises:
         """Fill dst before returning. Nothing else may be pending."""
-        _ = self._start(file, offset, _Loan(dst, None), len(dst))
-        var done = self.wait()
-        if case .some(ref error) = done.error:
-            raise error.copy()
+        _ = self._start(file, offset, _Loan(dst, None))
+        _ = self.wait().take()
