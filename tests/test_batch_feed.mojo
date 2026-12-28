@@ -239,6 +239,7 @@ def reuse_busy_slot(
     with assert_raises(contains="sample 1"):
         feed.for_each(reader, groups, 2, collect)
     assert_true(reader.stats().hints <= 5)
+    assert_true(reader.stats().hint_bytes <= 3 * size(1) + 2 * size(2))
     assert_equal(pos, len(result))
     pos = 0
     for file in [1, 2, 2, 1]:

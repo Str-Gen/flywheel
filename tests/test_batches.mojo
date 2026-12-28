@@ -249,6 +249,10 @@ def fallback(paths: List[String]) raises:
         upcoming._io.probe_in = 1
         assert_true(upcoming._io.hint_files(next, after=2))
         assert_equal(upcoming.stats().reads, 0)
+        # File zero is empty. A refused hint contributes no bytes.
+        assert_equal(
+            upcoming.stats().hint_bytes, upcoming.stats().hints * size(1)
+        )
         assert_true(tiny._io.hint_files(Span(loose)[:2]))
         assert_equal(tiny.stats().opens, 2)
         assert_equal(tiny.stats().reads, 0)
@@ -270,11 +274,13 @@ def fallback(paths: List[String]) raises:
         assert_true(not scans._io._needs_hints(stream))
         check(scans.read(stream), stream)
     assert_equal(scans.stats().hints, 0)
+    assert_equal(scans.stats().hint_bytes, 0)
     stream[4].offset = 7168
     assert_true(scans._io._needs_hints(stream))
     stream[2].offset = 4096
     assert_true(scans._io._needs_hints(stream))
     check(scans.read(stream), stream)
+    assert_equal(scans.stats().hint_bytes, 512 * scans.stats().hints)
     stream[0].offset = 6144
     assert_true(scans._io._needs_hints(stream))
     check(scans.read(stream), stream)

@@ -146,6 +146,22 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var hints: Int
     var mapped_bytes: Int
     var borrowed_bytes: Int
+    var hint_bytes: Int
+
+
+def _hint(
+    entry: _Entry, offset: Int, count: Int, mut stats: BatchStats
+) -> Bool:
+    """Request page-cache read-ahead for a nonempty interval in this file."""
+    comptime if CompilationTarget.is_linux():
+        comptime POSIX_FADV_WILLNEED = Int32(3)
+        if not external_call["posix_fadvise", Int32](
+            entry.handle.fd(), offset, count, POSIX_FADV_WILLNEED
+        ):
+            stats.hints += 1
+            stats.hint_bytes += count
+            return True
+    return False
 
 
 struct _CachedReads(Movable):
@@ -328,7 +344,7 @@ struct _Engine(Movable):
         # Match the cacheable scan horizon of FileWindows. This mapping
         # covers file pages, not an additional anonymous staging area.
         self.map_limit = max(capacity, min(32 * capacity, 256 << 20))
-        self.stats = BatchStats(0, 0, 0, 0, 0, 0, 0)
+        self.stats = BatchStats(0, 0, 0, 0, 0, 0, 0, 0)
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
@@ -765,11 +781,7 @@ struct _Engine(Movable):
             if not n:
                 continue
             left -= n
-            comptime POSIX_FADV_WILLNEED = Int32(3)
-            if not external_call["posix_fadvise", Int32](
-                f.handle.fd(), r.offset, n, POSIX_FADV_WILLNEED
-            ):
-                self.stats.hints += 1
+            _ = _hint(f, r.offset, n, self.stats)
         return limit
 
     def hint_files(

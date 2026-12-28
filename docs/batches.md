@@ -107,8 +107,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   This can warm pages for one more batch even if the callback stops.
   It adds no staging slot. No payload or metadata in the busy slot
   changes until the previous upload or shared consumer has finished.
-  `stats().hints` counts accepted hints. It cannot say how
-  many pages the kernel actually fetched. Explicit pread skips hints.
+  `stats().hints` counts accepted hints. `hint_bytes` sums their requested
+  lengths, including repeated ranges. Neither counter says how many pages
+  the kernel actually fetched. Explicit pread skips hints.
   On one cached shard that fits the mapping limit, batches of at least
   four ranges starting at 128 KiB or smaller favor a mapping, even
   when the ranges merge. Otherwise a cold buffered queue waits for two
@@ -207,8 +208,8 @@ and allocation.
 First and elapsed include checksumming. The first three percentiles
 cover batch waits. The next three include the checksum. Page faults for
 borrowed bytes can occur during that checksum. The final columns count
-accepted read-ahead hints, bytes copied from a mapping and bytes borrowed
-in place. Use enough
+accepted read-ahead hints, bytes copied from a mapping, bytes borrowed
+in place and bytes covered by accepted hints. Use enough
 batches for the requested tail. CPU time is
 process time. High-water memory and open descriptors include the whole
 process, including other readers held for reuse. Cold runs call fsync
