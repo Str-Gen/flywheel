@@ -177,6 +177,17 @@ struct BatchFeed(Movable):
         mut self, mut reader: BatchReader, requests: ImmSpan[Sample, _]
     ) raises:
         """Fill one host slot for a later consume or cancel."""
+        _ = self._prepare(reader, requests, requests[:0], hinted=False)
+
+    def _prepare(
+        mut self,
+        mut reader: BatchReader,
+        requests: ImmSpan[Sample, _],
+        following: ImmSpan[Sample, _],
+        *,
+        hinted: Bool,
+    ) raises -> Bool:
+        """Prepare this group and report whether we hinted the next one."""
         if self._failed:
             self.synchronize()
         try:
@@ -193,6 +204,13 @@ struct BatchFeed(Movable):
                 raise Error("Outstanding read on this slot. Reopen the feed")
             if reader.max_bytes() > stage.host.storage[].length:
                 raise Error("Reader max_bytes exceeds the feed capacity")
+            reader._io.plan(requests)
+            # Start fetching the current files first. The page cache can
+            # work on both groups even while the GPU owns this slot.
+            var advised = hinted or reader._io.hint_files(requests)
+            var ahead = advised and reader._io.hint_files(
+                following, after=len(requests)
+            )
             if stage.busy:
                 stage.ready.synchronize()
                 # Refill the host immediately. Order only the next device
@@ -200,9 +218,10 @@ struct BatchFeed(Movable):
                 if case .some(ref done) = stage.consumed:
                     self._up.stream().enqueue_wait_for(done)
                 stage.busy = False
-            reader._io.start(stage.host, requests)
+            reader._io.start(stage.host, requests, hinted=advised)
             reader._io.finish(stage.host)
             self._prepared = True
+            return ahead
         except e:
             self._drain_on_error()
             raise e^
@@ -245,9 +264,14 @@ struct BatchFeed(Movable):
         if batch_size <= 0 or batch_size > reader._io.limit:
             self.synchronize()
             raise Error("batch_size must be positive and within max_samples")
+        var hinted = False
         for i in range(0, len(requests), batch_size):
-            var n = min(len(requests) - i, batch_size)
-            self.send(reader, requests[i : i + n], body)
+            var end = i + min(len(requests) - i, batch_size)
+            var limit = end + min(len(requests) - end, batch_size)
+            hinted = self._prepare(
+                reader, requests[i:end], requests[end:limit], hinted=hinted
+            )
+            self.consume(body)
         self.synchronize()
 
     def __deinit__(deinit self):

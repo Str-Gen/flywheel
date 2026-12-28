@@ -733,8 +733,36 @@ struct _Engine(Movable):
                 self.stats.hints += 1
         return limit
 
-    def _issue(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
-        var hints = self._needs_hints(requests)
+    def hint_files(
+        mut self, requests: ImmSpan[Sample, _], *, after: Int = 0
+    ) -> Bool:
+        """Start a whole group in the page cache without borrowing a slot.
+
+        Include the preceding group in both budgets. Never warm a file
+        that the next decision will probe for page residency.
+        """
+        comptime if CompilationTarget.is_linux():
+            if (
+                self.method == .pread
+                and (not after or self.probe_in > 0)
+                and len(requests) <= min(self.depth, self.max_open) - after
+                and self._needs_hints(requests)
+            ):
+                for r in requests:
+                    if r.count:
+                        return False
+                _ = self._advise(requests, 0, 0, False)
+                return True
+        return False
+
+    def _issue(
+        mut self,
+        mut slot: _Slot,
+        requests: ImmSpan[Sample, _],
+        *,
+        hinted: Bool = False,
+    ) raises:
+        var hints = not hinted and self._needs_hints(requests)
         var grouped = self._group(slot, requests, hints)
         var at = 0
         var checked = -1
@@ -852,30 +880,39 @@ struct _Engine(Movable):
         if case .some(ref queue) = self.queue:
             queue.submit()
 
-    def start(
+    def plan(
         mut self,
-        mut slot: _Slot,
         requests: ImmSpan[Sample, _],
         *,
         overlap: Bool = False,
     ) raises:
+        """Check the group and select its method before acquiring a slot."""
         if self.poisoned:
             raise Error("Completion wait failed. Reopen the reader")
         if len(requests) > self.limit:
             raise Error(
                 t"{len(requests)} requests exceed max_samples={self.limit}"
             )
-        slot.samples.clear()
-        slot.used = 0
         self.retry = False
         if self.automatic or self.fallback:
             try:
                 self._choose(requests, overlap)
             except e:
                 self._fallback(e)
+
+    def start(
+        mut self,
+        mut slot: _Slot,
+        requests: ImmSpan[Sample, _],
+        *,
+        hinted: Bool = False,
+    ) raises:
+        """Issue the planned group once its destination is writable."""
+        slot.samples.clear()
+        slot.used = 0
         var t = perf_counter_ns() if self.cached.measuring else 0
         try:
-            self._issue(slot, requests)
+            self._issue(slot, requests, hinted=hinted)
         except e:
             if self.poisoned:
                 raise e^
@@ -952,10 +989,11 @@ struct BatchReader(Movable):
         self._idle()
         if not keep:
             self._current = -1
+        self._io.plan(requests, overlap=overlap)
         var index = 1 if self._current == 0 else 0
         if index == len(self._slots):
             self._slots.append(_Slot(self._io.capacity))
-        self._io.start(self._slots[index], requests, overlap=overlap)
+        self._io.start(self._slots[index], requests)
         self._pending = True
 
     def submit(mut self, requests: ImmSpan[Sample, _]) raises:

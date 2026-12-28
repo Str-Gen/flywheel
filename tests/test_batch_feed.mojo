@@ -170,6 +170,50 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
         assert_equal(a[0], byte_at(1, i))
 
 
+def reuse_busy_slot(
+    ctx: DeviceContext[], paths: List[String], share: Bool
+) raises:
+    var reader = BatchReader(paths.copy(), max_open=4, depth=4, max_bytes=32768)
+    reader._io._fallback(Error("ring denied"))
+    reader._io.probe_in = 8
+    var feed = BatchFeed(ctx, reader, slots=1, share=share)
+    var result = List[Byte](length=2 * (size(1) + size(2)), fill=0)
+    var pos = 0
+
+    def collect(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {mut result, mut pos}:
+        assert_equal(len(parts), 2)
+        assert_equal(len(data), size(1) + size(2))
+        assert_true(len(data) <= len(result) - pos)
+        # SAFETY: disjoint destinations kept alive through the drain.
+        device.enqueue_copy(result.unsafe_ptr().unsafe_offset(pos), data)
+        pos += len(data)
+
+    var groups = [
+        Sample(1),
+        Sample(2),
+        Sample(2),
+        Sample(1),
+        Sample(1),
+        Sample(-1),
+    ]
+    # A speculative open cannot suppress the error or expose an incomplete
+    # group. The failure must drain both earlier copies.
+    with assert_raises(contains="sample 1"):
+        feed.for_each(reader, groups, 2, collect)
+    assert_true(reader.stats().hints <= 5)
+    assert_equal(pos, len(result))
+    pos = 0
+    for file in [1, 2, 2, 1]:
+        for i in range(size(file)):
+            if result[pos] != byte_at(file, i):
+                raise Error(t"wrong byte at {pos}")
+            pos += 1
+
+
 def main() raises:
     var ctx = DeviceContext()
     var tmp = TemporaryDirectory()
@@ -181,9 +225,11 @@ def main() raises:
             paths.append(path^)
         drop_pending(ctx, paths)
         nested(ctx, paths)
+        reuse_busy_slot(ctx, paths, False)
         var modes: List[ReadMethod] = [.auto, .pread, .mmap]
         for arg in argv()[1:]:
             if arg == "share":
+                reuse_busy_slot(ctx, paths, True)
                 exercise(ctx, paths, .auto, 2, True)
             else:
                 modes.append(ReadMethod.parse(arg))

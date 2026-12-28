@@ -1,6 +1,7 @@
 """A byte oracle independent of both Flywheel and io_uring."""
 
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from std.ffi import external_call
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
@@ -207,6 +208,11 @@ def fallback(paths: List[String]) raises:
     reader._io._fallback(Error("ring denied"))
     reader._io.probe_in = 8
     var loose = [Sample(1), Sample(0), Sample(2), Sample(3)]
+    # An early hint must fit in one group and leave indexed requests to
+    # their usual scheduling path. It never writes a payload.
+    assert_true(not reader._io.hint_files(loose))
+    assert_true(not reader._io.hint_files([Sample(1), Sample(2, 0, 7)]))
+    assert_equal(reader.stats().opens, 0)
     check(reader.read(loose), loose)
     assert_equal(reader.method(), ReadMethod.pread)
     assert_equal(reader.fallback_reason().value(), "ring denied")
@@ -228,6 +234,24 @@ def fallback(paths: List[String]) raises:
             _ = reader.read([Sample(1), bad])
         check(reader.read(group), group)
     assert_equal(reader.stats().peak_pending, 0)
+
+    var tiny = BatchReader(paths.copy(), max_open=2, depth=4)
+    tiny._io._fallback(Error("ring denied"))
+    assert_true(not tiny._io.hint_files(Span(loose)[:3]))
+    tiny._io.probe_in = 1
+    assert_true(not tiny._io.hint_files(Span(loose)[:2], after=2))
+    assert_equal(tiny.stats().opens, 0)
+    comptime if CompilationTarget.is_linux():
+        var upcoming = BatchReader(paths.copy(), max_open=4, depth=4)
+        upcoming._io._fallback(Error("ring denied"))
+        var next = Span(loose)[:2]
+        assert_true(not upcoming._io.hint_files(next, after=2))
+        upcoming._io.probe_in = 1
+        assert_true(upcoming._io.hint_files(next, after=2))
+        assert_equal(upcoming.stats().reads, 0)
+        assert_true(tiny._io.hint_files(Span(loose)[:2]))
+        assert_equal(tiny.stats().opens, 2)
+        assert_equal(tiny.stats().reads, 0)
 
     # Repeated access to a nearby part of each shard lets normal kernel
     # readahead build up. A dispersed group still benefits from hints.

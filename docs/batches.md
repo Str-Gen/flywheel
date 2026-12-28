@@ -93,7 +93,13 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   hint asks Linux to
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint
-  is harmless. `stats().hints` counts accepted hints. It cannot say how
+  is harmless. With pread, a GPU feed can hint a whole-file group before
+  waiting for a slot. Its `for_each` can also hint the following group
+  if both fit the depth and file limits and no cache probe is due.
+  This can warm pages for one more batch even if the callback stops.
+  It adds no staging slot. No payload or metadata in the busy slot
+  changes until the previous upload or shared consumer has finished.
+  `stats().hints` counts accepted hints. It cannot say how
   many pages the kernel actually fetched. Explicit pread skips hints.
   On one cached shard that fits the mapping limit, batches of at least
   four ranges starting at 128 KiB or smaller favor a mapping, even
