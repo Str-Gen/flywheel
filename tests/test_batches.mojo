@@ -146,7 +146,7 @@ def cached_choice() raises:
         var last = trial._CHECKS if cost == 50 else 2
         for turn in range(last + 1):
             assert_true(not trial.observe(0, 0))
-            var n = trial._SAMPLES - trial.sample
+            var n = trial.samples() - trial.sample
             for i in range(n):
                 # Isolated slow batches should not decide a long run.
                 var ns = 100 if turn == 0 else cost
@@ -160,7 +160,7 @@ def cached_choice() raises:
     var late = _CachedReads()
     for turn in range(3):
         var ns = 100 if not turn else (120 if turn == 1 else 50)
-        var n = late._SAMPLES - late.sample
+        var n = late.samples() - late.sample
         for _ in range(n):
             _ = late.observe(100, ns)
     assert_true(late.queued)
@@ -176,7 +176,7 @@ def cached_choice() raises:
     # Its median stays favourable even as overall throughput drops.
     var trial = _CachedReads()
     for turn in range(7):
-        var n = trial._SAMPLES - trial.sample
+        var n = trial.samples() - trial.sample
         for i in range(n):
             var ns = 100 if not turn else 80
             if (turn == 2 or turn >= 5) and i % 5 == 0:

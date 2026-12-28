@@ -124,8 +124,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   starting at 16 KiB when the catalogue exceeds the file budget, and separate
   indexed reads starting at 1 KiB.
 
-  The comparison allows four batches for synchronous reads and twenty for
-  the ring to settle before timing twenty batches each. After the synchronous
+  The comparison skips the first two synchronous batches and times the
+  next six. It lets the ring settle for twenty batches before timing
+  twenty more. After the synchronous
   trial the reader checks the Mojo runtime's worker count once, capped at
   the number of physical cores. It skips the queue trial if that budget is
   less than half the physical cores or below two workers (three for a

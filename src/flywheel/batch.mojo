@@ -151,7 +151,8 @@ struct BatchStats(ImplicitlyCopyable, Writable):
 struct _CachedReads(Movable):
     """Compare two methods once, on actual batches of cached data."""
 
-    comptime _SETTLE = 4
+    comptime _SETTLE = 2
+    comptime _BASELINE = 6
     comptime _RING_SETTLE = 20
     comptime _SAMPLES = 20
     comptime _CHECKS = 8
@@ -177,6 +178,11 @@ struct _CachedReads(Movable):
         self.submit_ns = 0
         self.workers = -1
 
+    def samples(self) -> Int:
+        # A synchronous baseline needs no worker startup. Leave more of
+        # the first pass for the queue, including its confirmation checks.
+        return len(self.costs) if self.queued else Self._BASELINE
+
     def choose(mut self, synchronous: ReadMethod) -> ReadMethod:
         if self.queued and self.workers < 0:
             # Use the runtime's existing worker budget. Enumerating
@@ -187,7 +193,7 @@ struct _CachedReads(Movable):
         if self.queued and self.workers < (3 if synchronous == .mmap else 2):
             self.measuring = False
             return synchronous
-        self.measuring = self.sample < len(self.costs)
+        self.measuring = self.sample < self.samples()
         return .uring if self.queued else synchronous
 
     def observe(mut self, count: Int, ns: Int) -> Bool:
@@ -197,10 +203,11 @@ struct _CachedReads(Movable):
         if self.sample >= 0:
             self.costs[self.sample] = Float64(ns) / Float64(count)
         self.sample += 1
-        if self.sample < len(self.costs):
+        var samples = self.samples()
+        if self.sample < samples:
             return False
-        sort(Span(self.costs))
-        var mid = len(self.costs) // 2
+        sort(Span(self.costs)[:samples])
+        var mid = samples // 2
         var median = (self.costs[mid - 1] + self.costs[mid]) / 2
         if not self.queued:
             self.baseline = median
