@@ -971,21 +971,21 @@ def _prepare_scan(fd: Int32, mut region: Region) -> Bool:
     comptime limit = 8
     var workers = max(1, min(limit, parallelism_level()))
     var ready = Array[Bool, limit](fill=False)
-    var results = Span(ready).unsafe_ptr()
+    var results = Span(ready)
     var data = region.bytes()
     var width = len(data) // page // workers * page
 
     def prepare(i: Int) {imm}:
-        # SAFETY: disjoint ranges and one result per worker. The join
-        # keeps both the mapping and the result array live throughout.
+        # Disjoint ranges and one result per worker. The join keeps
+        # both the mapping and the result array live throughout.
         var end = len(data) if i + 1 == workers else (i + 1) * width
         # On a narrow CPU allocation leave the page faults to the reader.
-        results.unsafe_offset(i)[] = prepare_cached(
+        results[i] = prepare_cached(
             data[i * width : end], populate=workers >= 4
         )
 
     parallelize(prepare, workers, workers)
-    return all(Span(ready)[:workers])
+    return all(results[:workers])
 
 
 def _read_window(
@@ -996,19 +996,17 @@ def _read_window(
     if tasks <= 1:
         return pread_all(fd, dst, start, count)
     var errors = Array[Int, _MAX_READERS](fill=0)
-    var results = Span(errors).unsafe_ptr()
+    var results = Span(errors)
 
     def read_part(i: Int) {imm}:
-        # SAFETY: disjoint subranges of the selected slot. Join every
+        # Disjoint subranges of the selected slot. Join every
         # reader before returning, including when a sibling reports EOF.
         var lo = i * count // tasks
         var n = (i + 1) * count // tasks - lo
-        results.unsafe_offset(i)[] = pread_all(
-            fd, dst[lo : lo + n], start + lo, n
-        )
+        results[i] = pread_all(fd, dst[lo : lo + n], start + lo, n)
 
     parallelize(read_part, tasks, tasks)
-    for result in Span(errors)[:tasks]:
+    for result in results[:tasks]:
         if result:
             return result
     return 0
