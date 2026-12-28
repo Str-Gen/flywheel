@@ -53,8 +53,14 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   On Linux, auto checks the first requested page with `mincore` every
   32 batches, skipping small jobs. Before leaving buffered io_uring for
   a cached shard, it checks up to 64 pages from this position to avoid
-  mistaking one overlapping read for a hot file. This reads no contents. Cold large
-  requests favor direct I/O. Small cold reads usually use buffered io_uring.
+  mistaking one overlapping read for a hot file. The probe reads no contents.
+  Cold large requests favor direct I/O. Small cold ranges usually use
+  buffered io_uring. Cold whole files up to 4 KiB and cold batches after
+  ring fallback use pread with `POSIX_FADV_WILLNEED`. This asks Linux to
+  start fetching the requested bytes into its page cache in groups of at
+  most `depth` samples, also observing the open-file budget. A refused hint
+  is harmless. `stats().hints` counts accepted hints. It cannot say how
+  many pages the kernel actually fetched. Explicit pread skips hints.
   Cached requests favor pread. For at least eight whole files starting at
   16 KiB or more, when the catalogue exceeds the open-file budget, the
   reader compares pread with buffered io_uring once. It uses four settling

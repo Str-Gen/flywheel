@@ -102,6 +102,7 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var reads: Int
     var bytes: Int
     var peak_pending: Int
+    var hints: Int
 
 
 struct _CachedReads(Movable):
@@ -165,6 +166,7 @@ struct _Engine(Movable):
     var poisoned: Bool
     var automatic: Bool
     var probe_in: Int
+    var advise: Bool
     var fallback: Optional[String]
     var retry: Bool
     var order: List[Int]
@@ -212,10 +214,11 @@ struct _Engine(Movable):
         self.victim = 0
         self.generation = 1
         self.queue = None
-        self.stats = BatchStats(0, 0, 0, 0)
+        self.stats = BatchStats(0, 0, 0, 0, 0)
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
+        self.advise = False
         self.fallback = None
         self.order = []
         self.cached = _CachedReads()
@@ -342,16 +345,25 @@ struct _Engine(Movable):
             return
         # A previous buffered range may have pulled just this page in.
         # Check its neighbourhood before treating the shard as cached.
-        var end = entry.size if self.method == .uring and first.count else 0
+        var buffered = self.method == .uring or self.advise
+        var end = entry.size if buffered and first.count else 0
         guard case .some(hot) = resident(
             entry.handle.fd(), first.offset, end
         ) else:
             return
+        if self.fallback:
+            self.advise = not hot
+            return
+        self.advise = False
         var choice = ReadMethod.pread
         if not hot:
             # Small unaligned samples amplify direct reads. Buffered ring
             # requests also share pages when neighbouring records overlap.
-            choice = .direct if n > 4096 else .uring
+            if not first.count and n <= 4096:
+                # Avoid one shared file allocation per small file.
+                self.advise = True
+            else:
+                choice = .direct if n > 4096 else .uring
             if n == 4096 and len(requests) > 1:
                 var second = requests[1]
                 if (
@@ -374,6 +386,7 @@ struct _Engine(Movable):
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
         self.automatic = False
+        self.advise = not self.cached.measuring
         self.cached.measuring = False
         self.fallback = String(reason)
         self.retry = False
@@ -426,10 +439,54 @@ struct _Engine(Movable):
             slot.used += count
         return True
 
+    def _advise(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        start: Int,
+        used: Int,
+        grouped: Bool,
+    ) -> Int:
+        # Ask Linux to cache just this group before waiting on individual
+        # preads. No userspace storage is lent. Failure costs only overlap.
+        var limit = min(len(requests), start + self.depth)
+        if len(self.locations):
+            limit = min(limit, start + self.max_open)
+        if limit - start < 2:
+            return limit
+        var left = self.capacity if grouped else self.capacity - used
+        for i in range(start, limit):
+            var r = requests[self.order[i] if grouped else i]
+            if r.file < 0 or r.file >= len(self.paths) or r.offset < 0:
+                break
+            var index: Int
+            try:
+                index = self._open(r.file)
+            except:
+                # The ordinary path reports errors with sample identity.
+                break
+            guard case .some(ref f) = self.files[index] else:
+                break
+            var n = r.count.or_else(f.size)
+            if n < 0 or n > left or n > f.size - r.offset:
+                break
+            if not n:
+                continue
+            left -= n
+            comptime POSIX_FADV_WILLNEED = Int32(3)
+            if not external_call["posix_fadvise", Int32](
+                f.handle.fd(), r.offset, n, POSIX_FADV_WILLNEED
+            ):
+                self.stats.hints += 1
+        return limit
+
     def _issue(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
         var grouped = self._group(slot, requests)
         var at = 0
+        var advised = 0 if self.advise else len(requests)
         while at < len(requests):
+            comptime if CompilationTarget.is_linux():
+                if at >= advised:
+                    advised = self._advise(requests, at, slot.used, grouped)
             var i = self.order[at] if grouped else at
             var request = requests[i]
             var file = request.file
@@ -523,7 +580,7 @@ struct _Engine(Movable):
         slot.samples.clear()
         slot.used = 0
         self.retry = False
-        if self.automatic:
+        if self.automatic or self.fallback:
             try:
                 self._choose(requests)
             except e:

@@ -168,6 +168,35 @@ def collisions(paths: List[String], mode: ReadMethod) raises:
         assert_equal(len(reader._io.files), 4)
 
 
+def fallback(paths: List[String]) raises:
+    # Exercise the restricted-container path even on machines with rings.
+    var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
+    reader._io._fallback(Error("ring denied"))
+    reader._io.probe_in = 8
+    var loose = [Sample(1), Sample(0), Sample(2), Sample(3)]
+    check(reader.read(loose), loose)
+    assert_equal(reader.method(), ReadMethod.pread)
+    assert_equal(reader.fallback_reason().value(), "ring denied")
+    assert_equal(reader.stats().opens, 4)
+    assert_equal(reader.stats().reads, 3)
+    assert_true(reader.stats().hints <= 3)
+    var group = [
+        Sample(3, 5, 33),
+        Sample(1, 0, 57),
+        Sample(3, 38, 4),
+        Sample(2, 0, 0),
+        Sample(1, 13, 4096),
+    ]
+    reader.submit(group)
+    check(reader.current(), loose)
+    check(reader.finish(), group)
+    for bad in [Sample(-1), Sample(1, Int.max, 1), Sample(1, 1, Int.max)]:
+        with assert_raises(contains="sample 1"):
+            _ = reader.read([Sample(1), bad])
+        check(reader.read(group), group)
+    assert_equal(reader.stats().peak_pending, 0)
+
+
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
     var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
@@ -208,6 +237,7 @@ def main() raises:
         with open(paths[1], "r") as f:
             assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
+        fallback(paths)
         million_records(paths)
         for bad in [0, -1, Int.max]:
             with assert_raises():
