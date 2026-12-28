@@ -18,8 +18,8 @@ from ._reads import OpenFile, Reads, RequestId
 from .method import ReadMethod, TransferKind
 
 
-# An origin inside a FileWindows, in the way List tracks its elements. Every
-# mut self call invalidates it, so using a stale view does not compile.
+# An origin inside a window or batch owner, as List tracks its elements.
+# Mutating or replacing the owner invalidates the borrowed view.
 # _get_owned_interior is private to the standard library. Keep it in this one
 # alias so that a Mojo upgrade has one place to fix.
 comptime _WindowOrigin[origin: Origin] = origin._get_owned_interior["window"]

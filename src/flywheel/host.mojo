@@ -1,10 +1,12 @@
 """Caller-sized host staging on a single MAX context."""
 
-from std.sys import size_of
-from std.os import abort
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
+from std.os import abort
+from std.sys import size_of
+
 from ._binding import Binding
 from ._posix import Region
+from .source import _WindowOrigin
 
 
 struct _Registered(Movable):
@@ -78,19 +80,23 @@ struct HostWindow[dtype: DType](Movable, Sized):
             case .buffer(_):
                 return False
 
-    def span(ref self) -> Span[Scalar[Self.dtype], origin_of(self)]:
-        """Borrow the host range with the same mutability as this handle."""
-        comptime Item = Pointer[Scalar[Self.dtype], origin_of(self)]
+    def span(
+        ref self,
+    ) -> Span[Scalar[Self.dtype], _WindowOrigin[origin_of(self)]]:
+        """Borrow the current allocation with the mutability of this handle."""
+        comptime origin = _WindowOrigin[origin_of(self)]
+        comptime Item = Pointer[Scalar[Self.dtype], origin]
         # SAFETY: the backing store lives as long as this handle, holds
         # _count elements and is page or runtime aligned. The device mapping
-        # may use a different virtual address.
+        # may use a different virtual address. The interior origin invalidates
+        # this span even when the caller assigns a new window to the handle.
         match self._backing:
             case .mapping(ref mapping):
                 var bytes = mapping.memory.bytes().unsafe_ptr()
                 return Span(
                     unsafe_ptr=bytes.unsafe_bitcast[
                         Scalar[Self.dtype]
-                    ]().unsafe_origin_cast[origin_of(self)](),
+                    ]().unsafe_origin_cast[origin](),
                     length=self._count,
                 )
             case .buffer(ref buffer):

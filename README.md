@@ -391,7 +391,9 @@ def main() raises:
 
 Copies run in the background, and `upload` and `download` take the window
 until `wait` gives it back. Using the window too early, or forgetting to
-`wait`, is a compile error.
+`wait`, is a compile error. Borrow a fresh `span()` after the copy or
+after replacing the window. An earlier span is invalid even if you
+assign the result to the same variable.
 
 - The device buffer must have the same length as the window. To copy only the
   first `n` elements of both, pass `count=n`.
