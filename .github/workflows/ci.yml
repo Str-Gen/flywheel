@@ -35,6 +35,7 @@ jobs:
           locked: true
       - run: pixi run --locked test --uring --direct
       - run: pixi run --locked test-reads
+      - run: pixi run --locked test-batches uring direct
       - run: pixi run --locked test-package
       - run: pixi run --locked test-compile-fail
       - run: pixi run --locked test-readme --cpu

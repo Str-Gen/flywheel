@@ -69,6 +69,7 @@ struct _Loan(IoBuffer):
     var owner: Optional[ArcPointer[Region]]
     var address: Int
     var length: Int
+    var file: Int
 
     def __init__(
         out self,
@@ -78,6 +79,7 @@ struct _Loan(IoBuffer):
         self.owner = owner^
         self.address = Int(dst.unsafe_ptr())
         self.length = len(dst)
+        self.file = -1
 
     def span[o: Origin, //](ref[o] self) -> Span[Byte, o]:
         # SAFETY: the owner, or the caller blocked in read_now, keeps these
@@ -126,15 +128,16 @@ struct Reads(Movable):
         count: Int,
         *,
         submit: Bool = True,
+        file_index: Int = -1,
     ) raises -> RequestId:
         """Start reading count bytes to position slot of storage.
 
         Do not read, write or lend out those bytes before wait returns the ID.
         """
         var dst = storage[].bytes()[slot : slot + count]
-        return self._start(
-            file, offset, _Loan(dst, storage.copy()), submit=submit
-        )
+        var loan = _Loan(dst, storage.copy())
+        loan.file = file_index
+        return self._start(file, offset, loan^, submit=submit)
 
     def _start(
         mut self,

@@ -1,6 +1,6 @@
 # Flywheel
 
-**Process large files in Mojo one window at a time, on the CPU or a GPU.**
+**Read batches of files, indexed samples or large sequential windows in Mojo.**
 
 Flywheel reads a file into a small, reused set of buffers. Your code handles
 one window, and on Linux the next one loads while it works. The same
@@ -11,6 +11,7 @@ staging and synchronization yourself.
 
 | You want to... | Use |
 | --- | --- |
+| Pack files or ranges in request order | [`BatchReader`](#read-a-batch) |
 | Scan or parse a file that is large or doesn't fit in memory | `FileWindows` |
 | Inspect a header or footer | [`src.view_at(offset, count)`](#read-an-exact-range) |
 | Keep bytes while reading another window | `src.read_into(offset, Span(buffer))` |
@@ -46,6 +47,31 @@ If your program only uses the CPU, add `--target-accelerator=none`.
 
 To try any example below from the Flywheel checkout, save it as `app.mojo`,
 put a file named `input.bin` beside it, and run `pixi run --locked app app.mojo`.
+
+## Read a batch
+
+Move a list of paths into one reader. A file's index in that list is its
+ID for the reader's lifetime. Each call accepts a fresh batch of requests.
+Use `Sample(id)` for a whole file or `Sample(id, offset, count)` for bytes
+from an index. This example uses the same fixture twice.
+
+```mojo
+from flywheel import BatchReader, Sample
+
+def main() raises:
+    var files = BatchReader(["input.bin", "input.bin"])
+    var batch = files.read([Sample(1, 0, 4), Sample(0, 2, 2)])
+    var kept = List(batch[0])
+    print("packed bytes:", len(batch.bytes))
+    var next_batch = files.read([Sample(0, 0, 4)])
+    print("same header:", kept[0] == next_batch[0][0])
+```
+
+`batch[i]` borrows request i. `batch.bytes` is their concatenation and
+`batch.samples[i]` records the file, source offset, start in the batch
+and count. Use the bytes before changing the reader. Copy only what
+you need to retain. The default limit is 8 MiB and 4,096 samples per call.
+[Whole files and read-ahead](examples/batches.mojo) · [Limits and errors](docs/batches.md)
 
 ## Read a file on the CPU
 

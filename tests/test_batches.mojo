@@ -1,0 +1,154 @@
+"""A byte oracle independent of both Flywheel and io_uring."""
+
+from std.sys import argv
+from std.tempfile import TemporaryDirectory
+from std.testing import assert_equal, assert_raises, assert_true
+
+from flywheel import Batch, BatchReader, ReadMethod, Sample
+
+
+def size(file: Int) -> Int:
+    return 0 if file == 0 else 8191 + file * 61
+
+
+def byte_at(file: Int, pos: Int) -> Byte:
+    return Byte(file * 31 + pos * 13 + (pos >> 8))
+
+
+def write(path: String, file: Int, count: Int) raises:
+    var data = List[Byte](length=count, fill_with=lambda i: byte_at(file, i))
+    with open(path, "w") as f:
+        f.write_all(Span(data))
+
+
+def check(batch: Batch[_], requests: ImmSpan[Sample, _]) raises:
+    assert_equal(len(batch), len(requests))
+    var used = 0
+    for i in range(len(batch)):
+        var request = requests[i]
+        var info = batch.samples[i]
+        var n = request.count.or_else(size(request.file))
+        assert_equal(info.file, request.file)
+        assert_equal(info.offset, request.offset)
+        assert_equal(info.count, n)
+        assert_equal(info.start, used)
+        var data = batch[i]
+        assert_equal(len(data), n)
+        for j in range(n):
+            var expected = byte_at(request.file, request.offset + j)
+            if data[j] != expected or batch.bytes[used + j] != expected:
+                raise Error(t"sample {i} byte {j} mismatch")
+        used += n
+    assert_equal(len(batch.bytes), used)
+
+
+def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
+    var reader = BatchReader(
+        paths.copy(),
+        method=mode,
+        max_open=3,
+        depth=depth,
+        max_bytes=32768,
+        max_samples=64,
+    )
+    with assert_raises():
+        _ = reader.finish()
+    with assert_raises():
+        _ = reader.current()
+    var empty = List[Sample]()
+    check(reader.read(empty), empty)
+    var mixed = [
+        Sample(1, 13, 4095),
+        Sample(1, 4108, 17),
+        Sample(0),
+        Sample(4),
+        Sample(1, 13, 4095),
+        Sample(1, 14, 33),
+        Sample(2, size(2), 0),
+    ]
+    check(reader.read(mixed), mixed)
+    assert_equal(reader.stats().reads, 4)
+    var keep = List(reader.current()[3])
+    for turn in range(32):
+        var requests = List[Sample]()
+        for j in range(61):
+            var file = 1 + (j * 17 + turn) % (len(paths) - 2)
+            var n = (turn * 31 + j * 7) % 512
+            requests.append(Sample(file, size(file) - n, n))
+        reader.submit(requests)
+        with assert_raises():
+            reader.submit(mixed)
+        check(reader.current(), mixed)
+        check(reader.finish(), requests)
+        reader.submit(mixed)
+        reader.cancel()
+        check(reader.current(), requests)
+        reader.submit(mixed)
+        check(reader.finish(), mixed)
+    for i in range(len(keep)):
+        assert_equal(keep[i], byte_at(4, i))
+    assert_true(reader.stats().peak_pending <= depth)
+    for bad in [
+        Sample(-1),
+        Sample(len(paths)),
+        Sample(len(paths) - 1),
+        Sample(0, 1, 0),
+        Sample(1, -1, 0),
+        Sample(1, 0, -1),
+        Sample(1, Int.max, 3),
+        Sample(1, 1, Int.max),
+        Sample(1, size(1), 1),
+    ]:
+        with assert_raises():
+            _ = reader.read([Sample(1), bad])
+        with assert_raises():
+            _ = reader.current()
+        check(reader.read(mixed), mixed)
+    with assert_raises():
+        _ = reader.read([Sample(1), Sample(1), Sample(1), Sample(1)])
+    with assert_raises():
+        _ = reader.read(List[Sample](length=65, fill=Sample(0)))
+    # Truncate after caching the size, forcing a completion-time failure.
+    _ = reader.read([Sample(1)])
+    write(paths[1], 1, 7)
+    with assert_raises(contains="file 1"):
+        _ = reader.read([Sample(2), Sample(1)])
+    write(paths[1], 1, size(1))
+    check(reader.read(mixed), mixed)
+    for _ in range(8):
+        var tiny = BatchReader(
+            paths.copy(), method=mode, max_bytes=13, max_open=1, depth=1
+        )
+        with assert_raises():
+            _ = tiny.read([Sample(1)])
+        tiny.submit([Sample(2, 1, 13)])
+        # Drop with work outstanding.
+    print("batches", mode, reader.method(), depth, reader.stats())
+
+
+def main() raises:
+    var tmp = TemporaryDirectory()
+    try:
+        var paths = List[String]()
+        for i in range(41):
+            var path = String(t"{tmp.name}/{i}")
+            write(path, i, size(i))
+            paths.append(path^)
+        paths.append(String(t"{tmp.name}/missing"))
+        for bad in [0, -1, Int.max]:
+            with assert_raises():
+                _ = BatchReader([], max_bytes=bad)
+            with assert_raises():
+                _ = BatchReader([], max_samples=bad)
+            with assert_raises():
+                _ = BatchReader([], max_open=bad)
+            with assert_raises():
+                _ = BatchReader([], depth=bad)
+        var modes: List[ReadMethod] = [.auto, .pread]
+        for arg in argv()[1:]:
+            modes.append(ReadMethod.parse(arg))
+        for mode in modes:
+            for depth in [1, 16]:
+                exercise(paths, mode, depth)
+    finally:
+        tmp.__exit__()

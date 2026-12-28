@@ -105,3 +105,8 @@ packaging = ["packaging"]
 description = "Inject a terminal completion wait failure on Linux with io_uring"
 cmd = "mojo run -I src -I deps/io_uring tests/test_reads.mojo"
 depends-on = ["deps"]
+
+[tasks.test-batches]
+description = "Verify whole files, ranges, bounded reuse and cancellation"
+cmd = "mojo run -D ASSERT=all -I src -I deps/io_uring tests/test_batches.mojo"
+depends-on = ["deps"]

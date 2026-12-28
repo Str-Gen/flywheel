@@ -24,6 +24,8 @@ def main():
     expected = {
         "sum of all bytes:": str(sum(data)),
         "first footer byte:": str(data[-4]),
+        "packed bytes:": "6",
+        "same header:": "True",
         "next offset:": "0",
         "lines:": str(len(lines)),
         "longest line:": str(max(map(len, data.split(b"\n")))),
