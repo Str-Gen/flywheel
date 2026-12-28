@@ -24,6 +24,7 @@ def main():
     expected = {
         "sum of all bytes:": str(sum(data)),
         "first footer byte:": str(data[-4]),
+        "first GPU byte:": str(data[0]),
         "packed bytes:": "6",
         "same header:": "True",
         "next offset:": "0",
@@ -60,7 +61,7 @@ def main():
             ran += 1
     required = set(expected)
     if args.cpu:
-        required -= {"last value:", "uppercase bytes:"}
+        required -= {"last value:", "uppercase bytes:", "first GPU byte:"}
     assert required <= seen, f"No example printed {required - seen}"
     print(f"{ran} of {len(blocks)} README examples passed")
 

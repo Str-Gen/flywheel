@@ -1,0 +1,163 @@
+"""Device delivery for one or more consumers of the same BatchReader."""
+
+from std.os import abort
+from max.gpu.host import DeviceContext, DeviceEvent
+
+from ._binding import Binding, Bytes
+from .batch import BatchReader, Sample, SampleInfo, _Slot
+from .method import TransferKind
+
+
+comptime _Body = def(DeviceContext[], List[SampleInfo], Bytes) raises -> None
+
+
+struct _Stage(Movable):
+    var host: _Slot
+    var binding: Binding
+    var device: Optional[Bytes]
+    var ready: DeviceEvent
+    var busy: Bool
+
+    def __init__(
+        out self, ctx: DeviceContext[], width: Int, share: Bool
+    ) raises:
+        self.host = _Slot(width)
+        self.binding = Binding(ctx, self.host.storage[].bytes(), share=share)
+        self.ready = ctx.create_event()
+        self.busy = False
+        if case .shared(_) = self.binding.pages:
+            self.device = None
+        else:
+            self.device = ctx.enqueue_create_buffer[.uint8](width)
+
+    def transfer_kind(self) -> TransferKind:
+        if not self.device:
+            return .shared
+        return .pinned if self.binding.registered() else .pageable
+
+    def deliver(mut self, ctx: DeviceContext[], body: Some[_Body]) raises:
+        var n = self.host.used
+        if case .some(ref device) = self.device:
+            # Upload on the consumer stream, after its previous use of device.
+            # The host can refill as soon as the copy completes.
+            var dst = device.create_sub_buffer[.uint8](0, n)
+            if n:
+                ctx.enqueue_copy(dst, self.host.storage[].bytes().unsafe_ptr())
+            ctx.stream().record_event(self.ready)
+            body(ctx, self.host.samples, dst)
+        else:
+            guard case .shared(ref pages) = self.binding.pages else:
+                raise Error("Missing shared registration")
+            body(ctx, self.host.samples, pages.create_sub_buffer[.uint8](0, n))
+            # Shared storage must outlive the last consumer kernel too.
+            ctx.stream().record_event(self.ready)
+        self.busy = True
+
+    def __deinit__(deinit self):
+        _ = self.binding^
+        _ = self.host^
+
+
+struct BatchFeed(Movable):
+    """Reusable upload slots on one exclusive stream.
+
+    Use a feed per device and pass the same reader to each in turn.
+    The callback may enqueue work only on its supplied context. Treat
+    the device buffer as read-only and never retain it after returning.
+    """
+
+    var _ctx: DeviceContext[]
+    var _slots: List[_Stage]
+    var _next: Int
+    var _pending: Bool
+    var _failed: Bool
+
+    def __init__(
+        out self,
+        ctx: DeviceContext[],
+        reader: BatchReader,
+        *,
+        slots: Int = 2,
+        share: Bool = False,
+    ) raises:
+        """Reserve slots of reader.max_bytes() each on host and device."""
+        if not 1 <= slots <= 16:
+            raise Error("slots must be in 1..16")
+        self._ctx = ctx.copy()
+        self._slots = List[_Stage](capacity=slots)
+        self._next = 0
+        self._pending = False
+        self._failed = False
+        for _ in range(slots):
+            self._slots.append(_Stage(ctx, reader.max_bytes(), share))
+
+    def transfer_kind(self, slot: Int = 0) raises -> TransferKind:
+        """Inspect the transfer policy of this slot."""
+        if slot < 0 or slot >= len(self._slots):
+            raise Error("Invalid transfer slot")
+        return self._slots[slot].transfer_kind()
+
+    def synchronize(mut self) raises:
+        """Finish all callbacks' device work and make every slot reusable."""
+        if self._pending:
+            self._failed = True
+            self._ctx.synchronize()
+            self._failed = False
+            self._pending = False
+            for i in range(len(self._slots)):
+                self._slots[i].busy = False
+
+    def send(
+        mut self,
+        mut reader: BatchReader,
+        requests: ImmSpan[Sample, _],
+        body: Some[_Body],
+    ) raises:
+        """Enqueue one batch. Drain on error, explicit synchronize or drop."""
+        if self._failed:
+            self.synchronize()
+        try:
+            reader._idle()
+            ref stage = self._slots[self._next]
+            if reader.max_bytes() > stage.host.storage[].length:
+                raise Error("Reader max_bytes exceeds the feed capacity")
+            if stage.busy:
+                stage.ready.synchronize()
+                stage.busy = False
+            reader._io.start(stage.host, requests)
+            reader._io.finish(stage.host)
+            self._pending = True
+            stage.deliver(self._ctx, body)
+            self._next = (self._next + 1) % len(self._slots)
+        except e:
+            try:
+                self.synchronize()
+            except:
+                # The next call must complete the drain before any refill.
+                pass
+            raise e^
+
+    def for_each(
+        mut self,
+        mut reader: BatchReader,
+        requests: ImmSpan[Sample, _],
+        batch_size: Int,
+        body: Some[_Body],
+    ) raises:
+        """Deliver groups of batch_size samples and drain, including a tail."""
+        if batch_size <= 0 or batch_size > reader._io.limit:
+            self.synchronize()
+            raise Error("batch_size must be positive and within max_samples")
+        for i in range(0, len(requests), batch_size):
+            var n = min(len(requests) - i, batch_size)
+            self.send(reader, requests[i : i + n], body)
+        self.synchronize()
+
+    def __deinit__(deinit self):
+        if self._pending:
+            try:
+                self._ctx.synchronize()
+            except:
+                abort("Cannot release batch slots with device work outstanding")
+        _ = self._slots^
+        _ = self._ctx^

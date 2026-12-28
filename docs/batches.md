@@ -98,3 +98,36 @@ shard. `windows` and `mapped` pack FileWindows views into scratch for the
 same contiguous result. Large shuffled trials omit the default window
 control when it would repeatedly reread whole windows. The separate
 open/size/close probe uses groups of up to 32 files.
+
+## Device delivery
+
+Create a `BatchFeed(ctx, reader)` once per device. Its two alternating
+slots each reserve `reader.max_bytes()` bytes of host memory and up to
+that many device bytes, plus sample boundaries. Set `slots` from 1 to 16.
+Each feed borrows the same reader for individual calls. It does not own
+another ring or file cache. A reader used only for GPU delivery allocates
+no CPU result slots.
+
+`feed.for_each(reader, requests, batch_size, body)` calls the body on
+consecutive groups including a final short group, then waits for queued
+work. Empty samples still appear. For an unbounded sampler, use
+`feed.send(reader, requests, body)` once per batch. Call
+`feed.synchronize()` before inspecting results or releasing resources
+used by queued work. Dropping the feed drains outstanding work. Do not
+interleave this with an unfinished CPU submit.
+
+Keep the stream exclusive. Queue all uses on the supplied context before
+returning. Do not retain, modify or send the device buffer to other streams.
+MAX does not check this lifetime. The callback's metadata is a borrow.
+Queueing a copy into a host pointer requires the caller to keep that
+destination alive through the drain, including exceptional exits.
+
+`transfer_kind(slot)` reports the actual registration. A pinned or pageable
+slot copies the packed bytes once to the device. Its upload event releases
+the host pages for refill. Stream ordering protects device storage through
+the previous callback's last kernel. Shared slots skip the copy and move
+the reuse event after the callback. Require sharing with `share=True`.
+This is host staging, including with O_DIRECT. A read failure never delivers
+an incomplete batch. Earlier callbacks may already have run. Callback errors
+drain the stream before propagating and a failed fence must succeed before
+the next refill.

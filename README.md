@@ -46,7 +46,7 @@ already have `mojo-io-uring` installed, omit `-I flywheel/deps/io_uring`.
 If your program only uses the CPU, add `--target-accelerator=none`.
 
 To try any example below from the Flywheel checkout, save it as `app.mojo`,
-put a file named `input.bin` beside it, and run `pixi run --locked app app.mojo`.
+put a file of at least eight bytes named `input.bin` beside it, and run `pixi run --locked app app.mojo`.
 
 ## Read a batch
 
@@ -72,6 +72,35 @@ def main() raises:
 and count. Use the bytes before changing the reader. Copy only what
 you need to retain. The default limit is 8 MiB and 4,096 samples per call.
 [Whole files and read-ahead](examples/batches.mojo) · [Limits and errors](docs/batches.md)
+
+### Feed batches to a GPU
+
+Use one feed per device. Pass the same reader to each with disjoint
+requests. This callback copies the first eight bytes back for inspection.
+Replace the copy with kernels on the supplied context in a training loop.
+
+```mojo
+from flywheel import BatchFeed, BatchReader, Sample, SampleInfo
+from max.gpu.host import DeviceBuffer, DeviceContext
+
+def main() raises:
+    var ctx = DeviceContext()
+    var reader = BatchReader(["input.bin"], max_bytes=8)
+    var feed = BatchFeed(ctx, reader)
+    var result = List[Byte](length=8, fill=0)
+
+    def consume(
+        device: DeviceContext[], samples: List[SampleInfo], data: DeviceBuffer[.uint8]
+    ) raises {mut result}:
+        device.enqueue_copy(result.unsafe_ptr(), data)
+
+    feed.for_each(reader, [Sample(0, 0, 4), Sample(0, 4, 4)], 2, consume)
+    print("first GPU byte:", Int(result[0]))
+```
+
+The samples share a single packed buffer. Use it only on that stream
+inside the callback. `for_each` waits once at the end. See
+[device delivery](docs/batches.md#device-delivery) for incremental batches.
 
 ## Read a file on the CPU
 

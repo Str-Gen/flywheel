@@ -115,3 +115,8 @@ depends-on = ["deps"]
 description = "Build the Linux loose-file and indexed-shard benchmark"
 cmd = "mkdir -p build && mojo build -O3 -I src -I deps/io_uring examples/bench_batches.mojo -o build/batches"
 depends-on = ["deps"]
+
+[tasks.test-batch-feed]
+description = "Check file batches, uploads and callback cancellation on a GPU"
+cmd = "mojo run -D ASSERT=all -I src -I deps/io_uring tests/test_batch_feed.mojo"
+depends-on = ["deps"]
