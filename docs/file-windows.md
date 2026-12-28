@@ -146,8 +146,14 @@ For parsers that need host metadata, call `prefetch(pos)` to start the
 transfer, inspect `view(pos)` on the CPU, then call `enqueue(pos, count)` for
 a device view. Treat that view as read-only and queue all its uses on the
 attached context before selecting another window. Call `view` again if you
-need the host bytes after `enqueue`. Call `synchronize()` before reading
-asynchronous results.
+need the host bytes after `enqueue`.
+
+The MAX buffer cannot express a borrow of the source. Keep the source
+alive through submission, including the last use of a shared view. Finish
+the loop with `src.synchronize()` before reading asynchronous results.
+If `enqueue` itself is the last use of `src`, Mojo can destroy it before
+the next kernel is queued. A call to `ctx.synchronize()` alone does not
+keep `src` alive.
 
 `for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
 at most `window_bytes()` at a time, even with `mmap`.
@@ -157,14 +163,29 @@ of device memory until the selection changes, the device is reattached
 or the source is dropped. Shared pages need no upload. An explicit
 `prefetch` can cache a larger pinned staging window.
 
-On a multi-window scan, Flywheel records an event after each upload.
-Once the copy completes, the host can reuse the staging slot while
-kernels still consume the independent device buffer. Even when a
-mapping stays selected for the whole scan, at most one earlier callback's
-work can still be running at the next callback. For shared pages the
-event follows the consumer, so those pages stay live through the last
-kernel. Without an event the reader waits for the stream between windows.
-Both keep the first error and wait for queued work before raising it.
+On a discrete GPU a scan of at least eight full pinned windows can
+overlap the next upload with the current callback's kernels. It reserves
+two device buffers of `window_bytes()` each for that scan. The callback
+gets a read-only view on its own context. Queue all uses there and never
+retain the input buffer. Calls stay in order, including a partial tail.
+
+Call `attach(ctx, overlap=False)` to use only your stream. Short scans,
+shared or pageable inputs, temporary mappings, cached uploads and
+outstanding manual transfers also use one stream. If Flywheel cannot
+reserve the second stream, buffers or events, it uses the one-stream
+path. Check `fallback_reason()` for the first setup error and `overlaps()`
+for what the last scan on this attachment used.
+
+The host can reuse a pinned staging slot after the copy completes.
+A device buffer waits for its last consumer. At most one earlier
+callback's work can still be running at the next callback, even when
+a mapping stays selected. For copies up to 64 KiB, a wait of at least
+32 µs for device reuse moves the copy wait ahead of the callback.
+This lets the previous kernel hide the copy without putting another
+wait on the consumer stream. For shared pages the release event follows
+the consumer. Without an event the reader waits for the stream between
+windows. Both paths preserve the first error and drain queued work.
+
 `for_each` attaches `ctx` with the default policy if nothing is attached, and
 the source stays attached. After `attach(ctx, share=True)` it keeps sharing.
 It raises an error if a different context is attached.

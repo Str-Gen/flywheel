@@ -1,6 +1,6 @@
 """Registration and completion for streams borrowing storage."""
 
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 from max.gpu.host.info import try_default_accelerator_succeeds
 from std.os import abort
 
@@ -56,6 +56,52 @@ def join_pair(
             a.synchronize()
 
     join_streams(complete, 2, failure^, borrowed=borrowed)
+
+
+struct Upload(Movable):
+    """One reusable device allocation and the last use of its contents."""
+
+    var buffer: Bytes
+    var consumed: Optional[DeviceEvent]
+
+    def __init__(
+        out self, ctx: DeviceContext[], width: Int, *, overlap: Bool
+    ) raises:
+        # Allocate on the callback's stream so the buffer has the expected
+        # owner. An independent uploader must wait for allocation once.
+        self.buffer = ctx.enqueue_create_buffer[.uint8](width)
+        self.consumed = None
+        if overlap:
+            self.consumed = ctx.create_event()
+
+    def send(
+        self,
+        ctx: DeviceContext[],
+        up: DeviceContext[],
+        src: ImmSpan[Byte, _],
+        ready: DeviceEvent,
+        body: Some[def(Bytes) raises -> None],
+        *,
+        wait_on_host: Bool = False,
+    ) raises:
+        """The caller holds src until ready and the buffer until consumed."""
+
+        def copy_to(dst: Bytes) raises {imm}:
+            if len(dst):
+                up.enqueue_copy(dst, src)
+            up.stream().record_event(ready)
+            if wait_on_host:
+                ready.synchronize()
+            elif self.consumed:
+                ctx.stream().enqueue_wait_for(ready)
+            body(dst)
+            if case .some(ref done) = self.consumed:
+                ctx.stream().record_event(done)
+
+        if len(src) == len(self.buffer):
+            copy_to(self.buffer)
+        else:
+            copy_to(self.buffer.create_sub_buffer[.uint8](0, len(src)))
 
 
 union Pages(Movable):

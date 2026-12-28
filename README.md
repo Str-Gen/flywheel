@@ -289,8 +289,10 @@ def main() raises:
 - Anything the queued work uses, such as `result`, must stay alive until
   `for_each` returns.
 
-`for_each` attaches the GPU for you. Call `attach(ctx)` first if you want to
-choose the transfer policy.
+`for_each` attaches the GPU for you. A long scan of pinned windows can
+upload the next window while the GPU processes this one. Call
+`attach(ctx, overlap=False)` first to keep everything on one stream.
+`src.overlaps()` reports whether the last scan used a second stream.
 
 If the work has its own reusable state, put it in a struct that implements
 `DeviceConsumer`. It has one method, `consume(mut self, ctx, offset, data)`,
@@ -490,13 +492,14 @@ The callback receives `(ctx, samples, data)`. Its arguments are
 | `read_into(offset, span)` | Fill your own buffer without changing the window |
 | `use_mapping()` | Switch to `mmap` for sparse access |
 | `for_each(ctx, body)` | Call `body(ctx, offset, data)` for every window |
-| `attach(ctx, share=False)` | Connect a GPU |
+| `attach(ctx, *, share=False, overlap=True)` | Connect a GPU |
 | `stream(consumer)` | Send the whole file through a `DeviceConsumer` |
 | `prefetch(pos)` | Select a window and start uploading it when it is pinned |
 | `enqueue(pos, count)` | Get part of the current window as a device buffer |
 | `prepare_next()` | Read the next window now, for `pread` |
 | `synchronize()` | Wait for queued device work |
 | `transfer_kind()` | How bytes reach the GPU, as a `TransferKind` |
+| `overlaps()` | Whether the last device scan used a separate upload stream |
 
 **`Window`**: `offset`, `bytes`, `body()`, `len()`
 

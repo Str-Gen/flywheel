@@ -1,12 +1,14 @@
 """Positioned reads and overlapping windows for stable regular files."""
 
-from std.math import align_up
+from max.algorithm import parallelize
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 from std.ffi import external_call, get_errno
+from std.math import align_up
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget, num_physical_cores
-from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
-from max.algorithm import parallelize
-from ._binding import Binding, CAN_BIND
+from std.time import perf_counter_ns
+
+from ._binding import CAN_BIND, Binding, Bytes, Upload, join_pair
 from ._posix import (
     DIRECT_ALIGN,
     MAX_READ_BYTES,
@@ -106,6 +108,47 @@ union _Lookahead(Movable):
     case ready(Int)
 
 
+struct _WindowUploads(Movable):
+    """Alternate two device buffers during one pinned scan."""
+
+    var up: DeviceContext[]
+    var slots: Array[Upload, 2]
+    var copied: DeviceEvent
+    var index: Int
+    var released: Bool
+
+    def __init__(out self, ctx: DeviceContext[], width: Int) raises:
+        def reserve(i: Int) raises {imm} -> Upload:
+            return Upload(ctx, width, overlap=True)
+
+        self.up = DeviceContext(Int(ctx.device().id), api=ctx.api())
+        self.slots = Array[Upload, 2](fill_with=reserve)
+        self.copied = self.up.create_event()
+        self.index = 0
+        self.released = False
+        self.up.enqueue_wait_for(ctx)
+
+    def send(
+        mut self,
+        ctx: DeviceContext[],
+        src: ImmSpan[Byte, _],
+        body: Some[def(Bytes) raises -> None],
+    ) raises:
+        ref slot = self.slots[self.index % 2]
+        var early = False
+        if self.index >= 2:
+            # At the next callback at most one earlier consumer can still
+            # be running. Refill the host before waiting for device reuse.
+            var start = perf_counter_ns() if len(src) <= 64 << 10 else 0
+            slot.consumed.value().synchronize()
+            # A busy consumer can hide a tiny upload. Move the required
+            # host wait here to spare the consumer stream a dependency.
+            early = start != 0 and perf_counter_ns() - start >= 32_000
+        slot.send(ctx, self.up, src, self.copied, body, wait_on_host=early)
+        self.released = early
+        self.index += 1
+
+
 struct FileWindows(Movable):
     """Own two staging slots or a private mapping of a stable regular file.
 
@@ -136,6 +179,8 @@ struct FileWindows(Movable):
     var _next: Int
     var _idle: _Lookahead
     var _fallback: Bool
+    var _allow_overlap: Bool
+    var _overlapped: Bool
     var _reason: Optional[String]
     var _readers: Int
 
@@ -233,6 +278,8 @@ struct FileWindows(Movable):
         self._ahead = lookahead
         self._stride = stride
         self._fallback = method == .auto
+        self._allow_overlap = True
+        self._overlapped = False
         self._slot = 0
         self._start = 0
         self._next = 0
@@ -658,11 +705,22 @@ struct FileWindows(Movable):
     def _single_upload(self) -> Bool:
         return 0 < self._size <= min(self._width, 8 << 20)
 
-    def attach(mut self, ctx: DeviceContext[], *, share: Bool = False) raises:
-        """Register staging pages, or share a host-addressable mapping."""
+    def attach(
+        mut self,
+        ctx: DeviceContext[],
+        *,
+        share: Bool = False,
+        overlap: Bool = True,
+    ) raises:
+        """Register staging pages, or share a host-addressable mapping.
+
+        Set overlap=False to restrict uploads to the supplied stream.
+        """
         self._finish()
         self.synchronize()
         self._device = None
+        self._allow_overlap = overlap
+        self._overlapped = False
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
             self.use_mapping()
@@ -701,6 +759,10 @@ struct FileWindows(Movable):
             raise Error("Explicit sharing requires a writable staging window")
         self._device = Binding(ctx, self._storage[].bytes()[:n], share=share)
 
+    def overlaps(self) -> Bool:
+        """Whether the last scan used a second stream. Resets on attach."""
+        return self._overlapped
+
     def transfer_kind(self) -> TransferKind:
         """The normal path to the device, or host if none is attached."""
         guard case .some(ref device) = self._device else:
@@ -733,8 +795,11 @@ struct FileWindows(Movable):
             self._device.value().cache = bytes^
 
     def enqueue(mut self, pos: Int, count: Int) raises -> DeviceBuffer[.uint8]:
-        """Read-only device bytes. Use only on the attached context before
-        changing the window. Never retain a shared view after selecting again.
+        """Borrow read-only device bytes on the attached context.
+
+        MAX does not track the lifetime of the backing pages. Submit all
+        uses before changing the window. Keep this source live through
+        submission by calling synchronize afterwards.
         """
         if count <= 0 or pos < self._start or count > self._end - pos:
             raise Error("Invalid transfer range")
@@ -804,14 +869,34 @@ struct FileWindows(Movable):
             ctx = device.ctx.copy()
         else:
             raise Error("No accelerator target")
-        var shared = self.transfer_kind() == .shared
+        var kind = self.transfer_kind()
+        var uploads: Optional[_WindowUploads] = None
         var released: Optional[DeviceEvent] = None
-        if self._size > self._width:
+        if (
+            self._allow_overlap
+            and self._size // self._width >= 8
+            and kind == .pinned
+            and not self._spill
+            and not device.pending
+            and not device.cache
+            and not ctx.device().is_host_unified()
+        ):
+            # A short scan rarely repays a second stream. Leave an existing
+            # selection with cached or outstanding work on its own stream.
+            try:
+                uploads = _WindowUploads(ctx, self._width)
+            except e:
+                # No host pages have been submitted yet.
+                if not self._reason:
+                    self._reason = String(t"Using one upload stream: {e}")
+        if not uploads and self._size > self._width:
             try:
                 released = ctx.create_event()
             except:
                 # The loop can still throttle submissions with a stream wait.
                 pass
+        self._overlapped = Bool(uploads)
+        var failure: Optional[Error] = None
         try:
             if self._single_upload():
                 # This one immutable window can serve repeated scans.
@@ -821,32 +906,50 @@ struct FileWindows(Movable):
                 if pos:
                     # A mapping can stay selected for the entire file.
                     # Bound queued work even when _select is a no-op.
-                    if case .some(ref event) = released:
+                    if case .some(ref pair) = uploads:
+                        # The next selection can immediately start a disk
+                        # read into the previous host slot.
+                        if not pair.released:
+                            pair.copied.synchronize()
+                    elif case .some(ref event) = released:
                         event.synchronize()
                     else:
                         self.synchronize()
                 self._select(pos, 1, released=pos != 0)
                 var count = min(self._limit - pos, self._width)
-                var data = self.enqueue(pos, count)
-                if not shared:
-                    if case .some(ref event) = released:
-                        ctx.stream().record_event(event)
-                body(ctx, pos, data)
-                if shared:
-                    if case .some(ref event) = released:
-                        # The kernel still reads the host pages.
-                        ctx.stream().record_event(event)
+                if case .some(ref pair) = uploads:
+
+                    def consume(dst: Bytes) raises {imm}:
+                        body(ctx, pos, dst)
+
+                    pair.send(ctx, self.view(pos)[:count], consume)
+                else:
+                    var data = self.enqueue(pos, count)
+                    if kind != .shared:
+                        if case .some(ref event) = released:
+                            ctx.stream().record_event(event)
+                    body(ctx, pos, data)
+                    if kind == .shared:
+                        if case .some(ref event) = released:
+                            # The kernel still reads the host pages.
+                            ctx.stream().record_event(event)
                 pos += count
                 self.prepare_next()
         except e:
+            failure = e^
+        if case .some(ref pair) = uploads:
+            # Even a failed event submission can leave a copy in flight.
+            join_pair(ctx, pair.up, failure^)
+        elif failure:
             # Preserve the read or consumer error. A failed fence leaves
             # the binding pending for the next selection or destruction.
             try:
                 self.synchronize()
             except:
                 pass
-            raise e^
-        self.synchronize()
+            raise failure.take()
+        else:
+            self.synchronize()
 
     def __deinit__(deinit self):
         # Drop in this order even when a consumer throws or stops early.

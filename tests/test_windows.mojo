@@ -3,11 +3,11 @@
 from flywheel import DeviceConsumer, FileWindows, HostWindow, ReadMethod
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
-from std.math import ceildiv
 from max.gpu.host.info import try_default_accelerator_succeeds
+from std.math import ceildiv
 from std.sys import argv
 from std.tempfile import TemporaryDirectory
-from std.testing import assert_equal, assert_true, assert_raises
+from std.testing import assert_equal, assert_raises, assert_true
 
 comptime _WIDTH = 2 << 20
 comptime _SIZE = 3 * _WIDTH + 8191
@@ -176,12 +176,20 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     check(Span(host)[:793], _WIDTH + 7)
     # Drop a fresh source with the device copy and disk read still queued.
     # The destructor must fence both before returning the pages to the OS.
+    var witness = HostWindow[.uint8](ctx, _WIDTH)
+    witness.span()[0] = 77
+
+    def finish(var pending: FileWindows):
+        pass
+
     var pending = FileWindows(path, method=mode, window_bytes=_WIDTH)
     pending.attach(ctx, share=share)
     pending.prefetch(0)
-    ctx.enqueue_copy(host.unsafe_ptr(), pending.enqueue(0, _WIDTH))
-    _ = pending^
-    check(Span(host)[:_WIDTH], 0)
+    ctx.enqueue_copy(witness.span(), pending.enqueue(0, _WIDTH))
+    # Keep the source alive past submission, then force its destruction
+    # before reading the destination.
+    finish(pending^)
+    check(witness.span(), 0)
 
 
 def closures(path: String, mode: ReadMethod, share: Bool) raises:
@@ -301,12 +309,11 @@ def parallel_stream(path: String) raises:
             check(Span(bytes), 0)
 
 
-def backpressure(path: String, share: Bool) raises:
+def backpressure(path: String, mode: ReadMethod, share: Bool = False) raises:
     # A mapped file stays selected throughout the scan. A callback can
     # still have at most one preceding consumer in flight on this stream.
     comptime width = 4096
     var ctx = DeviceContext()
-    var mode = ReadMethod.pread if share else ReadMethod.mmap
     var src = FileWindows(path, method=mode, window_bytes=width)
     src.attach(ctx, share=share)
     var host = HostWindow[.uint8](ctx, 128 * width)
@@ -322,13 +329,85 @@ def backpressure(path: String, share: Bool) raises:
             check(host.span()[start : start + width], start)
         if offset == len(host):
             raise Error("Stop after 128 windows")
-        # SAFETY: disjoint destinations. The event for the next upload
-        # follows this copy. On shared pages it follows this callback.
+        # SAFETY: disjoint destinations live through the last callback.
+        # The reader waits for the earlier use before we check its bytes.
         ctx.enqueue_copy(host.span().unsafe_ptr().unsafe_offset(offset), data)
 
     with assert_raises(contains="Stop after 128 windows"):
         src.for_each(ctx, collect)
     check(host.span(), 0)
+    if share or mode == .mmap:
+        assert_true(not src.overlaps())
+
+
+def digest(
+    src: ImmPointer[Byte, ImmUntrackedOrigin],
+    dst: MutPointer[UInt32, MutUntrackedOrigin],
+    count: UInt32,
+):
+    # One deliberately slow thread reads the entire window in order.
+    var value: UInt32 = 0
+    for i in range(Int(count)):
+        value = (value ^ (value >> 13)) * 33 + UInt32(src.unsafe_offset(i)[])
+    dst[] = value
+
+
+def rotating(path: String, mode: ReadMethod) raises:
+    # Avoid lining up the windows with the fixture's repeating low bits.
+    comptime width = 60 << 10
+    var ctx = DeviceContext()
+    var src = FileWindows(path, method=mode, window_bytes=width, lookahead=13)
+    var word = ctx.enqueue_create_buffer[.uint32](1)
+    var count = ceildiv(src.size(), width)
+    var host = HostWindow[.uint32](ctx, count)
+    var expected = List[UInt32](capacity=count)
+    for start in range(0, src.size(), width):
+        var value: UInt32 = 0
+        for i in range(start, min(start + width, src.size())):
+            value = (value ^ (value >> 13)) * 33 + UInt32(byte_at(i))
+        assert_true(value not in expected)
+        expected.append(value)
+    var stop = False
+    var seen = 0
+
+    def collect(
+        stream: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises {mut host, mut seen, imm}:
+        assert_equal(offset, seen * width)
+        assert_equal(len(data), min(width, _SIZE - offset))
+        assert_true(
+            data.context_unknown() == stream.copy().into_unknown_target()
+        )
+        if seen >= 2:
+            assert_equal(host.span()[seen - 2], expected[seen - 2])
+        stream.enqueue_function[digest](
+            data, word, UInt32(len(data)), grid_dim=1, block_dim=1
+        )
+        stream.enqueue_copy(host.span()[seen : seen + 1], word)
+        seen += 1
+        if stop and seen == 7:
+            raise Error("Stop with a kernel outstanding")
+
+    for overlap in [True, False]:
+        src.attach(ctx, overlap=overlap)
+        assert_true(not src.overlaps())
+        for cancel in [True, False]:
+            stop = cancel
+            seen = 0
+            for i in range(count):
+                host.span()[i] = ~expected[i]
+            if stop:
+                with assert_raises(contains="kernel outstanding"):
+                    src.for_each(ctx, collect)
+                assert_equal(seen, 7)
+            else:
+                src.for_each(ctx, collect)
+                assert_equal(seen, count)
+            for i in range(seen):
+                assert_equal(host.span()[i], expected[i])
+            if not overlap:
+                assert_true(not src.overlaps())
+        print("rotating", mode, src.transfer_kind(), src.overlaps())
 
 
 def early_drop(path: String, mode: ReadMethod) raises:
@@ -677,9 +756,10 @@ def run(path: String) raises:
     if with_gpu:
         comptime if _GPU:
             parallel_stream(path)
-            backpressure(path, False)
+            backpressure(path, .mmap)
+            backpressure(path, .pread)
             if share:
-                backpressure(path, True)
+                backpressure(path, .pread, share=True)
     for mode in modes:
         host(path, mode)
         for _ in range(4):
@@ -699,6 +779,8 @@ def run(path: String) raises:
                 cached_stream(path, mode)
                 gpu(path, mode, False)
                 closures(path, mode, False)
+                if mode != .mmap:
+                    rotating(path, mode)
                 if share and mode != .mmap:
                     gpu(path, mode, True)
                     closures(path, mode, True)

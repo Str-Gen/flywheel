@@ -56,6 +56,9 @@ def exercise(
             used += part.count
             seen += 1
         assert_equal(used, len(data))
+        assert_true(
+            data.context_unknown() == device.copy().into_unknown_target()
+        )
         if used:
             # SAFETY: disjoint checked batches. Output stays live through drain.
             device.enqueue_copy(

@@ -3,7 +3,7 @@
 from std.os import abort
 from max.gpu.host import DeviceContext, DeviceEvent
 
-from ._binding import Binding, Bytes
+from ._binding import Binding, Bytes, Upload
 from .batch import BatchReader, Sample, SampleInfo, _Slot
 from .method import TransferKind
 
@@ -14,9 +14,8 @@ comptime _Body = def(DeviceContext[], List[SampleInfo], Bytes) raises -> None
 struct _Stage(Movable):
     var host: _Slot
     var binding: Binding
-    var device: Optional[Bytes]
+    var device: Optional[Upload]
     var ready: DeviceEvent
-    var consumed: Optional[DeviceEvent]
     var busy: Bool
 
     def __init__(
@@ -29,49 +28,29 @@ struct _Stage(Movable):
         self.host = _Slot(width)
         self.binding = Binding(up, self.host.storage[].bytes(), share=share)
         self.ready = up.create_event()
-        self.consumed = None
         self.busy = False
         if case .shared(_) = self.binding.pages:
             self.device = None
         else:
-            if ctx != up:
-                self.consumed = ctx.create_event()
-            self.device = up.enqueue_create_buffer[.uint8](width)
+            self.device = Upload(ctx, width, overlap=ctx != up)
 
     def transfer_kind(self) -> TransferKind:
         if not self.device:
             return .shared
         return .pinned if self.binding.registered() else .pageable
 
-    def _upload(
-        self,
-        ctx: DeviceContext[],
-        up: DeviceContext[],
-        dst: Bytes,
-        body: Some[_Body],
-    ) raises:
-        if len(dst):
-            # SAFETY: this is the completed prefix of a live slot. Its next
-            # writer waits for ready, even if the device consumer is slow.
-            up.enqueue_copy(dst, self.host.storage[].bytes().unsafe_ptr())
-        up.stream().record_event(self.ready)
-        if self.consumed:
-            ctx.stream().enqueue_wait_for(self.ready)
-        body(ctx, self.host.samples, dst)
-        if case .some(ref done) = self.consumed:
-            ctx.stream().record_event(done)
-
     def deliver(
         mut self, ctx: DeviceContext[], up: DeviceContext[], body: Some[_Body]
     ) raises:
         var n = self.host.used
-        if case .some(ref device) = self.device:
-            if n == len(device):
-                self._upload(ctx, up, device, body)
-            else:
-                self._upload(
-                    ctx, up, device.create_sub_buffer[.uint8](0, n), body
-                )
+        if case .some(ref upload) = self.device:
+
+            def consume(dst: Bytes) raises {imm}:
+                body(ctx, self.host.samples, dst)
+
+            upload.send(
+                ctx, up, self.host.storage[].bytes()[:n], self.ready, consume
+            )
         else:
             guard case .shared(ref pages) = self.binding.pages else:
                 raise Error("Missing shared registration")
@@ -140,6 +119,8 @@ struct BatchFeed(Movable):
         self._failed = False
         for _ in range(slots):
             self._slots.append(_Stage(ctx, self._up, reader.max_bytes(), share))
+        if self.overlaps():
+            self._up.enqueue_wait_for(ctx)
 
     def overlaps(self) -> Bool:
         """Whether uploads use an independent stream."""
@@ -215,7 +196,7 @@ struct BatchFeed(Movable):
                 stage.ready.synchronize()
                 # Refill the host immediately. Order only the next device
                 # write after the last callback on the consumer stream.
-                if case .some(ref done) = stage.consumed:
+                if case .some({consumed = .some(ref done)}) = stage.device:
                     self._up.stream().enqueue_wait_for(done)
                 stage.busy = False
             reader._io.start(stage.host, requests, hinted=advised)
