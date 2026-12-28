@@ -57,10 +57,11 @@ requests shared access.
 
 On Linux, attaching a discrete GPU before the first read can switch a
 multi-window file from buffered io_uring to parallel `pread`. With windows
-of at least 4 MiB and no lookahead, Flywheel checks up to 256 pages at
+of at least 1 MiB and no lookahead, Flywheel checks up to 256 pages at
 the start and another 256 near the middle. If both are cached, the default
-can use half the available physical cores, rounded down, when that gives
-at least three workers. The limit is six. This also applies when the
+can use half the smaller of the runtime worker count and the physical
+core count, rounded down. It needs at least two workers, caps the count
+at six and gives each at least 512 KiB. This also applies when the
 ring is unavailable. Use `method=.pread, readers=1` to stay single-threaded.
 Check `src.method()` and `src.readers()` after attaching.
 

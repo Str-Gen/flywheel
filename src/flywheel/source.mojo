@@ -740,14 +740,15 @@ struct FileWindows(Movable):
                 and not self._end
                 and not self._ahead
                 and (self._method == .uring or self._method == .pread)
-                and self._size > self._width >= 4 << 20
+                and self._size > self._width >= 2 * _READER_BYTES
                 and self._readers == 1
                 and self._looks_cached()
             ):
                 # Prepare a cached window in parallel while the previous
                 # upload runs. Leave cores for the consumer.
-                var workers = min(6, num_physical_cores() // 2)
-                if workers >= 3:
+                var cores = min(parallelism_level(), num_physical_cores())
+                var workers = min(6, cores // 2, self._width // _READER_BYTES)
+                if workers >= 2:
                     self._reads = None
                     self._method = .pread
                     self._readers = workers

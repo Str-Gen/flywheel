@@ -277,18 +277,18 @@ def cached_stream(path: String, mode: ReadMethod) raises:
     check(Span(bytes), 0)
 
 
-def parallel_stream(path: String) raises:
+def parallel_stream(path: String, width: Int) raises:
     # A cached scan with more than one large window may use parallel
     # pread. The exact choice depends on affinity and residency.
     var ctx = DeviceContext()
     var bytes = List[Byte]()
     for method in [ReadMethod.auto, ReadMethod.pread]:
-        var multi = FileWindows(path, method=method, window_bytes=4 << 20)
+        var multi = FileWindows(path, method=method, window_bytes=width)
         multi.attach(ctx)
         if method == .pread:
             assert_equal(multi.readers(), 1)
         elif multi.method() == .pread:
-            assert_true(1 <= multi.readers() <= 6)
+            assert_true(1 <= multi.readers() <= min(6, width // (512 << 10)))
         else:
             assert_equal(multi.readers(), 0)
         var pos = 0
@@ -757,7 +757,8 @@ def run(path: String) raises:
     beside_file_handle(path)
     if with_gpu:
         comptime if _GPU:
-            parallel_stream(path)
+            for width in [1 << 20, 2 << 20, 4 << 20]:
+                parallel_stream(path, width)
             backpressure(path, .mmap)
             backpressure(path, .pread)
             if share:
