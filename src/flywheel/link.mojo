@@ -1,10 +1,11 @@
 """Completed, typed transfers between a pair of exclusive MAX streams."""
 
-from max.gpu.host import DeviceContext, DeviceBuffer, DeviceEvent
-from ._binding import owns
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
+from std.sys import size_of
+
+from ._binding import join_pair, join_streams, owns
 from .host import HostWindow
 from .method import LinkMethod
-from std.sys import size_of
 
 
 def _peer(
@@ -39,32 +40,6 @@ def _overlap[dt: DType](a: DeviceBuffer[dt], b: DeviceBuffer[dt]) -> Bool:
     if x <= y:
         return (y - x) // width < UInt(len(a))
     return (x - y) // width < UInt(len(b))
-
-
-def _join[
-    F: def(Int) raises -> None
-](fence: F, count: Int, var failure: Optional[Error] = None) raises:
-    """Drain every stream, preserving the first enqueue or completion error."""
-    for i in range(count):
-        try:
-            fence(i)
-        except e:
-            if not failure:
-                failure = e^
-    if failure:
-        raise failure.take()
-
-
-def _wait(
-    a: DeviceContext[], b: DeviceContext[], var failure: Optional[Error] = None
-) raises:
-    def complete(i: Int) raises {imm}:
-        if i:
-            b.synchronize()
-        else:
-            a.synchronize()
-
-    _join(complete, 2, failure^)
 
 
 comptime _SLOTS = 3
@@ -167,7 +142,7 @@ struct _Pipeline(Movable):
                 case _:
                     self.ba.up.synchronize()
 
-        _join(complete, 4, failure^)
+        join_streams(complete, 4, failure^)
 
 
 struct DeviceLink[dtype: DType](Movable):
@@ -360,12 +335,9 @@ struct DeviceLink[dtype: DType](Movable):
             )
         ):
             raise Error("Sending and receiving ranges must be disjoint")
-        # A previous join may have reported a completion failure. Drain
-        # the two additional upload streams before any allocation change.
-        if case .some(ref pair) = self._pipeline:
-            pair.join(self._a, self._b)
-        else:
-            _wait(self._a, self._b)
+        # Only the caller's streams can have new work at entry. No link
+        # transfer has borrowed the buffers yet.
+        join_pair(self._a, self._b, borrowed=False)
         var failure: Optional[Error] = None
         if self._peer:
             # DMA only. Neither device executes a kernel on a remote pointer.
@@ -376,7 +348,7 @@ struct DeviceLink[dtype: DType](Movable):
                     self._a.enqueue_copy_no_cross_stream_sync(receive_a, send_b)
             except e:
                 failure = e^
-            _wait(self._a, self._b, failure^)
+            join_pair(self._a, self._b, failure^)
             return
         Self._reserve(self._a, self._from_a, min(len(send_a), self._width))
         Self._reserve(self._b, self._from_b, min(len(send_b), self._width))
@@ -452,7 +424,7 @@ struct DeviceLink[dtype: DType](Movable):
                     Self._down(self._a, send_a, self._from_a.value(), i, na)
                 if nb > 0:
                     Self._down(self._b, send_b, self._from_b.value(), i, nb)
-                _wait(self._a, self._b)
+                join_pair(self._a, self._b)
                 if na > 0:
                     Self._up(self._b, receive_b, self._from_a.value(), i, na)
                 if nb > 0:
@@ -460,7 +432,7 @@ struct DeviceLink[dtype: DType](Movable):
                 # Wait before the next refill. The final join below also
                 # covers exceptions between launches.
                 if stop - i > self._width:
-                    _wait(self._a, self._b)
+                    join_pair(self._a, self._b)
         except e:
             failure = e^
-        _wait(self._a, self._b, failure^)
+        join_pair(self._a, self._b, failure^)

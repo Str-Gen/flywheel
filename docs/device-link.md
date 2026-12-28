@@ -18,7 +18,11 @@ kernel here dereferences a remote device pointer.
   and wrong owners before starting either copy. A runtime transfer failure
   can leave partial data in a destination. The link still attempts every
   stream fence. It returns the first enqueue error or, if all submissions
-  succeeded, the first completion error.
+  succeeded, the first completion error. After submission, a failed wait
+  gets one more attempt. If completion still cannot be established, the
+  process aborts before the caller can reuse buffers still in flight.
+  A wait failure before submission raises immediately after both streams
+  have been checked. The link has no transfer in flight at that point.
 - `auto` chooses MAX device copies when both peers report access and uses
   pinned host memory otherwise. `peer` requires bidirectional capability.
   `uses_peer()` identifies the selected policy. Measure link counters

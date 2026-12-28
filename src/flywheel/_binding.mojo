@@ -1,8 +1,8 @@
-"""A registration is borrowed by the accelerator until the stream drains."""
+"""Registration and completion for streams borrowing storage."""
 
+from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.host.info import try_default_accelerator_succeeds
 from std.os import abort
-from max.gpu.host import DeviceContext, DeviceBuffer
 
 comptime CAN_BIND = try_default_accelerator_succeeds()
 comptime Bytes = DeviceBuffer[DType.uint8]
@@ -12,6 +12,50 @@ def owns[dt: DType](ctx: DeviceContext[], buf: DeviceBuffer[dt]) raises -> Bool:
     """Compare the owning stream, including when two share a device."""
     # DeviceBuffer erases the static target.
     return buf.context_unknown() == ctx.copy().into_unknown_target()
+
+
+def join_streams(
+    fence: Some[def(Int) raises -> None],
+    count: Int,
+    var failure: Optional[Error] = None,
+    *,
+    borrowed: Bool = True,
+) raises:
+    """Complete every stream, preserving the first submission or wait error."""
+    var stuck = False
+    for i in range(count):
+        try:
+            fence(i)
+        except e:
+            if not failure:
+                failure = e^
+            if borrowed:
+                # Returning would let the caller reuse borrowed storage.
+                # Retry once and still try to drain the other streams.
+                try:
+                    fence(i)
+                except:
+                    stuck = True
+    if stuck:
+        abort("Cannot release storage still borrowed by a device stream")
+    if failure:
+        raise failure.take()
+
+
+def join_pair(
+    a: DeviceContext[],
+    b: DeviceContext[],
+    var failure: Optional[Error] = None,
+    *,
+    borrowed: Bool = True,
+) raises:
+    def complete(i: Int) raises {imm}:
+        if i:
+            b.synchronize()
+        else:
+            a.synchronize()
+
+    join_streams(complete, 2, failure^, borrowed=borrowed)
 
 
 union Pages(Movable):

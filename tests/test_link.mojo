@@ -1,10 +1,10 @@
 """Cross-context transfer ownership, offsets, asymmetric tails and reuse."""
 
-from std.sys import argv, size_of
-from std.testing import assert_true, assert_equal, assert_raises
-from max.gpu.host import DeviceContext, DeviceBuffer
 from flywheel import DeviceLink, HostCopy, HostWindow, LinkMethod
-from flywheel.link import _join
+from flywheel._binding import join_streams
+from max.gpu.host import DeviceBuffer, DeviceContext
+from std.sys import argv, size_of
+from std.testing import _assert_aborts, assert_equal, assert_raises, assert_true
 
 
 def check_join() raises:
@@ -13,27 +13,40 @@ def check_join() raises:
     for count in [2, 4]:
         for mask in range(1 << count):
             for enqueue in [False, True]:
-                var visits = List[Int]()
+                var visits = List[Int](length=count, fill=0)
                 var failure: Optional[Error] = None
                 if enqueue:
                     failure = Error("enqueue")
 
                 def fence(i: Int) raises {mut visits, imm}:
-                    visits.append(i)
-                    if mask & (1 << i):
+                    visits[i] += 1
+                    if visits[i] == 1 and mask & (1 << i):
                         raise Error(String("fence ", i))
 
                 var error = String()
                 try:
-                    _join(fence, count, failure^)
+                    join_streams(fence, count, failure^)
                 except e:
                     error = String(e)
-                assert_equal(visits, [i for i in range(count)])
                 var expected = String("enqueue" if enqueue else "")
                 for i in range(count):
+                    assert_equal(visits[i], 1 + ((mask >> i) & 1))
                     if not expected and mask & (1 << i):
                         expected = String("fence ", i)
                 assert_equal(error, expected)
+
+    def broken(i: Int) raises:
+        raise Error(t"failed wait {i}")
+
+    with assert_raises(contains="failed wait 0"):
+        join_streams(broken, 2, borrowed=False)
+
+    # Run before creating any device contexts. A terminal wait cannot
+    # return ownership of the caller's buffers.
+    def terminal() raises:
+        join_streams(broken, 2)
+
+    _assert_aborts(terminal, contains="still borrowed")
 
 
 def check[dt: DType](buf: DeviceBuffer[dt], n: Int, expected: Int) raises:
