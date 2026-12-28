@@ -230,6 +230,39 @@ def closures(path: String, mode: ReadMethod, share: Bool) raises:
     assert_true(src.transfer_kind() == kind)
 
 
+def cached_stream(path: String) raises:
+    var ctx = DeviceContext()
+    var src = FileWindows(path)
+    var bytes = List[Byte](length=_SIZE, fill=0)
+    var stop = True
+
+    def collect(
+        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises {mut bytes, imm stop}:
+        assert_equal(offset, 0)
+        assert_equal(len(data), _SIZE)
+        ctx.enqueue_copy(bytes.unsafe_ptr(), data)
+        if stop:
+            raise Error("Stop after upload")
+
+    with assert_raises(contains="Stop after upload"):
+        src.for_each(ctx, collect)
+    check(Span(bytes), 0)
+    stop = False
+    for _ in range(3):
+        bytes = List[Byte](length=_SIZE, fill=0)
+        src.for_each(ctx, collect)
+        check(Span(bytes), 0)
+        assert_equal(src.tell(), 0)
+        if src.transfer_kind() == .pinned:
+            assert_true(Bool(src._device.value().cache))
+    # Reattaching replaces the binding and its cached allocation.
+    src.attach(ctx)
+    assert_true(not src._device.value().cache)
+    src.for_each(ctx, collect)
+    check(Span(bytes), 0)
+
+
 def early_drop(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.select(0)
@@ -546,6 +579,9 @@ def run(path: String) raises:
     speculative_eof(path)
     write_file(path, _SIZE)
     beside_file_handle(path)
+    if with_gpu:
+        comptime if _GPU:
+            cached_stream(path)
     for mode in modes:
         host(path, mode)
         for _ in range(4):

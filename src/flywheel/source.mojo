@@ -764,6 +764,12 @@ struct FileWindows(Movable):
                 # The ordinary select path drains the stream before reuse.
                 pass
         try:
+            if (
+                0 < self._size <= min(self._width, 8 << 20)
+                and self.transfer_kind() == .pinned
+            ):
+                # This one immutable window can serve repeated scans.
+                self.prefetch(0)
             var pos = 0
             while pos < self._size:
                 var uploaded = False

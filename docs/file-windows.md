@@ -135,6 +135,11 @@ asynchronous results.
 
 `for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
 at most `window_bytes()` at a time, even with `mmap`.
+When a pinned file fits in one window and is at most 8 MiB, the first
+scan keeps its upload for repeat scans. This retains one file's worth
+of device memory until the selection changes, the device is reattached
+or the source is dropped. An explicit `prefetch` can cache a larger window.
+
 On a pinned multi-window scan, Flywheel records an event after each
 upload. Once the copy completes, the host can reuse the staging slot
 while kernels still consume the independent device buffer. Shared pages
