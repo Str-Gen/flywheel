@@ -1,11 +1,12 @@
 """A broken completion wait must leave storage in the queue."""
 
+from std.ffi import external_call
 from std.memory import ArcPointer
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
 from flywheel import BatchReader, FileWindows, ReadMethod, Sample
-from flywheel._posix import Region, resident
+from flywheel._posix import Region, cache_visible, resident
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
 
@@ -66,6 +67,41 @@ def partial_shard(path: String) raises:
     assert_equal(result[3][0], Byte(17))
     if cold:
         assert_true(reader.method() != ReadMethod.mmap)
+
+
+def sparse_subset(path: String) raises:
+    # A hot page every MiB with holes in between. The second group adds
+    # a request in a hole, away from either extreme and the middle sample.
+    comptime step = 1 << 20
+    comptime gap = 6 * step + step // 2
+    var block = List[Byte](length=4096, fill=61)
+    with open(path, "w") as f:
+        for i in range(16):
+            _ = f.seek(i * step)
+            f.write_all(block)
+    var file = OpenFile(path)
+    var reader = BatchReader([path.copy()])
+    var group = [Sample(0, i * step, 4096) for i in range(16)]
+    var size = file.size()
+    var fd = file.fd()
+    var page = Int(external_call["getpagesize", Int32]())
+    var visible = cache_visible(fd, size, page)
+    var cold = not resident(fd, gap).or_else(True)
+    var cached = reader._io._hot_subset(fd, size, group)
+    var result = reader.read(group)
+    for i in range(16):
+        assert_equal(result[i][0], Byte(61))
+    if visible and cached:
+        assert_equal(reader.method(), ReadMethod.mmap)
+    group[6] = Sample(0, Int.max, 4096)
+    assert_true(not reader._io._hot_subset(fd, size, group))
+    group[6] = Sample(0, gap, 4096)
+    if cold:
+        assert_true(not reader._io._hot_subset(fd, size, group))
+    assert_equal(reader.read(group)[6][0], Byte(0))
+    if cold:
+        assert_true(reader.method() != ReadMethod.mmap)
+    _ = file^
 
 
 def sparse_scan(path: String) raises:
@@ -166,6 +202,7 @@ def main() raises:
     try:
         partial_cache(String(t"{tmp.name}/sparse"))
         partial_shard(String(t"{tmp.name}/shard"))
+        sparse_subset(String(t"{tmp.name}/subset"))
         sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
         quarantine_batch(String(t"{tmp.name}/batch"))

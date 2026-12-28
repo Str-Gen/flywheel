@@ -84,9 +84,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   On Linux, auto normally checks the first requested page with `mincore`
   every 32 batches, skipping small jobs. It checks up to 256 pages from
   that position for compact shards and when leaving a queue or hinted reads.
-  Before mapping a compact shard it also checks the two extremes and the
-  middle request of a prefix of up to 64 samples. It skips promotion if
-  Linux hides residency. These probes read no file contents.
+  Before mapping a compact shard it also checks both extremes and the
+  middle request among the first 64 samples. A group of eight or more
+  scattered ranges can keep revisiting a cached subset with cold gaps.
+  When the wider region has holes, auto can check eight requests spread
+  across that prefix, sampling up to 256 pages apiece. It skips promotion
+  if Linux hides residency. These probes read no file contents.
   The next group gets a fresh check in case a header precedes scattered
   reads. Later probes can use the live mapping and the interval can grow
   to 128 batches. For a mapping opened on several disjoint reads,
@@ -166,7 +169,8 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   together. They share the open file and finish before returning to the
   caller. Only the reader thread submits to the queue. While more than
   one area remains after a hint, cache probes include neighbouring pages
-  inside the requested range. Once at most one area remains, auto gives
+  inside the requested range unless the eight sample ranges are warm.
+  Once at most one area remains, auto gives
   the reads two more groups to finish before checking for a cached shard.
   The history uses at most 512 entries (12 KiB on x86-64). It borrows
   no payload and disappears when the reader changes methods.

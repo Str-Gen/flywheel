@@ -834,6 +834,24 @@ struct _Engine(Movable):
                 return resident(mapped.region[], offset, end)
         return resident(fd, offset, end)
 
+    def _hot_subset(
+        self, fd: Int32, size: Int, requests: ImmSpan[Sample, _]
+    ) -> Bool:
+        # A sampler can repeatedly visit the same subset without ever
+        # reading the pages between records. Probe up to eight intervals.
+        var count = min(64, len(requests))
+        if count < 8:
+            return False
+        for i in range(8):
+            var r = requests[i * (count - 1) // 7]
+            var n = r.count.or_else(0)
+            if r.file != 0 or r.offset < 0 or not 0 < n <= size - r.offset:
+                return False
+            var pages = self._cached_pages(fd, r.offset, r.offset + n)
+            if not pages.or_else(False):
+                return False
+        return True
+
     def _hot_shard(
         mut self,
         requests: ImmSpan[Sample, _],
@@ -841,6 +859,8 @@ struct _Engine(Movable):
         size: Int,
         n: Int,
         overlap: Bool,
+        *,
+        subset: Bool,
     ) -> ReadMethod:
         var runs, low, high = self._prefix(requests, size)
         var compare = overlap and n > 16384
@@ -861,7 +881,7 @@ struct _Engine(Movable):
             return .pread
         var start = requests[0].offset
         start -= start % page
-        var end = start + RESIDENCY_PAGES * page
+        var end = start + (page if subset else RESIDENCY_PAGES * page)
         var middle = requests[min(len(requests), 64) // 2].offset
         var until = 0
         var last = high - 1
@@ -869,7 +889,11 @@ struct _Engine(Movable):
             # A few hinted areas can satisfy every single-page probe
             # while leaving expensive faults between them. Sample the
             # neighbourhoods inside the requested range as well.
-            if 0 < history.hinted < size - _Scatter.BLOCK:
+            if (
+                not subset
+                and 0 < history.hinted < size - _Scatter.BLOCK
+                and not self._hot_subset(fd, size, requests)
+            ):
                 until = high
                 last = max(low, high - RESIDENCY_PAGES * page)
         if (
@@ -1051,7 +1075,13 @@ struct _Engine(Movable):
         self.advise = False
         var choice = ReadMethod.mmap if compact else ReadMethod.pread
         var size = entry.size
-        if not hot:
+        var subset = (
+            not hot
+            and compact
+            and separate
+            and self._hot_subset(entry.handle.fd(), size, requests)
+        )
+        if not hot and not subset:
             choice = self._cold(requests, n)
             if choice == .direct:
                 choice = self._direct_method(
@@ -1066,7 +1096,7 @@ struct _Engine(Movable):
             return
         elif compact:
             choice = self._hot_shard(
-                requests, entry.handle.fd(), entry.size, n, overlap
+                requests, entry.handle.fd(), size, n, overlap, subset=subset
             )
         elif (
             separate
