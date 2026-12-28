@@ -72,9 +72,14 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   at 16 KiB when the catalogue exceeds the file budget, and separate
   indexed reads starting at 2 KiB. It allows four batches for pread
   and twenty for the ring to settle before timing twenty batches each. It
-  excludes caller work between submit and finish. The ring must improve
-  median time per byte by about 5% to stay selected. No extra payload is
-  read. Cache sampling is advisory and mixed workloads can defeat it.
+  excludes caller work between submit and finish. A ring that improves
+  median time per byte by about 5% gets up to seven further groups of
+  twenty real batches to confirm that it keeps up. Two consecutive
+  groups averaging more than 15% above the pread baseline (ignoring the
+  single slowest batch in each) revert to pread. This catches sustained
+  worker stalls even when most individual reads are quick. No extra
+  payload is read. Cache sampling is advisory and mixed workloads can
+  defeat it.
   Setup failure or a failed direct open allows fallback to pread. A failed
   completion can retry only after draining all loans.
   Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,

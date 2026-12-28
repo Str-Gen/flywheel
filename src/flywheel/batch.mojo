@@ -111,11 +111,14 @@ struct _CachedReads(Movable):
     comptime _SETTLE = 4
     comptime _RING_SETTLE = 20
     comptime _SAMPLES = 20
+    comptime _CHECKS = 8
 
     var method: ReadMethod
     var sample: Int
     var costs: Array[Float64, Self._SAMPLES]
     var baseline: Float64
+    var checks: Int
+    var slow: Int
     var measuring: Bool
     var submit_ns: Int
 
@@ -124,6 +127,8 @@ struct _CachedReads(Movable):
         self.sample = -Self._SETTLE
         self.costs = Array[Float64, Self._SAMPLES](fill=0)
         self.baseline = 0
+        self.checks = 0
+        self.slow = 0
         self.measuring = False
         self.submit_ns = 0
 
@@ -145,8 +150,25 @@ struct _CachedReads(Movable):
             # the input is cached. Measure after they have settled.
             self.sample = -Self._RING_SETTLE
             self.method = .uring
-        elif median * 1.05 >= self.baseline:
+        elif not self.checks and median * 1.05 >= self.baseline:
             self.method = .pread
+        else:
+            # A fast median can hide frequent long waits for a worker.
+            # Check sustained cost, ignoring a single outlier per group.
+            # Only a repeated slowdown overturns an initial win.
+            var cost: Float64 = 0
+            for i in range(len(self.costs) - 1):
+                cost += self.costs[i]
+            if cost > self.baseline * Float64(len(self.costs) - 1) * 1.15:
+                self.slow += 1
+            else:
+                self.slow = 0
+            self.checks += 1
+            if self.slow >= 2:
+                self.method = .pread
+            elif self.checks < Self._CHECKS:
+                self.sample = 0
+                return False
         self.measuring = False
         return True
 
