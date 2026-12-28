@@ -24,12 +24,20 @@ def partial_cache(path: String) raises:
 
 
 def check_residency(file: OpenFile) raises:
+    var size = file.size()
+    var region = Region(file.fd(), size)
+    assert_true(not resident(region, -1))
+    assert_true(not resident(region, size))
+    assert_true(not resident(region, 0, size + 1))
     if resident(file.fd(), 0).or_else(False) and not resident(
         file.fd(), 65536
     ).or_else(True):
-        assert_equal(resident(file.fd(), 0, file.size()).value(), False)
+        assert_equal(resident(file.fd(), 0, size).value(), False)
         assert_equal(resident(file.fd(), 0, 1).value(), True)
-        assert_equal(resident(file.fd(), 1 << 20, file.size()).value(), True)
+        assert_equal(resident(file.fd(), 1 << 20, size).value(), True)
+        assert_equal(resident(region, 0, size).value(), False)
+        assert_equal(resident(region, 1).value(), True)
+        assert_equal(resident(region, size - 1, size).value(), True)
 
 
 def partial_shard(path: String) raises:

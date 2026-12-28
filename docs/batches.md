@@ -88,8 +88,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   middle request of a prefix of up to 64 samples. It skips promotion if
   Linux hides residency. These probes read no file contents.
   The next group gets a fresh check in case a header precedes scattered
-  reads. The interval can then grow to 128 batches. For a mapping opened
-  on several disjoint reads, auto asks Linux to suppress read-ahead on
+  reads. Later probes can use the live mapping and the interval can grow
+  to 128 batches. For a mapping opened on several disjoint reads,
+  auto asks Linux to suppress read-ahead on
   page faults. Explicit `.mmap` keeps the kernel's usual read-ahead.
   Cold large requests favor direct I/O. The first cold indexed file can
   supply an alignment estimate through `DirectFile`. Page-sized alignment

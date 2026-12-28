@@ -795,6 +795,13 @@ struct _Engine(Movable):
             high = max(high, end)
         return min(jobs, self.depth), low, high
 
+    def _cached_pages(self, fd: Int32, offset: Int, end: Int) -> Optional[Bool]:
+        # Auto maps only a single shard that fits in one window.
+        if case .some(ref mapped) = self.mapping:
+            if len(self.paths) == 1 and mapped.start == 0:
+                return resident(mapped.region[], offset, end)
+        return resident(fd, offset, end)
+
     def _hot_shard(
         mut self,
         requests: ImmSpan[Sample, _],
@@ -835,11 +842,17 @@ struct _Engine(Movable):
                 last = max(low, high - RESIDENCY_PAGES * page)
         if (
             (self.method != .mmap and not cache_visible(fd, size, page))
-            or (low < start and not resident(fd, low, until).or_else(False))
-            or (high > end and not resident(fd, last, until).or_else(False))
+            or (
+                low < start
+                and not self._cached_pages(fd, low, until).or_else(False)
+            )
+            or (
+                high > end
+                and not self._cached_pages(fd, last, until).or_else(False)
+            )
             or (
                 not start <= middle < end
-                and not resident(fd, middle, until).or_else(False)
+                and not self._cached_pages(fd, middle, until).or_else(False)
             )
         ):
             return .uring if runs > 1 else .pread
@@ -996,7 +1009,7 @@ struct _Engine(Movable):
         # Check its neighbourhood before treating the shard as cached.
         var check_more = self.method != .pread or self.advise or compact
         var end = entry.size if check_more and first.count else 0
-        guard case .some(hot) = resident(
+        guard case .some(hot) = self._cached_pages(
             entry.handle.fd(), first.offset, end
         ) else:
             return

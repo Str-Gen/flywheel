@@ -170,7 +170,7 @@ def pread_all(
 def _resident[
     limit: Int
 ](address: Int, length: Int, page: Int) -> Optional[Bool]:
-    # Both callers supply a live, page-aligned mapping. mincore writes
+    # Callers supply a live, page-aligned mapping. mincore writes
     # one byte per page, including a partial last page.
     var count = ceildiv(length, page)
     if count > limit:
@@ -184,18 +184,35 @@ def _resident[
     return True
 
 
+def _sample(offset: Int, end: Int, page: Int) -> Tuple[Int, Int]:
+    var start = offset - offset % page
+    var length = 1 if end <= offset else min(
+        RESIDENCY_PAGES * page, end - start
+    )
+    return start, length
+
+
+def resident(region: Region, offset: Int, end: Int = 0) -> Optional[Bool]:
+    """Sample an existing mapping without creating another one."""
+    comptime if CompilationTarget.is_linux():
+        var page = Int(external_call["getpagesize", Int32]())
+        if page > 0 and 0 <= offset < region.length and end <= region.length:
+            var start, length = _sample(offset, end, page)
+            return _resident[RESIDENCY_PAGES](
+                region.address + start, length, page
+            )
+    return None
+
+
 def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
     """Check up to 256 pages for residency without faulting them in."""
     comptime if CompilationTarget.is_linux():
         var page = Int(external_call["getpagesize", Int32]())
         if page <= 0:
             return None
-        var start = offset - offset % page
-        var count = 1
-        if end > offset:
-            count = min(RESIDENCY_PAGES, 1 + (end - 1 - start) // page)
+        var start, length = _sample(offset, end, page)
         try:
-            var probe = Region(fd, count * page, start)
+            var probe = Region(fd, length, start)
             var result = _resident[RESIDENCY_PAGES](
                 probe.address, probe.length, page
             )
