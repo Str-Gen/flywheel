@@ -476,9 +476,15 @@ struct FileWindows(Movable):
         self._limit = limit
         self._read_ahead(limit)
 
+    def _looks_cached(self) -> Bool:
+        # A single cached header need not represent the rest of the file.
+        return resident(self._fd(), 0, self._size).or_else(False) and resident(
+            self._fd(), self._size // 2, self._size
+        ).or_else(False)
+
     def _cached_scan(mut self) raises:
-        # A first large scan benefits from overlapping reads. On a rescan
-        # the same mapping can instead serve many passes without copying.
+        # A short cached scan rarely amortizes queue startup. On larger
+        # files overlap the first reads, then reuse a mapping on rescans.
         if (
             self._device
             or self._ahead
@@ -488,9 +494,14 @@ struct FileWindows(Movable):
         ):
             return
         if self._size > self._width:
-            if (
+            if self._size > 32 * self._width:
+                return
+            if not self._end:
+                if self._size > 64 << 20 or not self._looks_cached():
+                    return
+            elif (
                 self._end != self._size
-                or self._size > min(32 * self._width, 256 << 20)
+                or self._size > 256 << 20
                 or not resident(self._fd(), 0).or_else(False)
             ):
                 return
@@ -668,10 +679,7 @@ struct FileWindows(Movable):
                 and (self._method == .uring or self._method == .pread)
                 and self._size > self._width >= 4 << 20
                 and self._readers == 1
-                and resident(self._fd(), 0, self._size).or_else(False)
-                and resident(self._fd(), self._size // 2, self._size).or_else(
-                    False
-                )
+                and self._looks_cached()
             ):
                 # Prepare a cached window in parallel while the previous
                 # upload runs. Leave cores for the consumer.

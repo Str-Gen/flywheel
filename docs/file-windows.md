@@ -32,9 +32,11 @@ and can use `pread`. The probe does not read the file. If the preferred
 method fails, inspect `fallback_reason()` and `method()`.
 
 For CPU scans without lookahead, the first `next_window()` from offset
-zero can map a file that fits in one window. A cached rescan can switch
-to a mapping up to the smaller of 32 windows or 256 MiB. This releases
-the staging buffers and returns the rest of the file as one window.
+zero can map a file that fits in one window. It can also map a file
+of up to 32 windows and 64 MiB if probes at the start and middle both
+indicate cached data. A cached rescan can switch to a mapping up to the
+smaller of 32 windows or 256 MiB. This releases the staging buffers and
+returns the rest of the file as one window.
 Mappings use virtual address space and can make every accessed file
 page resident. Keep the file stable. Truncating a live mapping can fault
 the process. Require `.pread` or `.uring` for fixed staging boundaries.

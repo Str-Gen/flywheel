@@ -600,6 +600,32 @@ def auto_scan(path: String) raises:
     assert_equal(changed.tell(), 0)
 
 
+def cached_scan(path: String) raises:
+    # A cached file can be mapped even on the first scan. Seeking into
+    # that mapping and returning to the start must preserve byte offsets.
+    write_file(path, _SIZE)
+    var src = FileWindows(path, window_bytes=_WIDTH)
+    for start in [0, _WIDTH + 7, _SIZE - 1, 0]:
+        src.seek(start)
+        var pos = start
+        while case .some(window) = src.next_window():
+            assert_equal(window.offset, pos)
+            check(window.body(), pos)
+            pos += len(window)
+            assert_equal(src.tell(), pos)
+            if src.method() == .mmap:
+                assert_equal(pos, _SIZE)
+        assert_equal(pos, _SIZE)
+
+    # Requesting lookahead retains the staged boundaries.
+    var parser = FileWindows(path, window_bytes=_WIDTH, lookahead=1)
+    guard case .some(first) = parser.next_window() else:
+        raise Error("Missing first window")
+    assert_equal(len(first), _WIDTH)
+    check(first.bytes, 0)
+    assert_equal(len(first.bytes), _WIDTH + 1)
+
+
 def run(path: String) raises:
     var modes: List[ReadMethod] = [.auto, .mmap, .pread]
     for name in ["auto", "mmap", "pread", "uring", "direct"]:
@@ -644,6 +670,7 @@ def run(path: String) raises:
         with assert_raises(contains="Seek position"):
             empty.seek(1)
     auto_scan(path)
+    cached_scan(path)
     speculative_eof(path)
     write_file(path, _SIZE)
     beside_file_handle(path)
