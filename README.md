@@ -518,6 +518,10 @@ All three print as the plain name, such as `mmap`. `ReadMethod` and
 
 - [Ordered batches](docs/batches.md) covers ownership, limits, automatic
   selection, multi-device input and benchmark commands.
+- [Batch measurements](docs/batch-results.md) compare auto with explicit
+  methods on four hosts, including latency and storage traffic.
+- [Where the bytes go](docs/batch-storage.md) describes copies, queue
+  lifetimes, registrations and peak storage.
 - [FileWindows in detail](docs/file-windows.md): read-ahead, parallel readers,
   alignment and device transfers
 - [DeviceLink in detail](docs/device-link.md): transfer rules and staging

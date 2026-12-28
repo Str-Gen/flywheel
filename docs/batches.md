@@ -1,5 +1,9 @@
 # Ordered batches
 
+See [the measurements](batch-results.md) for the cost of each method
+and [where the bytes go](batch-storage.md) for the ownership and copy
+counts behind these limits.
+
 Use one `BatchReader(paths^)` per independent reading thread. Keep the
 regular files stable for its lifetime. A catalogue costs one owned path
 per file. Shuffle, shard or join your own index and pass one batch of
@@ -178,8 +182,9 @@ record number and offset to limit compression by the filesystem.
 The untimed passes check every byte and boundary against a generator
 for each BatchReader method being timed.
 Timed passes checksum the whole payload and vary method order to balance
-which method precedes each test. Setup
-includes path copies and queue construction on the first reader pass.
+which method precedes each test. Setup includes copying the paths into
+a new reader. The first batch pays for any deferred queue construction
+and allocation.
 First and elapsed include checksumming. The first three percentiles
 cover batch waits. The next three include the checksum. The final columns count
 accepted read-ahead hints and bytes copied from a mapping. Use enough

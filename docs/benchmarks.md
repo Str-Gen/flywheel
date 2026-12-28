@@ -1,8 +1,10 @@
 # Benchmarks
 
-How to reproduce the measurements, and the results so far. Each result
-belongs to the machine and software versions named beside it. For an
-introduction to the library, start with the [README](../README.md).
+For ordered batches and the latest sequential scan comparison, see
+[batch throughput and latency](batch-results.md). The single-file
+experiments below use the machines and software versions named in each
+section. For an introduction to the library, start with the
+[README](../README.md).
 
 ## Reproduce the throughput test
 
