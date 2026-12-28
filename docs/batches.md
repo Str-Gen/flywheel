@@ -51,7 +51,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 - `method=.auto` starts with synchronous positioned reads. Require a path
   with `.pread`, `.uring` or `.direct`. Use FileWindows for `.mmap`.
   On Linux, auto checks the first requested page with `mincore` every
-  32 batches, skipping small jobs. This reads no file contents. Cold large
+  32 batches, skipping small jobs. Before leaving buffered io_uring for
+  a cached shard, it checks up to 64 pages from this position to avoid
+  mistaking one overlapping read for a hot file. This reads no contents. Cold large
   requests favor direct I/O. Small cold reads usually use buffered io_uring.
   Cached requests favor pread. For at least eight whole files starting at
   16 KiB or more, when the catalogue exceeds the open-file budget, the

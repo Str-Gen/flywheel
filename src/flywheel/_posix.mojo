@@ -139,22 +139,29 @@ def pread_all(
     return 0
 
 
-def resident(fd: Int32, offset: Int) -> Optional[Bool]:
-    """Sample one requested page without faulting it in. Advisory only."""
+def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
+    """Check up to 64 pages for residency without faulting them in."""
     comptime if CompilationTarget.is_linux():
         var page = Int(external_call["getpagesize", Int32]())
         if page <= 0:
             return None
+        var start = offset - offset % page
+        var count = 1
+        if end > offset:
+            count = min(64, 1 + (end - 1 - start) // page)
         try:
-            var probe = Region(fd, page, offset - offset % page)
-            var state: Byte = 0
+            var probe = Region(fd, count * page, start)
+            var state = Array[Byte, 64](fill=0)
             # mincore writes one byte per page in the supplied mapping.
             var rc = external_call["mincore", Int32](
-                probe.address, page, Pointer(to=state)
+                probe.address, probe.length, Pointer(to=state)
             )
             _ = probe^
             if not rc:
-                return Bool(state & 1)
+                for i in range(count):
+                    if not Bool(state[i] & 1):
+                        return False
+                return True
         except:
             pass
     return None

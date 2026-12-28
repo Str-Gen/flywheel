@@ -5,13 +5,31 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises
 
 from flywheel import FileWindows
-from flywheel._posix import Region
+from flywheel._posix import Region, resident
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
 
 
 def broken(mut queue: ReadQueue[_Loan]) raises -> Optional[Finished[_Loan]]:
     raise Error("injected wait failure")
+
+
+def partial_cache(path: String) raises:
+    # A cached first page doesn't imply the rest of a sparse file is hot.
+    with open(path, "w") as f:
+        f.write("a")
+        _ = f.seek(1 << 20)
+        f.write("b")
+    check_residency(OpenFile(path))
+
+
+def check_residency(file: OpenFile) raises:
+    if resident(file.fd(), 0).or_else(False) and not resident(
+        file.fd(), 65536
+    ).or_else(True):
+        assert_equal(resident(file.fd(), 0, file.size()).value(), False)
+        assert_equal(resident(file.fd(), 0, 1).value(), True)
+        assert_equal(resident(file.fd(), 1 << 20, file.size()).value(), True)
 
 
 def quarantine(path: String) raises:
@@ -34,6 +52,7 @@ def quarantine(path: String) raises:
 def main() raises:
     var tmp = TemporaryDirectory()
     try:
+        partial_cache(String(t"{tmp.name}/sparse"))
         quarantine(String(t"{tmp.name}/data"))
     finally:
         tmp.__exit__()

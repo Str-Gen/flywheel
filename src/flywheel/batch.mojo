@@ -340,7 +340,12 @@ struct _Engine(Movable):
         self.probe_in = 31
         if len(requests) < 4 and n < 65536:
             return
-        guard case .some(hot) = resident(entry.handle.fd(), first.offset) else:
+        # A previous buffered range may have pulled just this page in.
+        # Check its neighbourhood before treating the shard as cached.
+        var end = entry.size if self.method == .uring and first.count else 0
+        guard case .some(hot) = resident(
+            entry.handle.fd(), first.offset, end
+        ) else:
             return
         var choice = ReadMethod.pread
         if not hot:
