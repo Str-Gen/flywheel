@@ -105,6 +105,7 @@ struct BatchFeed(Movable):
     var _slots: List[_Stage]
     var _next: Int
     var _pending: Bool
+    var _prepared: Bool
     var _failed: Bool
 
     def __init__(
@@ -135,6 +136,7 @@ struct BatchFeed(Movable):
         self._slots = List[_Stage](capacity=slots)
         self._next = 0
         self._pending = False
+        self._prepared = False
         self._failed = False
         for _ in range(slots):
             self._slots.append(_Stage(ctx, self._up, reader.max_bytes(), share))
@@ -150,7 +152,7 @@ struct BatchFeed(Movable):
         return self._slots[slot].transfer_kind()
 
     def synchronize(mut self) raises:
-        """Finish all callbacks' device work and make every slot reusable."""
+        """Drain device work. Preserve any prepared host batch."""
         if self._pending:
             self._failed = True
             self._ctx.synchronize()
@@ -168,9 +170,20 @@ struct BatchFeed(Movable):
         body: Some[_Body],
     ) raises:
         """Enqueue one batch. Drain on error, explicit synchronize or drop."""
+        self.prepare(reader, requests)
+        self.consume(body)
+
+    def prepare(
+        mut self, mut reader: BatchReader, requests: ImmSpan[Sample, _]
+    ) raises:
+        """Fill one host slot for a later consume or cancel."""
         if self._failed:
             self.synchronize()
         try:
+            if self._prepared:
+                raise Error(
+                    "Call consume or cancel before preparing another batch"
+                )
             reader._idle()
             ref stage = self._slots[self._next]
             # A different reader may have lost its completion queue. In
@@ -189,16 +202,37 @@ struct BatchFeed(Movable):
                 stage.busy = False
             reader._io.start(stage.host, requests)
             reader._io.finish(stage.host)
+            self._prepared = True
+        except e:
+            self._drain_on_error()
+            raise e^
+
+    def consume(mut self, body: Some[_Body]) raises:
+        """Enqueue the prepared upload and scope its use to body."""
+        if self._failed:
+            self.synchronize()
+        try:
+            if not self._prepared:
+                raise Error("Call prepare before consume")
+            self._prepared = False
             self._pending = True
-            stage.deliver(self._ctx, self._up, body)
+            self._slots[self._next].deliver(self._ctx, self._up, body)
             self._next = (self._next + 1) % len(self._slots)
         except e:
-            try:
-                self.synchronize()
-            except:
-                # The next call must complete the drain before any refill.
-                pass
+            self._drain_on_error()
             raise e^
+
+    def cancel(mut self) raises:
+        """Discard the prepared batch and drain earlier uploads and uses."""
+        self._prepared = False
+        self.synchronize()
+
+    def _drain_on_error(mut self):
+        try:
+            self.synchronize()
+        except:
+            # Preserve the original error. Retry the drain before reuse.
+            pass
 
     def for_each(
         mut self,

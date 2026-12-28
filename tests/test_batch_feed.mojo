@@ -119,6 +119,57 @@ def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
             assert_equal(output[i], byte_at(1, i))
 
 
+def nested(ctx: DeviceContext[], paths: List[String]) raises:
+    var reader = BatchReader(paths.copy(), max_bytes=128, max_open=1)
+    var left = BatchFeed(ctx, reader)
+    var right = BatchFeed(DeviceContext(), reader)
+    var a = List[Byte](length=128, fill=0)
+    var b = List[Byte](length=128, fill=0)
+    var stop = True
+
+    def outer(
+        ca: DeviceContext[],
+        first: List[SampleInfo],
+        x: DeviceBuffer[.uint8],
+    ) raises {mut a, mut b, mut right, imm}:
+        def inner(
+            cb: DeviceContext[],
+            second: List[SampleInfo],
+            y: DeviceBuffer[.uint8],
+        ) raises {mut a, mut b, imm}:
+            assert_equal(first[0].file, 1)
+            assert_equal(second[0].file, 2)
+            # SAFETY: disjoint destinations, kept through both drains.
+            ca.enqueue_copy(a.unsafe_ptr(), x)
+            cb.enqueue_copy(b.unsafe_ptr(), y)
+            if stop:
+                raise Error("nested stop")
+
+        right.consume(inner)
+
+    with assert_raises(contains="prepare"):
+        left.consume(outer)
+    left.prepare(reader, [Sample(1, 0, 128)])
+    with assert_raises(contains="cancel"):
+        left.prepare(reader, [Sample(1, 0, 128)])
+    left.cancel()
+    left.prepare(reader, [Sample(1, 0, 128)])
+    right.prepare(reader, [Sample(2, 7, 128)])
+    with assert_raises(contains="nested stop"):
+        left.consume(outer)
+    for i in range(128):
+        assert_equal(a[i], byte_at(1, i))
+        assert_equal(b[i], byte_at(2, i + 7))
+    stop = False
+    for i in range(32):
+        left.prepare(reader, [Sample(1, i, 128)])
+        right.prepare(reader, [Sample(2, 7, 128)])
+        left.consume(outer)
+        left.synchronize()
+        right.synchronize()
+        assert_equal(a[0], byte_at(1, i))
+
+
 def main() raises:
     var ctx = DeviceContext()
     var tmp = TemporaryDirectory()
@@ -129,6 +180,7 @@ def main() raises:
             write(path, i, size(i))
             paths.append(path^)
         drop_pending(ctx, paths)
+        nested(ctx, paths)
         var modes: List[ReadMethod] = [.auto, .pread]
         for arg in argv()[1:]:
             if arg == "share":

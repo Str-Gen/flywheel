@@ -129,6 +129,22 @@ work. Empty samples still appear. For an unbounded sampler, use
 used by queued work. Dropping the feed drains outstanding work. Do not
 interleave this with an unfinished CPU submit.
 
+For a training step that waits for several devices, split `send` into
+`feed.prepare(reader, requests)` and `feed.consume(body)`. The first
+call completes the disk reads and returns the reader. The second enqueues
+the upload and invokes the callback. A feed holds at most one prepared
+batch. Use `cancel()` to discard it and drain earlier work. A second
+`prepare` raises until the first is consumed or cancelled. Synchronizing
+alone preserves prepared input.
+
+For example, prepare one feed on each of two devices, then call the
+second feed's `consume` inside the first callback. Both buffers are live
+in the inner callback. While the GPUs run, prepare the next inputs in
+another pair of one-slot feeds using the same reader. Swap the feed
+handles after the outer callback returns. This uses two host slots and
+at most two device slots per device. Drain each feed before inspecting
+output. All four feeds share one descriptor budget and one queue.
+
 Keep the stream exclusive. Queue all uses on the supplied context before
 returning. Do not retain, modify or send the device buffer to other streams.
 MAX does not check this lifetime. The callback's metadata is a borrow.
