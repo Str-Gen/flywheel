@@ -88,7 +88,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   is harmless. `stats().hints` counts accepted hints. It cannot say how
   many pages the kernel actually fetched. Explicit pread skips hints.
   On one cached shard that fits the mapping limit, batches of at least
-  eight scattered ranges starting at 128 KiB or smaller favor a mapping.
+  four ranges starting at 128 KiB or smaller favor a mapping, even
+  when the ranges merge. Otherwise a cold buffered queue waits for two
+  observations of cached pages before switching to synchronous reads.
+  A cached region near the end of a pass can precede many cold reads.
   Other cached requests favor pread. For sustained batches of eight or more
   independent reads with depth at least four, the reader can compare
   the synchronous method with buffered io_uring once. A mapping enters

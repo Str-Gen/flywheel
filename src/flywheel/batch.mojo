@@ -251,6 +251,7 @@ struct _Engine(Movable):
     var poisoned: Bool
     var automatic: Bool
     var probe_in: Int
+    var confirm_hot: Bool
     var advise: Bool
     var alignment: Int
     var fallback: Optional[String]
@@ -313,6 +314,7 @@ struct _Engine(Movable):
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
+        self.confirm_hot = False
         self.advise = False
         self.alignment = 0
         self.fallback = None
@@ -518,7 +520,7 @@ struct _Engine(Movable):
             else:
                 separate = len(self.paths) > self.max_open
         var compact = (
-            separate
+            len(requests) >= 4
             and first.count
             and len(self.paths) == 1
             and n <= 131072
@@ -539,6 +541,13 @@ struct _Engine(Movable):
         var choice = ReadMethod.mmap if compact else ReadMethod.pread
         if not hot:
             choice = self._cold(requests, n)
+            self.confirm_hot = choice == .uring and not compact
+        elif self.confirm_hot and not compact and self.method == .uring:
+            # One hot range near the end of a cold pass can otherwise
+            # switch the next pass to synchronous reads. A buffered ring
+            # benefits from the cache too. Wait for a second observation.
+            self.confirm_hot = False
+            return
         elif compact and (not overlap or n <= 16384):
             self.probe_in = 127
         elif (

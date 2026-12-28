@@ -357,6 +357,14 @@ def cached_pipeline(path: String) raises:
     # is required on a host without cache probes or a working queue.
     comptime width = 32 << 10
     write(path, 0, 8 * width)
+    var scan = BatchReader([path.copy()], max_bytes=4 * width)
+    for pos in range(0, 8 * width, 4 * width):
+        var run = [Sample(0, pos + i * width, width) for i in range(4)]
+        check(scan.read(run), run)
+    assert_equal(scan.stats().reads, 2)
+    if scan.method() == .mmap:
+        assert_equal(scan.stats().mapped_bytes, 8 * width)
+
     var requests = [
         Sample(0, i * 3 % 8 * width, width) for i in range(8 * 72 + 3)
     ]
