@@ -46,3 +46,45 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   Inspect `method()` and `stats()`. The counters include attempted reads,
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits.
+
+## Reproduce the synthetic CPU benchmark
+
+Use Linux with a working ring. Allow space for the fixture in the first
+argument (a directory on the filesystem of interest). For example:
+
+```sh
+pixi run --locked build-batches
+build/batches build loose 1024 4096 32 7 seq warm
+build/batches build packed 1024 4096 32 7 seq warm
+build/batches build images 1024 65536 32 7 shuffle cold
+build/batches build vision 1024 65536 32 7 shuffle cold
+build/batches build tokens 8192 4096 64 7 shuffle warm
+build/batches build robot 1024 65536 32 7 shuffle warm
+build/batches build sparse 1024 131072 32 7 shuffle cold 16
+```
+
+Arguments give layout, record count (power of two), maximum record bytes,
+records per batch, passes, order, cache state and optional queue depth.
+The fixture is at most 2 GiB and uses a private temporary directory.
+Loose/packed use identical fixed lengths. Images/vision use the same
+variable lengths loose and packed. Tokens are indexed byte sequences.
+Robot interleaves three streams with overlapping records and a smaller
+state stream. Sparse takes up to 4 KiB per record. These simulate access
+patterns without decoding any format.
+
+The untimed pass checks every byte and boundary against a generator.
+Timed passes checksum the whole payload and rotate method order. Setup
+includes path copies and queue construction on the first reader pass.
+First and elapsed include checksumming. The percentiles cover batch
+waits only. Use enough batches for the requested tail. CPU time is
+process time. High-water memory and open descriptors include the whole
+process, including other readers held for reuse. Cold runs call fsync
+and request eviction of only these fixtures. Check Linux process
+`read_bytes` before drawing conclusions about physical I/O. Kernel
+worker accounting and readahead can make it differ from requested bytes.
+
+`sync` uses standard file reads. `raw` uses PositionedReader for a single
+shard. `windows` and `mapped` pack FileWindows views into scratch for the
+same contiguous result. Large shuffled trials omit the default window
+control when it would repeatedly reread whole windows. The separate
+open/size/close probe uses groups of up to 32 files.

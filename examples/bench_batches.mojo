@@ -1,0 +1,407 @@
+"""Linux synthetic file and shard benchmark. No decoding or model work."""
+
+from std.ffi import external_call
+from std.io import FileHandle, RawFileDescriptor
+from std.os import listdir
+from std.sys import argv, simd_width_of
+from std.tempfile import TemporaryDirectory
+from std.testing import assert_equal
+from std.time import perf_counter_ns
+
+from flywheel import BatchReader, FileWindows, ReadMethod, Sample
+from io_uring import FileRange, PositionedReader
+
+
+def byte_at(record: Int, i: Int) -> Byte:
+    return Byte((record * 73 + i * 17) ^ (i >> 7) ^ (record >> 8))
+
+
+def checksum(data: ImmSpan[Byte, _]) -> UInt32:
+    comptime width = simd_width_of[DType.uint32]()
+    var acc = SIMD[.uint32, width](0)
+    var i = 0
+    while i + width <= len(data):
+        # SAFETY: the loop bounds cover all lanes, even at unaligned offsets.
+        acc += (
+            data.unsafe_ptr()
+            .unsafe_load[width=width, alignment=1](i)
+            .cast[.uint32]()
+        )
+        i += width
+    for j in range(i, len(data)):
+        acc[0] += UInt32(data[j])
+    return acc.reduce_add()
+
+
+def read_bytes() raises -> Int:
+    with open("/proc/self/io", "r") as f:
+        var contents = f.read()
+        for line in contents.split("\n"):
+            if line.startswith("read_bytes: "):
+                return Int(line.removeprefix("read_bytes: "))
+    raise Error("Missing read_bytes")
+
+
+def evict(paths: List[String]) raises:
+    for path in paths:
+        with open(path, "r") as f:
+            var fd = RawFileDescriptor(f)._raw()
+            # Only our own freshly generated regular files.
+            if external_call["fsync", Int32](fd) or external_call[
+                "posix_fadvise", Int32
+            ](fd, Int(0), Int(0), Int32(4)):
+                raise Error("Could not request eviction")
+
+
+struct Fixture(Movable):
+    var paths: List[String]
+    var requests: List[Sample]
+    var records: List[Int]
+    var ranges: List[FileRange]
+    var total: Int
+    var expected: UInt32
+
+    def __init__(
+        out self,
+        root: String,
+        layout: String,
+        n: Int,
+        width: Int,
+        shuffled: Bool,
+    ) raises:
+        var loose = layout == "loose" or layout == "images"
+        var variable = (
+            layout == "images" or layout == "vision" or layout == "tokens"
+        )
+        var robot = layout == "robot"
+        var sparse = layout == "sparse"
+        var files = n if loose else (4 if robot else 1)
+        self.paths = []
+        self.requests = []
+        self.records = []
+        self.ranges = []
+        self.total = 0
+        self.expected = 0
+        var sources = List[Sample](length=n, fill=Sample(0))
+        var sizes = List[Int](length=n, fill=0)
+        var data = List[Byte](length=width, fill=0)
+        for file in range(files):
+            var path = String(t"{root}/{file}")
+            var offset = 0
+            with open(path, "w") as f:
+                for i in range(file, n, files):
+                    var count = width
+                    if variable:
+                        count -= (i * 7919) % max(1, width // 2)
+                    elif robot and file == 3:
+                        count = min(width, 64)
+                    for j in range(count):
+                        data[j] = byte_at(i, j)
+                    f.write_all(Span(data)[:count])
+                    var start = 0
+                    var take = count
+                    if sparse:
+                        start = count // 3
+                        take = min(4096, count - start)
+                    if robot and i >= files and file != 3:
+                        start = -(width // 8)
+                    sources[i] = Sample(file, offset + start, take)
+                    sizes[i] = take
+                    offset += count
+            self.paths.append(path^)
+        for j in range(n):
+            var i = j
+            if shuffled:
+                # Odd stride visits every member of a power-of-two population.
+                i = (j * 40503 + 13) % n
+                if robot:
+                    i = ((j // 4 * 40503 + 13) % (n // 4)) * 4 + j % 4
+            var request = sources[i]
+            self.requests.append(Sample(i) if loose else request)
+            self.records.append(i)
+            self.ranges.append(FileRange(request.offset, sizes[i]))
+            self.total += sizes[i]
+
+    def verify(mut self, width: Int, layout: String, group: Int) raises:
+        var reader = BatchReader(self.paths.copy())
+        for begin in range(0, len(self.requests), group):
+            var end = min(begin + group, len(self.requests))
+            var batch = reader.read(Span(self.requests)[begin:end])
+            assert_equal(len(batch), end - begin)
+            var pos = 0
+            for j in range(begin, end):
+                var info = batch.samples[j - begin]
+                var record = self.records[j]
+                assert_equal(info.file, self.requests[j].file)
+                assert_equal(info.offset, self.ranges[j].offset)
+                assert_equal(info.start, pos)
+                var data = batch[j - begin]
+                assert_equal(len(data), self.ranges[j].length)
+                var start = 0
+                if layout == "sparse":
+                    start = width // 3
+                if layout == "robot" and record >= 4 and record % 4 != 3:
+                    start = -(width // 8)
+                for k in range(len(data)):
+                    var idx = k + start
+                    var expected = byte_at(
+                        record - 4, idx + width
+                    ) if idx < 0 else byte_at(record, idx)
+                    if data[k] != expected:
+                        raise Error(t"wrong record {record}, byte {k}")
+                    self.expected += UInt32(expected)
+                pos += len(data)
+            assert_equal(pos, len(batch.bytes))
+
+
+def metadata(paths: List[String]) raises:
+    """Time the open, size and close operations in groups of up to 32."""
+    var handles = List[FileHandle](capacity=32)
+    var opens = 0
+    var sizes = 0
+    var closes = 0
+    var total = 0
+    for start in range(0, len(paths), 32):
+        var t = perf_counter_ns()
+        for i in range(start, min(start + 32, len(paths))):
+            handles.append(open(paths[i], "r"))
+        opens += perf_counter_ns() - t
+        t = perf_counter_ns()
+        for j in range(len(handles)):
+            total += Int(handles[j].seek(0, 2))
+        sizes += perf_counter_ns() - t
+        t = perf_counter_ns()
+        handles.clear()
+        closes += perf_counter_ns() - t
+    print(
+        "metadata",
+        len(paths),
+        total,
+        "open/size/close_ns",
+        opens,
+        sizes,
+        closes,
+    )
+
+
+def high_water() raises -> Int:
+    with open("/proc/self/status", "r") as f:
+        var status = f.read()
+        for line in status.split("\n"):
+            if line.startswith("VmHWM:"):
+                return Int(
+                    line.removeprefix("VmHWM:").removesuffix("kB").strip()
+                )
+    return 0
+
+
+def measure(
+    data: Fixture,
+    mut saved: Optional[BatchReader],
+    mode: String,
+    group: Int,
+    depth: Int,
+    trial: Int,
+    cold: Bool,
+) raises:
+    if cold:
+        evict(data.paths)
+    var waits = List[Int](capacity=len(data.requests))
+    var before = read_bytes()
+    var t = perf_counter_ns()
+    var method = ReadMethod.auto
+    var raw = mode == "raw"
+    var reference = mode == "sync"
+    var prior = mode == "windows" or mode == "mapped"
+    var control = raw or reference or prior
+    if not control:
+        method = ReadMethod.parse(mode)
+    if not saved:
+        if control:
+            saved = BatchReader([])
+        elif mode == "auto" and depth == 32:
+            saved = BatchReader(data.paths.copy())
+        else:
+            saved = BatchReader(data.paths.copy(), method=method, depth=depth)
+    guard case .some(ref reader) = saved else:
+        raise Error("Missing reader")
+    var previous = reader.stats()
+    var scratch = List[Byte](length=(8 << 20) if control else 0, fill=0)
+    var single = len(data.paths) == 1
+    var file: Optional[FileHandle] = None
+    var windows: Optional[FileWindows] = None
+    var positioned: Optional[PositionedReader] = None
+    var legacy = ReadMethod.mmap if mode == "mapped" else ReadMethod.auto
+    if single:
+        if prior:
+            windows = FileWindows(data.paths[0], method=legacy)
+        elif reference or raw:
+            file = open(data.paths[0], "r")
+    if raw:
+        positioned = PositionedReader(depth=depth)
+    var setup = perf_counter_ns() - t
+    var cpu = external_call["clock", Int]()
+    var first = 0
+    var sum: UInt32 = 0
+    var start = perf_counter_ns()
+    for begin in range(0, len(data.requests), group):
+        var end = min(begin + group, len(data.requests))
+        var tick = perf_counter_ns()
+        var requests = Span(data.requests)[begin:end]
+        if control:
+            var ranges = Span(data.ranges)[begin:end]
+            var n = FileRange.total_bytes(ranges)
+            var dst = Span(scratch)[:n]
+            if case .some(ref ring) = positioned:
+                guard case .some(ref source) = file else:
+                    raise Error("raw control needs one shard")
+                ring.read_many_into_at(source, ranges, dst)
+            else:
+                var pos = 0
+                for i in range(len(requests)):
+                    var r = ranges[i]
+                    var part = dst[pos : pos + r.length]
+                    ref path = data.paths[requests[i].file]
+                    if case .some(ref src) = windows:
+                        part.copy_from(src.view_at(r.offset, r.length))
+                    elif case .some(ref f) = file:
+                        _ = f.seek(r.offset)
+                        assert_equal(f.read(part), r.length)
+                    elif prior:
+                        var src = FileWindows(path, method=legacy)
+                        part.copy_from(src.view_at(r.offset, r.length))
+                    else:
+                        with open(path, "r") as f:
+                            if r.offset:
+                                _ = f.seek(r.offset)
+                            assert_equal(f.read(part), r.length)
+                    pos += r.length
+            waits.append(perf_counter_ns() - tick)
+            sum += checksum(dst)
+        else:
+            var batch = reader.read(requests)
+            waits.append(perf_counter_ns() - tick)
+            sum += checksum(batch.bytes)
+        if not begin:
+            first = perf_counter_ns() - start
+    var elapsed = perf_counter_ns() - start
+    var cpu_us = external_call["clock", Int]() - cpu
+    var physical = read_bytes() - before
+    assert_equal(sum, data.expected)
+    sort(Span(waits))
+    var steps = len(waits)
+    var stats = reader.stats()
+    print(
+        mode,
+        trial,
+        setup,
+        first,
+        elapsed,
+        Float64(data.total) / Float64(elapsed),
+        Float64(len(data.requests)) * 1e9 / Float64(elapsed),
+        steps,
+        waits[steps // 2],
+        waits[steps * 95 // 100],
+        waits[steps * 99 // 100],
+        cpu_us,
+        physical,
+        stats.opens - previous.opens,
+        stats.reads - previous.reads,
+        stats.peak_pending,
+        String(reader.method()) if not control else "-",
+        high_water(),
+        len(listdir("/proc/self/fd")),
+        sep=",",
+    )
+
+
+def main() raises:
+    var args = argv()
+    if len(args) < 7 or len(args) > 10:
+        raise Error(
+            "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
+            " BYTES GROUP REPS [seq|shuffle] [warm|cold] [depth]"
+        )
+    var layout = String(args[2])
+    var n = Int(args[3])
+    var width = Int(args[4])
+    var group = Int(args[5])
+    var reps = Int(args[6])
+    var order = String(args[7]) if len(args) > 7 else "seq"
+    var temp = String(args[8]) if len(args) > 8 else "warm"
+    var depth = Int(args[9]) if len(args) > 9 else 32
+    if (
+        n < 4
+        or n > 65536
+        or n & (n - 1)
+        or width <= 0
+        or width > (2 << 30) // n
+        or group <= 0
+        or group > min(4096, (8 << 20) // width)
+        or reps < 1
+    ):
+        raise Error(
+            "Use a power of two 4..65536, <=2 GiB total, <=4096 samples and <=8"
+            " MiB per batch"
+        )
+    if (
+        layout
+        not in (
+            "loose",
+            "packed",
+            "images",
+            "vision",
+            "tokens",
+            "robot",
+            "sparse",
+        )
+        or order not in ("seq", "shuffle")
+        or temp not in ("warm", "cold")
+    ):
+        raise Error("Invalid layout, order or cache setting")
+    var tmp = TemporaryDirectory(dir=String(args[1]))
+    try:
+        var data = Fixture(tmp.name, layout, n, width, order == "shuffle")
+        data.verify(width, layout, group)
+        print(
+            "verified",
+            layout,
+            n,
+            width,
+            group,
+            order,
+            temp,
+            depth,
+            data.total,
+            data.expected,
+        )
+        metadata(data.paths)
+        var modes: List[String] = ["auto", "pread", "uring", "sync"]
+        if len(data.paths) == 1:
+            modes.append("raw")
+        if layout != "robot":
+            modes.append("mapped")
+            if order == "seq" or n <= 1024 or len(data.paths) > 1:
+                modes.append("windows")
+        if temp == "cold":
+            modes.append("direct")
+        var saved = List[Optional[BatchReader]](
+            length=len(modes), fill_with=lambda i: Optional[BatchReader]()
+        )
+        print(
+            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds"
+        )
+        for trial in range(reps):
+            for i in range(len(modes)):
+                var index = (i + trial) % len(modes)
+                measure(
+                    data,
+                    saved[index],
+                    modes[index],
+                    group,
+                    depth,
+                    trial,
+                    temp == "cold",
+                )
+    finally:
+        tmp.__exit__()
