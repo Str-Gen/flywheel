@@ -197,6 +197,35 @@ def fallback(paths: List[String]) raises:
     assert_equal(reader.stats().peak_pending, 0)
 
 
+def scattered(paths: List[String], mode: ReadMethod) raises:
+    # Sort hints in file order. Even a partially merged group must write
+    # directly to the correct disjoint sample positions.
+    var reader = BatchReader(
+        paths.copy(), method=mode, depth=2, max_bytes=32768
+    )
+    var group: List[Sample] = [
+        Sample(1, 2000, 5120),
+        Sample(1, 0, 4096),
+        Sample(1, 4096, 12),
+        Sample(1, 3, 10),
+        Sample(1, 0, 4096),
+        Sample(1, 8192, 0),
+    ]
+    reader._io.alignment = 512
+    assert_equal(reader._io._cold(group, 5120), ReadMethod.uring)
+    assert_true(reader._io.advise)
+    reader._io.probe_in = 8
+    reader.submit(group)
+    reader.cancel()
+    check(reader.read(group), group)
+    assert_true(reader.stats().peak_pending <= 2)
+    assert_equal(reader.stats().opens, 1)
+    group.append(Sample(1, size(1), 1))
+    with assert_raises(contains="sample 6"):
+        _ = reader.read(group)
+    check(reader.read(Span(group)[:6]), Span(group)[:6])
+
+
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
     var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
@@ -253,6 +282,8 @@ def main() raises:
             modes.append(ReadMethod.parse(arg))
         for mode in modes:
             collisions(paths, mode)
+            if mode != .direct:
+                scattered(paths, mode)
             for depth in [1, 16]:
                 exercise(paths, mode, depth)
     finally:

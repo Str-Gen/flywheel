@@ -22,6 +22,14 @@ from ._posix import Region, file_size
 comptime _LINUX = CompilationTarget.is_linux()
 
 
+def direct_alignment(path: StringSpan) raises -> Int:
+    """Ask the dependency how much a direct range could expand."""
+    comptime if _LINUX:
+        return DirectFile(path).offset_alignment()
+    else:
+        raise Error("O_DIRECT requires Linux")
+
+
 struct OpenFile(Movable):
     """One descriptor for reads, mappings and flags."""
 

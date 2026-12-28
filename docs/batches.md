@@ -36,10 +36,11 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   at half the process soft descriptor limit, with a minimum of one.
   A larger catalogue adds one four-byte slot index per file. Eviction
   rotates past any handle still in use. The reader waits when every slot
-  is busy. For these larger catalogues, batches of at least four explicit
-  ranges sort an extra index per sample by file and offset. Only the
-  issue order changes.
-  Allow room for the ring itself and other users of descriptors. An open
+  is busy. Larger catalogues and batches using read-ahead hints sort an
+  extra index per sample by file and offset for groups of at least four
+  explicit ranges. Only the issue order changes.
+  Allow room for the ring, one transient alignment probe on the first cold
+  shard in auto and other users of descriptors. An open
   failure raises with file identity.
   Synchronous opens keep the path terminator in the catalogue. A ring
   miss still allocates a shared file handle and converts its path.
@@ -54,8 +55,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   32 batches, skipping small jobs. Before leaving buffered io_uring for
   a cached shard, it checks up to 64 pages from this position to avoid
   mistaking one overlapping read for a hot file. The probe reads no contents.
-  Cold large requests favor direct I/O. Small cold ranges usually use
-  buffered io_uring. Cold whole files up to 4 KiB and cold batches after
+  Cold large requests favor direct I/O. The first cold indexed file can
+  supply an alignment estimate through `DirectFile`. Page-sized alignment
+  favors buffered I/O for unaligned ranges. Each direct read still respects
+  the target file's own constraints. Small scattered ranges favor buffered
+  io_uring, sometimes with read-ahead hints. Merged small sequential ranges
+  favor pread. Cold whole files up to 4 KiB and cold batches after
   ring fallback use pread with `POSIX_FADV_WILLNEED`. This asks Linux to
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint

@@ -12,7 +12,7 @@ from ._posix import (
     pread_all,
     resident,
 )
-from ._reads import OpenFile, Reads
+from ._reads import OpenFile, Reads, direct_alignment
 from .method import ReadMethod
 from .source import _WindowOrigin
 
@@ -170,6 +170,7 @@ struct _Engine(Movable):
     var automatic: Bool
     var probe_in: Int
     var advise: Bool
+    var alignment: Int
     var fallback: Optional[String]
     var retry: Bool
     var order: List[Int]
@@ -222,6 +223,7 @@ struct _Engine(Movable):
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
         self.advise = False
+        self.alignment = 0
         self.fallback = None
         self.order = []
         self.cached = _CachedReads()
@@ -322,6 +324,54 @@ struct _Engine(Movable):
             self.queue = Reads(direct=method == .direct, depth=self.depth)
             self.method = method
 
+    def _cold(
+        mut self, requests: ImmSpan[Sample, _], n: Int
+    ) raises -> ReadMethod:
+        var first = requests[0]
+        if not first.count:
+            if n <= 4096:
+                # Avoid one shared file allocation per small file.
+                self.advise = True
+                return .pread
+            return .direct
+        if len(requests) < 2:
+            return .direct if n > 4096 else .uring
+        var second = requests[1]
+        var same = second.file == first.file
+        var adjacent = same and second.offset == first.offset + n
+        if adjacent and n <= 4096:
+            # Merged, consecutive reads already benefit from readahead.
+            return .pread
+        if (
+            n >= 4096
+            and same
+            and second.count.or_else(0) == n
+            and second.offset >= 0
+            and abs(second.offset - first.offset) > 2 * n
+        ):
+            # Sparse fixed records can waste many pages of readahead.
+            return .direct
+        # Sample the first cold shard once. The dependency still enforces
+        # each file's actual constraints on every direct read.
+        if not self.alignment:
+            self.alignment = direct_alignment(self.paths[first.file])
+            self.stats.opens += 1
+        if same and not adjacent and n <= 12288:
+            # Start fetching scattered pages before submitting the ring.
+            self.advise = self.alignment < 4096 or (
+                n > 4096 and len(requests) < self.depth
+            )
+            return .uring
+        if self.alignment >= 4096:
+            var combined = (
+                first.offset | n | second.offset | second.count.or_else(0)
+            )
+            if combined % self.alignment:
+                # Page-sized padding and bounce copies can cost more than
+                # the page cache. Merged runs need only a single pread.
+                return .pread if adjacent else .uring
+        return .direct if n > 4096 else .uring
+
     def _choose(mut self, requests: ImmSpan[Sample, _]) raises:
         if not len(requests):
             return
@@ -346,6 +396,7 @@ struct _Engine(Movable):
             or first.offset >= entry.size
             or n <= 0
             or n > entry.size - first.offset
+            or n > self.capacity
         ):
             return
         self.probe_in = 31
@@ -365,22 +416,7 @@ struct _Engine(Movable):
         self.advise = False
         var choice = ReadMethod.pread
         if not hot:
-            # Small unaligned samples amplify direct reads. Buffered ring
-            # requests also share pages when neighbouring records overlap.
-            if not first.count and n <= 4096:
-                # Avoid one shared file allocation per small file.
-                self.advise = True
-            else:
-                choice = .direct if n > 4096 else .uring
-            if n == 4096 and len(requests) > 1:
-                var second = requests[1]
-                if (
-                    second.count.or_else(0) == n
-                    and second.file == first.file
-                    and second.offset >= 0
-                    and abs(second.offset - first.offset) > 2 * n
-                ):
-                    choice = .direct
+            choice = self._cold(requests, n)
         elif (
             self.depth >= 4
             and len(requests) >= 8
@@ -430,9 +466,11 @@ struct _Engine(Movable):
                 self.probe_in = 0
 
     def _group(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) -> Bool:
-        # Exact sizes give final destinations before any opens. Group
-        # interleaved shards when they compete for the same cache entries.
-        if len(requests) < 4 or len(self.paths) <= self.max_open:
+        # Exact sizes give final destinations before any opens. Order
+        # read-ahead hints and group shards competing for file slots.
+        if len(requests) < 4 or (
+            len(self.paths) <= self.max_open and not self.advise
+        ):
             return False
         self.order.clear()
         var used = 0
@@ -462,8 +500,12 @@ struct _Engine(Movable):
         used: Int,
         grouped: Bool,
     ) -> Int:
-        # Ask Linux to cache just this group before waiting on individual
-        # preads. No userspace storage is lent. Failure costs only overlap.
+        # Ask Linux to cache this group before the actual reads. No
+        # userspace storage is lent. Failure costs only overlap.
+        if case .some(ref queue) = self.queue:
+            # Don't evict any live file or hide a prior completion error.
+            if queue.pending():
+                return len(requests)
         var limit = min(len(requests), start + self.depth)
         if len(self.locations):
             limit = min(limit, start + self.max_open)
