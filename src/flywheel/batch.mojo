@@ -106,9 +106,10 @@ struct BatchStats(ImplicitlyCopyable, Writable):
 
 
 struct _CachedReads(Movable):
-    """Compare two methods once, on actual batches of cached loose files."""
+    """Compare two methods once, on actual batches of cached data."""
 
     comptime _SETTLE = 4
+    comptime _RING_SETTLE = 20
     comptime _SAMPLES = 20
 
     var method: ReadMethod
@@ -140,7 +141,9 @@ struct _CachedReads(Movable):
         var median = (self.costs[mid - 1] + self.costs[mid]) / 2
         if self.method == .pread:
             self.baseline = median
-            self.sample = -Self._SETTLE
+            # The first queued batches include worker startup even when
+            # the input is cached. Measure after they have settled.
+            self.sample = -Self._RING_SETTLE
             self.method = .uring
         elif median * 1.05 >= self.baseline:
             self.method = .pread
@@ -338,7 +341,12 @@ struct _Engine(Movable):
         guard case .some(ref entry) = self.files[index] else:
             return
         var n = first.count.or_else(entry.size)
-        if first.offset < 0 or first.offset >= entry.size or n <= 0:
+        if (
+            first.offset < 0
+            or first.offset >= entry.size
+            or n <= 0
+            or n > entry.size - first.offset
+        ):
             return
         self.probe_in = 31
         if len(requests) < 4 and n < 65536:
@@ -374,13 +382,21 @@ struct _Engine(Movable):
                 ):
                     choice = .direct
         elif (
-            not first.count
-            and n >= 16384
+            self.depth >= 4
             and len(requests) >= 8
-            and len(self.paths) > self.max_open
+            and n >= (2048 if first.count else 16384)
         ):
-            choice = self.cached.method
-            self.cached.measuring = self.cached.sample < len(self.cached.costs)
+            var separate = len(self.paths) > self.max_open
+            if first.count:
+                var second = requests[1]
+                separate = second.file != first.file or (
+                    second.offset != first.offset + n
+                )
+            if separate:
+                choice = self.cached.method
+                self.cached.measuring = self.cached.sample < len(
+                    self.cached.costs
+                )
         self._switch(choice)
 
     def _fallback(mut self, reason: Error) raises:

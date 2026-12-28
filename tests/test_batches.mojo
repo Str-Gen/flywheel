@@ -143,7 +143,7 @@ def cached_choice() raises:
         var trial = _CachedReads()
         for ns in [100, cost]:
             assert_true(not trial.observe(0, 0))
-            var n = trial._SETTLE + trial._SAMPLES
+            var n = trial._SAMPLES - trial.sample
             for i in range(n):
                 # Isolated slow batches should not decide a long run.
                 var duration = 10000 if i % 7 == 0 else ns

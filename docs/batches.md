@@ -61,10 +61,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   most `depth` samples, also observing the open-file budget. A refused hint
   is harmless. `stats().hints` counts accepted hints. It cannot say how
   many pages the kernel actually fetched. Explicit pread skips hints.
-  Cached requests favor pread. For at least eight whole files starting at
-  16 KiB or more, when the catalogue exceeds the open-file budget, the
-  reader compares pread with buffered io_uring once. It uses four settling
-  batches and twenty timed batches per method, all real requests. It
+  Cached requests favor pread. For sustained batches of eight or more
+  independent reads with depth at least four, the reader can compare
+  pread with buffered io_uring once. This covers loose files starting
+  at 16 KiB when the catalogue exceeds the file budget, and separate
+  indexed reads starting at 2 KiB. It allows four batches for pread
+  and twenty for the ring to settle before timing twenty batches each. It
   excludes caller work between submit and finish. The ring must improve
   median time per byte by about 5% to stay selected. No extra payload is
   read. Cache sampling is advisory and mixed workloads can defeat it.
