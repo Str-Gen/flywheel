@@ -183,14 +183,17 @@ struct _CachedReads(Movable):
         # the first pass for the queue, including its confirmation checks.
         return len(self.costs) if self.queued else Self._BASELINE
 
-    def choose(mut self, synchronous: ReadMethod) -> ReadMethod:
-        if self.queued and self.workers < 0:
+    def budget(mut self) -> Int:
+        if self.workers < 0:
             # Use the runtime's existing worker budget. Enumerating
             # performance cores can migrate the reader during the trial.
             var cores = num_physical_cores()
             var available = min(cores, parallelism_level())
             self.workers = available if 2 * available >= cores else 0
-        if self.queued and self.workers < (3 if synchronous == .mmap else 2):
+        return self.workers
+
+    def choose(mut self, synchronous: ReadMethod) -> ReadMethod:
+        if self.queued and self.budget() < (3 if synchronous == .mmap else 2):
             self.measuring = False
             return synchronous
         self.measuring = self.sample < self.samples()
@@ -514,6 +517,20 @@ struct _Engine(Movable):
                 return .uring
         return .direct if adjacent or n > 4096 else .uring
 
+    def _runs(self, requests: ImmSpan[Sample, _], size: Int) -> Int:
+        # Count independent reads in a bounded prefix. Two distant
+        # records can be followed by one long contiguous run.
+        var end = -1
+        var jobs = 0
+        for r in requests[: min(64, len(requests))]:
+            var n = r.count.or_else(size)
+            if r.file != 0 or r.offset < 0 or not 0 < n <= size - r.offset:
+                return 0
+            if r.offset != end:
+                jobs += 1
+            end = r.offset + n
+        return min(jobs, self.depth)
+
     def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
         if not len(requests):
             return
@@ -595,21 +612,30 @@ struct _Engine(Movable):
             # benefits from the cache too. Wait for a second observation.
             self.confirm_hot = False
             return
-        elif compact and (not overlap or n <= 16384):
-            self.probe_in = 127
+        elif compact:
+            if not overlap or n <= 16384:
+                self.probe_in = 127
+            else:
+                var runs = self._runs(requests, entry.size)
+                if (
+                    runs > 32
+                    and n <= 65536
+                    and entry.size > self.capacity
+                    and self.cached.budget() >= 8
+                ):
+                    # Enough independent work for lookahead from the first
+                    # batch. Avoid building a mapping only to discard it.
+                    choice = .uring
+                elif runs >= 8 and self.stats.mapped_bytes >= entry.size:
+                    # For small groups and large records, initial faults
+                    # can dominate a short synchronous trial.
+                    choice = self.cached.choose(choice)
         elif (
             separate
             and self.depth >= 4
             and n >= (1024 if first.count else 16384)
         ):
-            # With large records, initial faults can dominate an entire
-            # trial. Let a shard's worth of mapped reads complete first.
-            if (
-                not compact
-                or n <= 65536
-                or self.stats.mapped_bytes >= entry.size
-            ):
-                choice = self.cached.choose(choice)
+            choice = self.cached.choose(choice)
         self._switch(choice)
 
     def _fallback(mut self, reason: Error) raises:

@@ -114,23 +114,27 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   when the ranges merge. Otherwise a cold buffered queue waits for two
   observations of cached pages before switching to synchronous reads.
   A cached region near the end of a pass can precede many cold reads.
-  Other cached requests favor pread. For sustained batches of eight or more
-  independent reads with depth at least four, the reader can compare
-  the synchronous method with buffered io_uring once. A mapping enters
-  this comparison only with CPU lookahead (`submit` or `for_each`) and
-  a first range larger than 16 KiB. Above 64 KiB the comparison starts
-  after a shard's worth of mapped reads to reduce the effect of initial
-  page faults. The pread comparison covers loose files
-  starting at 16 KiB when the catalogue exceeds the file budget, and separate
-  indexed reads starting at 1 KiB.
+  Other cached requests favor pread.
+
+  CPU lookahead (`submit` or `for_each`) can use buffered io_uring
+  from the first group on a cached shard larger than a slot. The first
+  range must exceed 16 KiB and be at most 64 KiB. More than 32 independent
+  reads must fit in the queue among the first 64 ranges after merging.
+  This path needs eight available workers. For other groups starting
+  above 16 KiB with room for eight independent reads, the reader can
+  compare a mapping with the queue once. It waits for a shard's worth
+  of mapped copies first to reduce the effect of initial page faults.
+
+  The pread comparison covers loose files starting at 16 KiB when the
+  catalogue exceeds the file budget, and separate indexed reads starting
+  at 1 KiB. It needs at least eight requests and depth four.
 
   The comparison skips the first two synchronous batches and times the
   next six. It lets the ring settle for twenty batches before timing
-  twenty more. After the synchronous
-  trial the reader checks the Mojo runtime's worker count once, capped at
-  the number of physical cores. It skips the queue trial if that budget is
-  less than half the physical cores or below two workers (three for a
-  mapped shard). This restriction applies only to cached reads.
+  twenty more. The reader checks the Mojo runtime's worker count once,
+  capped at the number of physical cores. It skips cached queue selection
+  if that budget is less than half the physical cores or below two
+  workers (three for a mapped shard).
   The timing includes the preceding callback in `for_each`, where workers
   can slow down the consumer. It excludes arbitrary delays between manual
   `submit` and `finish` calls. A losing first group gets a second check

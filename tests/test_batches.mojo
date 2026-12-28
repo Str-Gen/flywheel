@@ -453,7 +453,22 @@ def cached_pipeline(path: String) raises:
     # Cross both method trials and a short tail. No particular decision
     # is required on a host without cache probes or a working queue.
     comptime width = 32 << 10
-    write(path, 0, 8 * width)
+    write(path, 0, 64 * width)
+    # Both plans start with a jump. Only the second has enough independent
+    # reads for an early switch. The estimate is capped by depth.
+    var runs = [Sample(0, (i + 63) % 64 * width, width) for i in range(48)]
+    var jumps = [Sample(0, i * 7 % 64 * width, width) for i in range(48)]
+    var wide = BatchReader([path.copy()], max_bytes=48 * width)
+    assert_equal(wide._io._runs(runs, 64 * width), 2)
+    assert_equal(wide._io._runs(jumps, 64 * width), 48)
+    var limited = BatchReader([path.copy()], depth=3)
+    assert_equal(limited._io._runs(jumps, 64 * width), 3)
+    assert_equal(wide._io._runs([Sample(0, Int.max, 1)], 64 * width), 0)
+    wide.submit(jumps)
+    check(wide.finish(), jumps)
+    wide.submit(runs)
+    check(wide.current(), jumps)
+    check(wide.finish(), runs)
     var incremental = BatchReader([path.copy()], max_bytes=2 * width)
     for i in range(4):
         var one = [Sample(0, i * 2 * width, 2 * width)]
