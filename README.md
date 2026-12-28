@@ -2,16 +2,16 @@
 
 **Read batches of files, indexed samples or large sequential windows in Mojo.**
 
-Flywheel reads a file into a small, reused set of buffers. Your code handles
-one window, and on Linux the next one loads while it works. The same
-source can upload each window to a GPU, so you don't have to write the
-staging and synchronization yourself.
+Give Flywheel a list of files and request whole files or byte ranges in
+any order. Each batch arrives in one reusable buffer on the CPU or GPU.
+For a sequential scan, open one file and consume a window at a time.
 
 ## When should I use it?
 
 | You want to... | Use |
 | --- | --- |
 | Pack files or ranges in request order | [`BatchReader`](#read-a-batch) |
+| Stream a sequence of batches to a GPU | [`BatchFeed`](#feed-batches-to-a-gpu) |
 | Scan or parse a file that is large or doesn't fit in memory | `FileWindows` |
 | Inspect a header or footer | [`src.view_at(offset, count)`](#read-an-exact-range) |
 | Keep bytes while reading another window | `src.read_into(offset, Span(buffer))` |
@@ -73,10 +73,32 @@ and count. Use the bytes before changing the reader. Copy only what
 you need to retain. The default limit is 8 MiB and 4,096 samples per call.
 [Whole files and read-ahead](examples/batches.mojo) · [Limits and errors](docs/batches.md)
 
+### Process groups on the CPU
+
+When several groups are available, use `for_each`. This example visits
+two samples, then the remaining one. Each callback borrows its batch
+until it returns. A queued reader starts the next group before calling
+your function. Pass another span of requests when you have more.
+
+```mojo
+from flywheel import Batch, BatchReader, Sample
+
+def main() raises:
+    var reader = BatchReader(["input.bin"])
+    var requests = [Sample(0, 4, 2), Sample(0, 0, 3), Sample(0, 4, 2)]
+    var total = 0
+
+    def consume(batch: Batch[_]) raises {mut total}:
+        total += len(batch.bytes)
+
+    reader.for_each(requests, 2, consume)
+    print("grouped bytes:", total)
+```
+
 ### Feed batches to a GPU
 
 Use one feed per device. Pass the same reader to each with disjoint
-requests. This callback copies the first eight bytes back for inspection.
+requests. This callback keeps a device copy of the first eight bytes.
 Replace the copy with kernels on the supplied context in a training loop.
 
 ```mojo
@@ -87,15 +109,16 @@ def main() raises:
     var ctx = DeviceContext()
     var reader = BatchReader(["input.bin"], max_bytes=8)
     var feed = BatchFeed(ctx, reader)
-    var result = List[Byte](length=8, fill=0)
+    var result = ctx.enqueue_create_buffer[.uint8](8)
 
     def consume(
         device: DeviceContext[], samples: List[SampleInfo], data: DeviceBuffer[.uint8]
-    ) raises {mut result}:
-        device.enqueue_copy(result.unsafe_ptr(), data)
+    ) raises {imm result}:
+        device.enqueue_copy(result, data)
 
     feed.for_each(reader, [Sample(0, 0, 4), Sample(0, 4, 4)], 2, consume)
-    print("first GPU byte:", Int(result[0]))
+    with result.map_to_host() as values:
+        print("first GPU byte:", Int(values[0]))
 ```
 
 The samples share a single packed buffer. Use it only on that stream

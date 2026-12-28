@@ -794,3 +794,43 @@ struct BatchReader(Movable):
         self._current = -1
         self._start(requests, 0)
         return self.finish()
+
+    def for_each(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        batch_size: Int,
+        body: Some[def[o: ImmOrigin](Batch[o]) raises -> None],
+    ) raises:
+        """Visit ordered groups, reading one ahead when a queue is active.
+
+        A final group may be short. Each batch is borrowed for one call.
+        Earlier complete groups are delivered even if the next one fails.
+        Raising in body discards any prefetched group and ends the loop.
+        """
+        self._idle()
+        if not 1 <= batch_size <= self._io.limit:
+            raise Error("batch_size must be positive and within max_samples")
+        for i in range(0, len(requests), batch_size):
+            var end = i + min(batch_size, len(requests) - i)
+            if self._pending:
+                _ = self.finish()
+            else:
+                _ = self.read(requests[i:end])
+            if self._io.queue and end < len(requests):
+                var limit = end + min(batch_size, len(requests) - end)
+                try:
+                    self.submit(requests[end:limit])
+                except e:
+                    # Preserve the same completed prefix as synchronous I/O.
+                    body(self.current())
+                    raise e^
+            try:
+                body(self.current())
+            except e:
+                try:
+                    self.cancel()
+                except:
+                    # A failed wait quarantines the queue. Preserve the
+                    # earlier consumer error, even if cancellation failed.
+                    pass
+                raise e^

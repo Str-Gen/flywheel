@@ -9,7 +9,7 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal
 from std.time import perf_counter_ns
 
-from flywheel import BatchReader, FileWindows, ReadMethod, Sample
+from flywheel import Batch, BatchReader, FileWindows, ReadMethod, Sample
 from io_uring import DirectFile, FileRange, PositionedReader
 
 
@@ -132,23 +132,19 @@ struct Fixture(Movable):
             self.ranges.append(FileRange(request.offset, sizes[i]))
             self.total += sizes[i]
 
-    def acquire(
-        self, mut reader: BatchReader, begin: Int, group: Int, overlap: Bool
-    ) raises -> Int:
-        """Make this group current. Return wait time before any lookahead."""
-        var end = min(begin + group, len(self.requests))
-        var start = perf_counter_ns()
-        if not overlap:
-            _ = reader.read(Span(self.requests)[begin:end])
-            return perf_counter_ns() - start
-        if not begin:
-            reader.submit(Span(self.requests)[:end])
-        _ = reader.finish()
-        var waited = perf_counter_ns() - start
-        if end < len(self.requests):
-            var limit = min(end + group, len(self.requests))
-            reader.submit(Span(self.requests)[end:limit])
-        return waited
+    def visit(
+        self,
+        mut reader: BatchReader,
+        group: Int,
+        overlap: Bool,
+        body: Some[def[o: ImmOrigin](Batch[o]) raises -> None],
+    ) raises:
+        if overlap:
+            reader.for_each(self.requests, group, body)
+        else:
+            for i in range(0, len(self.requests), group):
+                var end = min(i + group, len(self.requests))
+                body(reader.read(Span(self.requests)[i:end]))
 
     def verify(
         mut self,
@@ -161,10 +157,10 @@ struct Fixture(Movable):
     ) raises:
         var reader = BatchReader(self.paths.copy(), method=mode, depth=depth)
         var total: UInt32 = 0
-        for begin in range(0, len(self.requests), group):
+        var begin = 0
+
+        def check(batch: Batch[_]) raises {mut total, mut begin, imm}:
             var end = min(begin + group, len(self.requests))
-            _ = self.acquire(reader, begin, group, overlap)
-            var batch = reader.current()
             assert_equal(len(batch), end - begin)
             var pos = 0
             for j in range(begin, end):
@@ -190,6 +186,10 @@ struct Fixture(Movable):
                     total += UInt32(expected)
                 pos += len(data)
             assert_equal(pos, len(batch.bytes))
+            begin = end
+
+        self.visit(reader, group, overlap, check)
+        assert_equal(begin, len(self.requests))
         if mode == .auto:
             self.expected = total
         else:
@@ -285,13 +285,22 @@ def measure(
         positioned = PositionedReader(depth=depth)
     var setup = perf_counter_ns() - t
     var cpu = external_call["clock", Int]()
-    var first = 0
     var sum: UInt32 = 0
     var start = perf_counter_ns()
-    for begin in range(0, len(data.requests), group):
-        var end = min(begin + group, len(data.requests))
-        var tick = perf_counter_ns()
-        if control:
+    var last = start
+
+    def consume(
+        bytes: ImmSpan[Byte, _]
+    ) {mut waits, mut times, mut sum, mut last}:
+        waits.append(perf_counter_ns() - last)
+        sum += checksum(bytes)
+        var now = perf_counter_ns()
+        times.append(now - last)
+        last = now
+
+    if control:
+        for begin in range(0, len(data.requests), group):
+            var end = min(begin + group, len(data.requests))
             var requests = Span(data.requests)[begin:end]
             var ranges = Span(data.ranges)[begin:end]
             var n = FileRange.total_bytes(ranges)
@@ -320,18 +329,18 @@ def measure(
                                 _ = f.seek(r.offset)
                             assert_equal(f.read(part), r.length)
                     pos += r.length
-            waits.append(perf_counter_ns() - tick)
-            sum += checksum(dst)
-        else:
-            waits.append(data.acquire(reader, begin, group, overlap))
-            sum += checksum(reader.current().bytes)
-        times.append(perf_counter_ns() - tick)
-        if not begin:
-            first = perf_counter_ns() - start
+            consume(dst)
+    else:
+
+        def accept(batch: Batch[_]) raises {mut consume}:
+            consume(batch.bytes)
+
+        data.visit(reader, group, overlap, accept)
     var elapsed = perf_counter_ns() - start
     var cpu_us = external_call["clock", Int]() - cpu
     var physical = read_bytes() - before
     assert_equal(sum, data.expected)
+    var first = times[0]
     sort(Span(waits))
     sort(Span(times))
     var steps = len(waits)

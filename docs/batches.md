@@ -8,7 +8,15 @@ this list identifies even identical requests. Empty files and empty
 ranges through EOF each produce one entry.
 
 `read(requests)` returns a borrowed batch. It reuses one host allocation.
-For overlap, call `submit(next_requests)` **before** borrowing `current()`.
+Use `for_each(requests, batch_size, body)` for a sequence of groups,
+including any short tail. Define `body(batch: Batch[_]) raises`. Only
+the current callback can borrow its payload and metadata. A queued
+reader starts the following group while the current one is live.
+The synchronous reader needs only one slot. A failing read still
+delivers the previous complete groups. If the callback raises, the reader
+drains any lookahead and propagates the callback error.
+
+For an incremental sampler, call `submit(next_requests)` **before** borrowing `current()`.
 Process that batch while the ring works, then call `finish()` to advance.
 This adds at most one more host slot. A synchronous method finishes the
 reads in submit. A ring may need progress during submit when a batch
@@ -131,10 +139,9 @@ and request eviction of only these fixtures. Check Linux process
 `read_bytes` before drawing conclusions about physical I/O. Kernel
 worker accounting and readahead can make it differ from requested bytes.
 
-Append `--overlap` to submit the following batch before checksumming
-the current one. The wait columns then include the initial submit and
-the time spent in each finish. Step time also includes submission of
-the next group, which can do substantial work even on an asynchronous
+Append `--overlap` to use `for_each`. Wait time runs from the previous
+checksum through entry to the next callback. It includes submission of
+any lookahead, which can do substantial work even on an asynchronous
 path. Controls keep the same schedule with either setting.
 
 `sync` uses standard file reads. `raw` uses PositionedReader for a single

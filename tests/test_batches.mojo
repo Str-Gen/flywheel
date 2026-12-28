@@ -242,6 +242,54 @@ def scattered(paths: List[String], mode: ReadMethod) raises:
     check(reader.read(Span(group)[:6]), Span(group)[:6])
 
 
+def scoped(paths: List[String], mode: ReadMethod) raises:
+    var reader = BatchReader(
+        paths.copy(), method=mode, max_open=2, depth=2, max_samples=3
+    )
+    var requests = [Sample(i % 7, 0, i % 7) for i in range(47)]
+    var seen = 0
+    var stop = False
+
+    def consume(batch: Batch[_]) raises {mut seen, imm}:
+        var end = min(seen + 3, len(requests))
+        check(batch, Span(requests)[seen:end])
+        seen = end
+        if stop:
+            raise Error("early exit")
+
+    with assert_raises(contains="batch_size"):
+        reader.for_each(requests, 4, consume)
+    with assert_raises(contains="batch_size"):
+        reader.for_each(requests, 0, consume)
+    reader.submit(Span(requests)[:3])
+    with assert_raises(contains="finish"):
+        reader.for_each(requests, 3, consume)
+    reader.cancel()
+    reader.for_each(Span(requests)[:0], 3, consume)
+    assert_equal(seen, 0)
+    stop = True
+    with assert_raises(contains="early exit"):
+        reader.for_each(requests, 3, consume)
+    assert_equal(seen, 3)
+    assert_true(not reader._pending)
+    for i in range(len(reader._slots)):
+        assert_equal(reader._slots[i].storage.count(), 1)
+    stop = False
+    seen = 0
+    var original = requests[8]
+    requests[8] = Sample(len(paths))
+    with assert_raises(contains="invalid file"):
+        reader.for_each(requests, 3, consume)
+    assert_equal(seen, 6)
+    requests[8] = original
+    for _ in range(3):
+        seen = 0
+        reader.for_each(requests, 3, consume)
+        assert_equal(seen, len(requests))
+        check(reader.current(), Span(requests)[45:])
+    assert_equal(len(reader._slots), 2 if reader._io.queue else 1)
+
+
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
     var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
@@ -298,6 +346,7 @@ def main() raises:
             modes.append(ReadMethod.parse(arg))
         for mode in modes:
             collisions(paths, mode)
+            scoped(paths, mode)
             if mode != .direct:
                 scattered(paths, mode)
             for depth in [1, 16]:

@@ -26,6 +26,7 @@ def main():
         "first footer byte:": str(data[-4]),
         "first GPU byte:": str(data[0]),
         "packed bytes:": "6",
+        "grouped bytes:": "7",
         "same header:": "True",
         "next offset:": "0",
         "lines:": str(len(lines)),
