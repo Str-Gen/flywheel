@@ -39,6 +39,8 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   by file and offset. Only the issue order changes.
   Allow room for the ring itself and other users of descriptors. An open
   failure raises with file identity. Eviction waits for pending uses.
+  Synchronous opens keep the path terminator in the catalogue. A ring
+  miss still allocates a shared file handle and converts its path.
 - `depth` defaults to 128, up to 1,024. It bounds pending requests and
   kernel pieces. The queue retains a reference to both file and host
   storage per outstanding request. Unaligned direct reads can add one

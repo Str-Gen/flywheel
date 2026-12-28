@@ -4,7 +4,6 @@ Only this module imports io_uring, which exists only on Linux. Elsewhere the
 package still has to parse, but nothing in it is instantiated.
 """
 
-from std.ffi import external_call
 from std.io import FileHandle, RawFileDescriptor
 from std.memory import ArcPointer
 from std.os import abort
@@ -18,7 +17,7 @@ from io_uring import (
     RequestId,
     SharedFile,
 )
-from ._posix import Region
+from ._posix import Region, file_size
 
 comptime _LINUX = CompilationTarget.is_linux()
 
@@ -32,13 +31,13 @@ struct OpenFile(Movable):
     def __init__(out self, path: StringSpan, *, direct: Bool = False) raises:
         comptime if _LINUX:
             if direct:
-                self._file = SharedFile(DirectFile(String(path)))
+                self._file = SharedFile(DirectFile(path))
             else:
-                self._file = SharedFile(open(path, "r"))
+                self._file = SharedFile(FileHandle(path, "r"))
         else:
             if direct:
                 raise Error("O_DIRECT requires Linux")
-            self._file = open(path, "r")
+            self._file = FileHandle(path, "r")
 
     def fd(self) -> Int32:
         """Borrow the descriptor. It closes with this value."""
@@ -48,17 +47,7 @@ struct OpenFile(Movable):
             return RawFileDescriptor(self._file)._raw()
 
     def size(self) raises -> Int:
-        comptime _SEEK_END = 2
-        comptime if _LINUX:
-            # The standard library declares lseek with a 64-bit whence here.
-            # Match it, as two signatures for one C function do not compile.
-            var size = external_call["lseek", Int](self.fd(), Int(0), _SEEK_END)
-            if size < 0:
-                raise Error("Cannot determine the file size")
-            return size
-        else:
-            # Its declaration differs on macOS, so let it make the call.
-            return Int(self._file.seek(0, _SEEK_END))
+        return file_size(self.fd())
 
 
 struct _Loan(IoBuffer):

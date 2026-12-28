@@ -1,6 +1,9 @@
 """POSIX regions and cursor-independent reads."""
 
 from std.ffi import ErrNo, external_call, get_errno
+from std.io import FileDescriptor, RawFileDescriptor
+from std.io.file import O_CLOEXEC, O_RDONLY
+from std.os import SEEK_END
 from std.sys.info import CompilationTarget
 
 
@@ -67,6 +70,43 @@ struct Region(Movable):
     def __deinit__(deinit self):
         if self.length:
             _ = external_call["munmap", Int32](self.address, self.length)
+
+
+struct CachedFile(Movable):
+    """Reuse the catalogue's path storage across synchronous opens."""
+
+    var descriptor: FileDescriptor
+
+    def __init__(out self, mut path: String) raises:
+        # FileHandle converts a path to an owned String on every open. Here
+        # the caller already owns it, including the space for a terminator.
+        var fd = external_call["open", Int32, num_fixed_args=2](
+            path.as_c_string_span(), Int32(O_RDONLY | O_CLOEXEC)
+        )
+        if fd < 0:
+            raise Error(t"open failed: {get_errno()}")
+        # SAFETY: this new descriptor is exclusively owned by the result.
+        self.descriptor = FileDescriptor(
+            unsafe_raw_fd=RawFileDescriptor(unsafe_unchecked_value=fd)
+        )
+
+    def fd(self) -> Int32:
+        return self.descriptor._raw()
+
+    def __deinit__(deinit self):
+        try:
+            self.descriptor^.close()
+        except:
+            pass
+
+
+def file_size(fd: Int32) raises -> Int:
+    """Seek to EOF on a newly opened handle used only for positioned I/O."""
+    # Match the locked standard library's declaration of lseek.
+    var size = external_call["lseek", Int64](fd, Int64(0), Int(SEEK_END))
+    if size < 0:
+        raise Error(t"lseek failed: {get_errno()}")
+    return Int(size)
 
 
 def pread_all(

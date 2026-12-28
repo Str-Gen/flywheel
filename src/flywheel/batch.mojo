@@ -1,11 +1,17 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
 from std.ffi import external_call
-from std.io import FileHandle, RawFileDescriptor
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
 
-from ._posix import MAX_READ_BYTES, Region, pread_all, resident
+from ._posix import (
+    MAX_READ_BYTES,
+    CachedFile,
+    Region,
+    file_size,
+    pread_all,
+    resident,
+)
 from ._reads import OpenFile, Reads
 from .method import ReadMethod
 from .source import _WindowOrigin
@@ -69,13 +75,13 @@ struct _Slot(Movable):
 
 
 union _Handle(Movable):
-    case plain(FileHandle)
+    case plain(CachedFile)
     case queued(OpenFile)
 
     def fd(self) -> Int32:
         match self:
             case .plain(ref f):
-                return RawFileDescriptor(f)._raw()
+                return f.fd()
             case .queued(ref f):
                 return f.fd()
 
@@ -205,8 +211,8 @@ struct _Engine(Movable):
         var handle: _Handle
         var size: Int
         if self.method == .pread:
-            var plain = open(self.paths[file], "r")
-            size = Int(plain.seek(0, 2))
+            var plain = CachedFile(self.paths[file])
+            size = file_size(plain.fd())
             handle = .plain(plain^)
         else:
             var queued = OpenFile(

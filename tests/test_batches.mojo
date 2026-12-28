@@ -142,7 +142,10 @@ def main() raises:
     try:
         var paths = List[String]()
         for i in range(41):
-            var path = String(t"{tmp.name}/{i}")
+            # Exercise catalogue paths larger than inline string storage.
+            var path = String(
+                t"{tmp.name}/long-file-name-for-repeated-opens-{i}"
+            )
             write(path, i, size(i))
             paths.append(path^)
         paths.append(String(t"{tmp.name}/missing"))
