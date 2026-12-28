@@ -93,7 +93,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   independent reads with depth at least four, the reader can compare
   the synchronous method with buffered io_uring once. A mapping enters
   this comparison only with CPU lookahead (`submit` or `for_each`) and
-  a first range larger than 16 KiB. The pread comparison covers loose files
+  a first range larger than 16 KiB. Above 64 KiB the comparison starts
+  after a shard's worth of mapped reads to reduce the effect of initial
+  page faults. The pread comparison covers loose files
   starting at 16 KiB when the catalogue exceeds the file budget, and separate
   indexed reads starting at 1 KiB.
 

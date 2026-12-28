@@ -508,8 +508,6 @@ struct _Engine(Movable):
         self.probe_in = 31
         if len(requests) < 4 and n < 65536:
             return
-        # A previous buffered range may have pulled just this page in.
-        # Check its neighbourhood before treating the shard as cached.
         var separate = len(requests) >= 8
         if separate:
             if first.count:
@@ -526,6 +524,8 @@ struct _Engine(Movable):
             and n <= 131072
             and entry.size <= self.map_limit
         )
+        # A previous buffered range may have pulled just this page in.
+        # Check its neighbourhood before treating the shard as cached.
         var check_more = self.method != .pread or self.advise or compact
         var end = entry.size if check_more and first.count else 0
         guard case .some(hot) = resident(
@@ -546,7 +546,14 @@ struct _Engine(Movable):
             and self.depth >= 4
             and n >= (1024 if first.count else 16384)
         ):
-            choice = self.cached.choose(choice)
+            # With large records, initial faults can dominate an entire
+            # trial. Let a shard's worth of mapped reads complete first.
+            if (
+                not compact
+                or n <= 65536
+                or self.stats.mapped_bytes >= entry.size
+            ):
+                choice = self.cached.choose(choice)
         self._switch(choice)
 
     def _fallback(mut self, reason: Error) raises:
