@@ -312,15 +312,21 @@ def cold_ranges(paths: List[String]) raises:
     ref engine = reader._io
     var pages = [Sample(1, 0, 4096), Sample(1, 65536, 4096)]
     var run = [Sample(1, 0, 32768), Sample(1, 32768, 32768)]
+    var large = [Sample(1, i * 4096, 4096) for i in range(128)]
     engine.alignment = 512
     assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
-    assert_equal(engine._cold(run, 32768), ReadMethod.direct)
+    assert_equal(engine._cold(run, 32768), ReadMethod.pread)
+    assert_equal(engine._cold(large, 4096), ReadMethod.direct)
+    large[3].offset = Int.min
+    assert_equal(engine._cold(large, 4096), ReadMethod.pread)
+    large[3].offset = 3 * 4096
     var tiny = [Sample(1, 4, 777), Sample(1, 2048, 808)]
     assert_equal(engine._cold(tiny, 777), ReadMethod.uring)
     assert_true(not engine.advise)
     engine.alignment = 4096
     assert_equal(engine._cold(pages, 4096), ReadMethod.uring)
-    assert_equal(engine._cold(run, 32768), ReadMethod.uring)
+    assert_equal(engine._cold(run, 32768), ReadMethod.pread)
+    assert_equal(engine._cold(large, 4096), ReadMethod.uring)
     pages[0].offset = 1
     assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
 
@@ -357,6 +363,12 @@ def cached_pipeline(path: String) raises:
     # is required on a host without cache probes or a working queue.
     comptime width = 32 << 10
     write(path, 0, 8 * width)
+    var incremental = BatchReader([path.copy()], max_bytes=2 * width)
+    for i in range(4):
+        var one = [Sample(0, i * 2 * width, 2 * width)]
+        check(incremental.read(one), one)
+    assert_equal(incremental.method(), ReadMethod.pread)
+    assert_equal(incremental.stats().reads, 4)
     var scan = BatchReader([path.copy()], max_bytes=4 * width)
     for pos in range(0, 8 * width, 4 * width):
         var run = [Sample(0, pos + i * width, width) for i in range(4)]

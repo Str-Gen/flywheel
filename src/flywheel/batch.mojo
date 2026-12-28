@@ -251,6 +251,8 @@ struct _Engine(Movable):
     var poisoned: Bool
     var automatic: Bool
     var probe_in: Int
+    var next_file: Int
+    var next_offset: Int
     var confirm_hot: Bool
     var advise: Bool
     var alignment: Int
@@ -314,6 +316,8 @@ struct _Engine(Movable):
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
+        self.next_file = -1
+        self.next_offset = 0
         self.confirm_hot = False
         self.advise = False
         self.alignment = 0
@@ -434,9 +438,26 @@ struct _Engine(Movable):
         var second = requests[1]
         var same = second.file == first.file
         var adjacent = same and second.offset == first.offset + n
-        if adjacent and n <= 4096:
-            # Merged, consecutive reads already benefit from readahead.
-            return .pread
+        if adjacent:
+            # Estimate the first merged read, up to one direct piece.
+            # Short sequential runs benefit from buffered readahead.
+            var merged = n
+            for r in requests[1:]:
+                if merged >= 512 << 10:
+                    break
+                if (
+                    r.file != first.file
+                    or r.offset < first.offset
+                    or r.offset - first.offset != merged
+                ):
+                    break
+                guard case .some(count) = r.count else:
+                    break
+                if count < 0 or count > self.capacity - merged:
+                    break
+                merged += count
+            if merged < 512 << 10:
+                return .pread
         # Sample the first cold shard once. The dependency still enforces
         # each file's actual constraints on every direct read.
         if not self.alignment:
@@ -478,10 +499,23 @@ struct _Engine(Movable):
                 # Prefer buffered readahead to a single direct request
                 # when the filesystem works in page-sized blocks.
                 return .uring
-        return .direct if n > 4096 else .uring
+        return .direct if adjacent or n > 4096 else .uring
 
     def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
         if not len(requests):
+            return
+        # A sampler may hand us a sequential scan one record at a time.
+        # Let buffered readahead combine the short reads across calls.
+        if (
+            len(requests) == 1
+            and self.next_file == requests[0].file
+            and self.next_offset == requests[0].offset
+            and 0 < requests[0].count.or_else(0) < 256 << 10
+        ):
+            self.cached.measuring = False
+            self.advise = False
+            self.probe_in = 0
+            self._switch(.pread)
             return
         if self.probe_in:
             self.probe_in -= 1
@@ -508,7 +542,7 @@ struct _Engine(Movable):
         ):
             return
         self.probe_in = 31
-        if len(requests) < 4 and n < 65536:
+        if len(requests) < 4 and n < (65536 if len(requests) == 1 else 32768):
             return
         var separate = len(requests) >= 8
         if separate:
@@ -589,6 +623,11 @@ struct _Engine(Movable):
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, again)
+        self.next_file = -1
+        if self.automatic and len(slot.samples) == 1 and slot.used:
+            ref sample = slot.samples[0]
+            self.next_file = sample.file
+            self.next_offset = sample.offset + sample.count
         if self.cached.measuring:
             # Exclude arbitrary delays between manual submit and finish.
             var ns = self.cached.submit_ns + perf_counter_ns() - t

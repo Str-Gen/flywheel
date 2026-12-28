@@ -81,7 +81,11 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   aligned 4 KiB pages. Each direct read still respects
   the target file's own constraints. Small scattered ranges favor buffered
   io_uring, sometimes with read-ahead hints above 1 KiB. Merged small sequential ranges
-  favor pread. Cold whole files up to 4 KiB and cold batches after
+  favor pread below 512 KiB. For larger merged reads, the first
+  sample alone can be misleading. Auto estimates the contiguous prefix
+  up to one direct piece and considers the file's alignment. A sampler
+  sending one range per call gets buffered readahead for consecutive
+  ranges shorter than 256 KiB. Cold whole files up to 4 KiB and cold batches after
   ring fallback use pread with `POSIX_FADV_WILLNEED`. This asks Linux to
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint
