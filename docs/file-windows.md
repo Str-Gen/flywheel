@@ -31,12 +31,20 @@ buffered io_uring when available. A single window needs no read-ahead
 and can use `pread`. The probe does not read the file. If the preferred
 method fails, inspect `fallback_reason()` and `method()`.
 
-For CPU scans without lookahead, the first `next_window()` from offset
-zero can map a file that fits in one window. It can also map a file
-of up to 32 windows and 64 MiB if probes at the start and middle both
-indicate cached data. A cached rescan can switch to a mapping up to the
-smaller of 32 windows or 256 MiB. This releases the staging buffers and
+For CPU scans without lookahead, `next_window()` from offset zero can
+map a file that fits in one window. For multiple windows, auto considers
+a mapping up to the smaller of 32 windows or 256 MiB on the first scan
+and on rescans. It samples the start and middle for cached data.
+
+At 32 MiB and above, a multi-window file must also pass a residency check
+over the entire mapping. Up to eight runtime workers check disjoint
+ranges. With at least four workers, each can ask Linux to install page
+table entries for a range it just found resident. This adds work before
+the first window and avoids faults during the scan. The cache can change
+after a check. If residency is unavailable or any page is missing, the
+reader keeps its staging slots. A successful switch releases them and
 returns the rest of the file as one window.
+
 Mappings use virtual address space and can make every accessed file
 page resident. Keep the file stable. Truncating a live mapping can fault
 the process. Require `.pread` or `.uring` for fixed staging boundaries.

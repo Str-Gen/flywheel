@@ -682,19 +682,21 @@ def auto_scan(path: String) raises:
 def cached_scan(path: String) raises:
     # A cached file can be mapped even on the first scan. Seeking into
     # that mapping and returning to the start must preserve byte offsets.
-    write_file(path, _SIZE)
-    var src = FileWindows(path, window_bytes=_WIDTH)
-    for start in [0, _WIDTH + 7, _SIZE - 1, 0]:
-        src.seek(start)
-        var pos = start
-        while case .some(window) = src.next_window():
-            assert_equal(window.offset, pos)
-            check(window.body(), pos)
-            pos += len(window)
-            assert_equal(src.tell(), pos)
-            if src.method() == .mmap:
-                assert_equal(pos, _SIZE)
-        assert_equal(pos, _SIZE)
+    # Include the partial last page of a parallel mapping.
+    for size in [(32 << 20) + 137, _SIZE]:
+        write_file(path, size)
+        var src = FileWindows(path, window_bytes=_WIDTH)
+        for start in [0, _WIDTH + 7, size - 1, 0]:
+            src.seek(start)
+            var pos = start
+            while case .some(window) = src.next_window():
+                assert_equal(window.offset, pos)
+                check(window.body(), pos)
+                pos += len(window)
+                assert_equal(src.tell(), pos)
+                if src.method() == .mmap:
+                    assert_equal(pos, size)
+            assert_equal(pos, size)
 
     # Requesting lookahead retains the staged boundaries.
     var parser = FileWindows(path, window_bytes=_WIDTH, lookahead=1)

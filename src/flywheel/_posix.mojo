@@ -3,6 +3,7 @@
 from std.ffi import ErrNo, external_call, get_errno
 from std.io import FileDescriptor, RawFileDescriptor
 from std.io.file import O_CLOEXEC, O_RDONLY
+from std.math import ceildiv
 from std.os import SEEK_END
 from std.sys.info import CompilationTarget
 from io_uring.mojix.mm import Advice, madvise
@@ -158,6 +159,23 @@ def pread_all(
     return 0
 
 
+def _resident[
+    limit: Int
+](address: Int, length: Int, page: Int) -> Optional[Bool]:
+    # Both callers supply a live, page-aligned mapping. mincore writes
+    # one byte per page, including a partial last page.
+    var count = ceildiv(length, page)
+    if count > limit:
+        return None
+    var state = Array[Byte, limit](fill=0)
+    if external_call["mincore", Int32](address, length, Pointer(to=state)):
+        return None
+    for i in range(count):
+        if not Bool(state[i] & 1):
+            return False
+    return True
+
+
 def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
     """Check up to 256 pages for residency without faulting them in."""
     comptime if CompilationTarget.is_linux():
@@ -170,17 +188,35 @@ def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
             count = min(256, 1 + (end - 1 - start) // page)
         try:
             var probe = Region(fd, count * page, start)
-            var state = Array[Byte, 256](fill=0)
-            # mincore writes one byte per page in the supplied mapping.
-            var rc = external_call["mincore", Int32](
-                probe.address, probe.length, Pointer(to=state)
-            )
+            var result = _resident[256](probe.address, probe.length, page)
             _ = probe^
-            if not rc:
-                for i in range(count):
-                    if not Bool(state[i] & 1):
-                        return False
-                return True
+            return result
         except:
             pass
     return None
+
+
+def prepare_cached(data: MutSpan[Byte, _], *, var populate: Bool) -> Bool:
+    """Check all pages and optionally install read-only page table entries."""
+    var page = Int(external_call["getpagesize", Int32]())
+    if page <= 0:
+        return False
+    comptime pages = 4096
+    var width = page * pages
+    for start in range(0, len(data), width):
+        var part = data[start : min(start + width, len(data))]
+        var p = part.unsafe_ptr()
+        if not _resident[pages](Int(p), len(part), page).or_else(False):
+            return False
+        if not populate:
+            continue
+        try:
+            # SAFETY: part is page-aligned and mapped through the call.
+            # POPULATE_READ needs only read permission and keeps no pointer.
+            madvise(
+                unsafe_ptr=p, len=UInt(len(part)), advice=Advice.POPULATE_READ
+            )
+        except:
+            # A kernel without POPULATE_READ can still map hot pages.
+            populate = False
+    return True

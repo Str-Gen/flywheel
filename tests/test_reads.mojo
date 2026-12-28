@@ -32,6 +32,27 @@ def check_residency(file: OpenFile) raises:
         assert_equal(resident(file.fd(), 1 << 20, file.size()).value(), True)
 
 
+def sparse_scan(path: String) raises:
+    # Both samples pass on a 4 KiB page system. A later hole must still
+    # prevent eager preparation of the whole mapping.
+    comptime size = (32 << 20) + 137
+    var block = List[Byte](length=1 << 20, fill=17)
+    with open(path, "w") as f:
+        f.write_all(block)
+        _ = f.seek(16 << 20)
+        f.write_all(block)
+        _ = f.seek(size - 1)
+        f.write("z")
+    var src = FileWindows(path)
+    var missing = not resident(src._fd(), 24 << 20).or_else(True)
+    guard case .some(first) = src.next_window() else:
+        raise Error("Missing first window")
+    assert_equal(first.bytes[0], Byte(17))
+    if missing:
+        assert_equal(len(first), 8 << 20)
+    assert_equal(src.view_at(size - 1, 1)[0], Byte(122))
+
+
 def quarantine(path: String) raises:
     with open(path, "w") as f:
         f.write("abc")
@@ -71,6 +92,7 @@ def main() raises:
     var tmp = TemporaryDirectory()
     try:
         partial_cache(String(t"{tmp.name}/sparse"))
+        sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
         declined_lookahead(String(t"{tmp.name}/declined"))
     finally:

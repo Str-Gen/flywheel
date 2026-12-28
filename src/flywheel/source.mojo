@@ -5,6 +5,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 from std.ffi import external_call, get_errno
 from std.math import align_up
 from std.memory import ArcPointer
+from std.runtime import parallelism_level
 from std.sys.info import CompilationTarget, num_physical_cores
 from std.time import perf_counter_ns
 
@@ -14,6 +15,7 @@ from ._posix import (
     MAX_READ_BYTES,
     Region,
     pread_all,
+    prepare_cached,
     resident,
 )
 from ._reads import OpenFile, Reads, RequestId
@@ -533,8 +535,8 @@ struct FileWindows(Movable):
         ).or_else(False)
 
     def _cached_scan(mut self) raises:
-        # A short cached scan rarely amortizes queue startup. On larger
-        # files overlap the first reads, then reuse a mapping on rescans.
+        # A cached mapping can serve the entire scan without copying
+        # through two staging slots. Bound its size even on a rescan.
         if (
             self._device
             or self._ahead
@@ -544,15 +546,10 @@ struct FileWindows(Movable):
         ):
             return
         if self._size > self._width:
-            if self._size > 32 * self._width:
-                return
-            if not self._end:
-                if self._size > 64 << 20 or not self._looks_cached():
-                    return
-            elif (
-                self._end != self._size
-                or self._size > 256 << 20
-                or not resident(self._fd(), 0).or_else(False)
+            if (
+                self._size > min(32 * self._width, 256 << 20)
+                or (self._end and self._end != self._size)
+                or not self._looks_cached()
             ):
                 return
         elif self._end:
@@ -563,7 +560,11 @@ struct FileWindows(Movable):
         if self._file.size() != self._size:
             raise Error("File size changed before scan")
         try:
-            self._replace_mapping(Region(self._fd(), self._size))
+            var region = Region(self._fd(), self._size)
+            if self._size > self._width and self._size >= 32 << 20:
+                if not _prepare_scan(self._fd(), region):
+                    return
+            self._replace_mapping(region^)
         except e:
             self._reason = String(e)
 
@@ -959,6 +960,33 @@ struct FileWindows(Movable):
         _ = self._reads^
         _ = self._device^
         _ = self._storage^
+
+
+def _prepare_scan(fd: Int32, mut region: Region) -> Bool:
+    """Prepare a large hot mapping before replacing the current slots."""
+    var page = Int(external_call["getpagesize", Int32]())
+    # Linux can hide cache state by reporting every page as resident.
+    # Query the first page beyond EOF without ever dereferencing it.
+    if page <= 0 or resident(fd, align_up(region.length, page)).or_else(True):
+        return False
+    comptime limit = 8
+    var workers = max(1, min(limit, parallelism_level()))
+    var ready = Array[Bool, limit](fill=False)
+    var results = Span(ready).unsafe_ptr()
+    var data = region.bytes()
+    var width = len(data) // page // workers * page
+
+    def prepare(i: Int) {imm}:
+        # SAFETY: disjoint ranges and one result per worker. The join
+        # keeps both the mapping and the result array live throughout.
+        var end = len(data) if i + 1 == workers else (i + 1) * width
+        # On a narrow CPU allocation leave the page faults to the reader.
+        results.unsafe_offset(i)[] = prepare_cached(
+            data[i * width : end], populate=workers >= 4
+        )
+
+    parallelize(prepare, workers, workers)
+    return all(Span(ready)[:workers])
 
 
 def _read_window(
