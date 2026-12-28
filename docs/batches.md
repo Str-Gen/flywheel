@@ -34,16 +34,26 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   integers. There is no payload reorder buffer.
 - `max_open` defaults to 64 cached files. On Linux the reader caps it
   at half the process soft descriptor limit, with a minimum of one.
+  File IDs map modulo this capacity. When the catalogue exceeds it,
+  batches of at least four explicit ranges sort an extra index per sample
+  by file and offset. Only the issue order changes.
   Allow room for the ring itself and other users of descriptors. An open
   failure raises with file identity. Eviction waits for pending uses.
-- `depth` defaults to 32, up to 1,024. It bounds pending requests and
+- `depth` defaults to 128, up to 1,024. It bounds pending requests and
   kernel pieces. The queue retains a reference to both file and host
   storage per outstanding request. Unaligned direct reads can add one
   128 KiB bounce block per queue slot plus alignment in io_uring 0.3.0.
   They can read extra blocks and copy bytes into the destination.
 - `method=.auto` starts with synchronous positioned reads. Require a path
   with `.pread`, `.uring` or `.direct`. Use FileWindows for `.mmap`.
-  Inspect `method()` and `stats()`. The counters include attempted reads,
+  On Linux, auto checks the first requested page with `mincore` every
+  32 batches, skipping small jobs. This reads no file contents. Cold large
+  requests favor direct I/O. Small cold reads usually use buffered io_uring.
+  Cached requests use pread except for large batches of loose files, where
+  the ring can overlap copies. The sample is advisory and mixed workloads
+  can defeat it. Setup failure or a failed direct open allows fallback to
+  pread. A failed completion can retry only after draining all loans.
+  Inspect `method()`, `fallback_reason()` and `stats()`. The counters include attempted reads,
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits.
 

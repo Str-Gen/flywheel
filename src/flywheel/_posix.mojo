@@ -94,3 +94,24 @@ def pread_all(
             return Int(ErrNo.EIO.value)
         done += n
     return 0
+
+
+def resident(fd: Int32, offset: Int) -> Optional[Bool]:
+    """Sample one requested page without faulting it in. Advisory only."""
+    comptime if CompilationTarget.is_linux():
+        var page = Int(external_call["getpagesize", Int32]())
+        if page <= 0:
+            return None
+        try:
+            var probe = Region(fd, page, offset - offset % page)
+            var state: Byte = 0
+            # mincore writes one byte per page in the supplied mapping.
+            var rc = external_call["mincore", Int32](
+                probe.address, page, Pointer(to=state)
+            )
+            _ = probe^
+            if not rc:
+                return Bool(state & 1)
+        except:
+            pass
+    return None

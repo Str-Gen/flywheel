@@ -1,10 +1,11 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
 from std.ffi import external_call
+from std.io import FileHandle, RawFileDescriptor
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
 
-from ._posix import MAX_READ_BYTES, Region, pread_all
+from ._posix import MAX_READ_BYTES, Region, pread_all, resident
 from ._reads import OpenFile, Reads
 from .method import ReadMethod
 from .source import _WindowOrigin
@@ -67,10 +68,22 @@ struct _Slot(Movable):
         self.used = 0
 
 
+union _Handle(Movable):
+    case plain(FileHandle)
+    case queued(OpenFile)
+
+    def fd(self) -> Int32:
+        match self:
+            case .plain(ref f):
+                return RawFileDescriptor(f)._raw()
+            case .queued(ref f):
+                return f.fd()
+
+
 @fieldwise_init
 struct _Entry(Movable):
     var file: Int
-    var handle: OpenFile
+    var handle: _Handle
     var size: Int
     var generation: UInt64
 
@@ -95,12 +108,15 @@ struct _Engine(Movable):
     var max_open: Int
     var depth: Int
     var files: List[Optional[_Entry]]
-    var indices: Dict[Int, Int]
-    var victim: Int
     var generation: UInt64
     var queue: Optional[Reads]
     var stats: BatchStats
     var poisoned: Bool
+    var automatic: Bool
+    var probe_in: Int
+    var fallback: Optional[String]
+    var retry: Bool
+    var order: List[Int]
 
     def __init__(
         out self,
@@ -131,13 +147,19 @@ struct _Engine(Movable):
             ):
                 self.max_open = min(max_open, max(1, Int(limits[0] // 2)))
         self.depth = depth
-        self.files = []
-        self.indices = {}
-        self.victim = 0
+        self.max_open = min(self.max_open, len(self.paths))
+        self.files = List[Optional[_Entry]](
+            length=self.max_open, fill_with=lambda i: Optional[_Entry]()
+        )
         self.generation = 1
         self.queue = None
         self.stats = BatchStats(0, 0, 0, 0)
         self.poisoned = False
+        self.automatic = method == .auto and CompilationTarget.is_linux()
+        self.probe_in = 0
+        self.fallback = None
+        self.order = []
+        self.retry = False
         match method:
             case .auto:
                 self.method = .pread
@@ -169,35 +191,142 @@ struct _Engine(Movable):
                 raise e^
         self.generation += 1
         if case .some(var failure) = error^:
+            self.retry = True
             raise failure^
 
     def _open(mut self, file: Int) raises -> Int:
-        if case .some(i) = self.indices.get(file):
-            return i
-        var index = len(self.files)
-        if index == self.max_open:
-            index = self.victim
-            if case .some(ref old) = self.files[index]:
-                var key = old.file
-                if old.generation == self.generation:
-                    self.drain()
-                _ = self.indices.pop(key)
-                self.files[index] = None
-        var handle = OpenFile(self.paths[file], direct=self.method == .direct)
-        var size = handle.size()
-        self.stats.opens += 1
-        var entry = _Entry(file, handle^, size, 0)
-        if index == len(self.files):
-            self.files.append(entry^)
+        var index = file % self.max_open
+        if case .some(ref old) = self.files[index]:
+            if old.file == file:
+                return index
+            if old.generation == self.generation:
+                self.drain()
+            self.files[index] = None
+        var handle: _Handle
+        var size: Int
+        if self.method == .pread:
+            var plain = open(self.paths[file], "r")
+            size = Int(plain.seek(0, 2))
+            handle = .plain(plain^)
         else:
-            self.files[index] = entry^
-            self.victim = (index + 1) % self.max_open
-        self.indices[file] = index
+            var queued = OpenFile(
+                self.paths[file], direct=self.method == .direct
+            )
+            size = queued.size()
+            handle = .queued(queued^)
+        self.stats.opens += 1
+        self.files[index] = _Entry(file, handle^, size, 0)
         return index
 
+    def _switch(mut self, method: ReadMethod) raises:
+        # Only between batches or after a complete drain. A direct handle
+        # must never reach the ordinary pread path.
+        if self.method == method:
+            return
+        for i in range(len(self.files)):
+            self.files[i] = None
+        self.queue = None
+        self.method = .pread
+        if method != .pread:
+            self.queue = Reads(direct=method == .direct, depth=self.depth)
+            self.method = method
+
+    def _choose(mut self, requests: ImmSpan[Sample, _]) raises:
+        if not len(requests):
+            return
+        if self.probe_in:
+            self.probe_in -= 1
+            return
+        var first = requests[0]
+        if first.file < 0 or first.file >= len(self.paths):
+            return
+        var index = self._open(first.file)
+        guard case .some(ref entry) = self.files[index] else:
+            return
+        var n = first.count.or_else(entry.size)
+        if first.offset < 0 or first.offset >= entry.size or n <= 0:
+            return
+        self.probe_in = 31
+        if len(requests) < 4 and n < 65536:
+            return
+        guard case .some(hot) = resident(entry.handle.fd(), first.offset) else:
+            return
+        var choice = ReadMethod.pread
+        if not hot:
+            # Small unaligned samples amplify direct reads. Buffered ring
+            # requests also share pages when neighbouring records overlap.
+            choice = .direct if n > 4096 else .uring
+            if n == 4096 and len(requests) > 1:
+                var second = requests[1]
+                if (
+                    second.count.or_else(0) == n
+                    and second.file == first.file
+                    and second.offset >= 0
+                    and abs(second.offset - first.offset) > 2 * n
+                ):
+                    choice = .direct
+        elif (
+            not first.count
+            and n >= 16384
+            and len(requests) >= 8
+            and len(self.paths) > self.max_open
+        ):
+            choice = .uring
+        self._switch(choice)
+
+    def _fallback(mut self, reason: Error) raises:
+        self._switch(.pread)
+        self.automatic = False
+        self.fallback = String(reason)
+        self.retry = False
+
+    def finish(mut self, mut slot: _Slot) raises:
+        try:
+            self.drain()
+        except e:
+            if not self.automatic or self.poisoned or not self.retry:
+                raise e^
+            self._fallback(e)
+            # An individual completion may have written a partial range.
+            # Replay the exact plan only after all loans have returned.
+            var again = [
+                Sample(s.file, s.offset, s.count) for s in slot.samples
+            ]
+            slot.samples.clear()
+            slot.used = 0
+            self._issue(slot, again)
+
+    def _group(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) -> Bool:
+        # Exact sizes give final destinations before any opens. Group
+        # interleaved shards when they compete for the same cache entries.
+        if len(requests) < 4 or len(self.paths) <= self.max_open:
+            return False
+        self.order.clear()
+        var used = 0
+        for i in range(len(requests)):
+            var r = requests[i]
+            guard case .some(n) = r.count else:
+                return False
+            if n < 0 or n > self.capacity - used:
+                return False
+            used += n
+            self.order.append(i)
+        sort(
+            Span(self.order),
+            lambda i, j: (requests[i].file, requests[i].offset)
+            < (requests[j].file, requests[j].offset),
+        )
+        for r in requests:
+            var count = r.count.or_else(0)
+            slot.samples.append(SampleInfo(r.file, r.offset, slot.used, count))
+            slot.used += count
+        return True
+
     def _issue(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
-        var i = 0
-        while i < len(requests):
+        var grouped = self._group(slot, requests)
+        var at = 0
+        while at < len(requests):
+            var i = self.order[at] if grouped else at
             var request = requests[i]
             var file = request.file
             if file < 0 or file >= len(self.paths):
@@ -206,19 +335,22 @@ struct _Engine(Movable):
             try:
                 index = self._open(file)
             except e:
+                self.retry = self.method == .direct
                 raise Error(
                     t"sample {i}, file {file} ({self.paths[file]}): {e}"
                 )
             guard case .some(ref entry) = self.files[index] else:
                 raise Error("Missing file cache entry")
-            var start = slot.used
+            var start = slot.samples[i].start if grouped else slot.used
+            var n = 0
             var offset = request.offset
             # Merge only exact neighbours in both source and output.
-            while i < len(requests):
+            while at < len(requests):
+                i = self.order[at] if grouped else at
                 var part = requests[i]
-                if part.file != file or part.offset != offset + (
-                    slot.used - start
-                ):
+                if part.file != file or part.offset != offset + n:
+                    break
+                if grouped and slot.samples[i].start != start + n:
                     break
                 var count = part.count.or_else(entry.size)
                 if (
@@ -231,25 +363,28 @@ struct _Engine(Movable):
                         t"sample {i}, file {file}: offset {part.offset}, count"
                         t" {count}, size {entry.size}"
                     )
-                if count > self.capacity - slot.used:
-                    raise Error(
-                        t"sample {i}, file {file} needs {count} bytes after"
-                        t" {slot.used}, max_bytes={self.capacity}"
+                if not grouped:
+                    if count > self.capacity - slot.used:
+                        raise Error(
+                            t"sample {i}, file {file} needs {count} bytes after"
+                            t" {slot.used}, max_bytes={self.capacity}"
+                        )
+                    slot.samples.append(
+                        SampleInfo(file, part.offset, slot.used, count)
                     )
-                slot.samples.append(
-                    SampleInfo(file, part.offset, slot.used, count)
-                )
-                slot.used += count
-                i += 1
-            var n = slot.used - start
+                    slot.used += count
+                n += count
+                at += 1
             if not n:
                 continue
             self.stats.reads += 1
             self.stats.bytes += n
             if case .some(ref queue) = self.queue:
                 entry.generation = self.generation
+                guard case .queued(ref handle) = entry.handle else:
+                    raise Error("Expected a queue-owned file")
                 _ = queue.start(
-                    entry.handle,
+                    handle,
                     offset,
                     slot.storage,
                     start,
@@ -260,11 +395,11 @@ struct _Engine(Movable):
                 self.stats.peak_pending = max(
                     self.stats.peak_pending, queue.pending()
                 )
-                if queue.pending() >= self.depth and i < len(requests):
+                if queue.pending() >= self.depth and at < len(requests):
                     queue.submit()
                     self.drain()
             else:
-                var dst = slot.storage[].bytes()[start : slot.used]
+                var dst = slot.storage[].bytes()[start : start + n]
                 var rc = pread_all(entry.handle.fd(), dst, offset, n)
                 if rc:
                     raise Error(
@@ -283,12 +418,24 @@ struct _Engine(Movable):
             )
         slot.samples.clear()
         slot.used = 0
+        self.retry = False
+        if self.automatic:
+            try:
+                self._choose(requests)
+            except e:
+                self._fallback(e)
         try:
             self._issue(slot, requests)
         except e:
-            if not self.poisoned:
-                self.drain()
-            raise e^
+            if self.poisoned:
+                raise e^
+            self.drain()
+            if not self.automatic or not self.retry:
+                raise e^
+            self._fallback(e)
+            slot.samples.clear()
+            slot.used = 0
+            self._issue(slot, requests)
 
 
 struct BatchReader(Movable):
@@ -311,7 +458,7 @@ struct BatchReader(Movable):
         max_bytes: Int = 8 << 20,
         max_samples: Int = 4096,
         max_open: Int = 64,
-        depth: Int = 32,
+        depth: Int = 128,
     ) raises:
         """Move in the path table. Open files and allocate staging on demand."""
         self._io = _Engine(
@@ -324,6 +471,10 @@ struct BatchReader(Movable):
     def method(self) -> ReadMethod:
         """Return the active method."""
         return self._io.method
+
+    def fallback_reason(self) -> Optional[String]:
+        """Report a failed automatic selection, if any."""
+        return self._io.fallback.copy()
 
     def stats(self) -> BatchStats:
         """Return the cumulative counters without resetting them."""
@@ -383,8 +534,10 @@ struct BatchReader(Movable):
         """Wait for the submitted batch. Never publish an incomplete result."""
         if not self._pending:
             raise Error("Call submit() first")
-        self.cancel()
-        self._current = 1 if self._current == 0 else 0
+        self._pending = False
+        var index = 1 if self._current == 0 else 0
+        self._io.finish(self._slots[index])
+        self._current = index
         return self.current()
 
     def read(

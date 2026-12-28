@@ -219,7 +219,7 @@ def measure(
     if not saved:
         if control:
             saved = BatchReader([])
-        elif mode == "auto" and depth == 32:
+        elif mode == "auto" and depth == 128:
             saved = BatchReader(data.paths.copy())
         else:
             saved = BatchReader(data.paths.copy(), method=method, depth=depth)
@@ -329,7 +329,7 @@ def main() raises:
     var reps = Int(args[6])
     var order = String(args[7]) if len(args) > 7 else "seq"
     var temp = String(args[8]) if len(args) > 8 else "warm"
-    var depth = Int(args[9]) if len(args) > 9 else 32
+    var depth = Int(args[9]) if len(args) > 9 else 128
     if (
         n < 4
         or n > 65536
@@ -379,7 +379,7 @@ def main() raises:
         var modes: List[String] = ["auto", "pread", "uring", "sync"]
         if len(data.paths) == 1:
             modes.append("raw")
-        if layout != "robot":
+        if layout != "robot" and n <= 1024:
             modes.append("mapped")
             if order == "seq" or n <= 1024 or len(data.paths) > 1:
                 modes.append("windows")
@@ -393,7 +393,9 @@ def main() raises:
         )
         for trial in range(reps):
             for i in range(len(modes)):
-                var index = (i + trial) % len(modes)
+                var index = (i + trial // 2) % len(modes)
+                if trial % 2:
+                    index = len(modes) - index - 1
                 measure(
                     data,
                     saved[index],

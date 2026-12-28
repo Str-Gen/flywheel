@@ -55,6 +55,17 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
         _ = reader.finish()
     with assert_raises():
         _ = reader.current()
+    # Two files compete for a single cache index. Grouping by file should
+    # keep both reads of each file together without changing output order.
+    var clash = [
+        Sample(1, 7, 3),
+        Sample(4, 1, 6),
+        Sample(1, 0, 7),
+        Sample(4, 1, 0),
+    ]
+    check(reader.read(clash), clash)
+    assert_equal(reader.stats().opens, 2)
+    var before = reader.stats().reads
     var empty = List[Sample]()
     check(reader.read(empty), empty)
     var mixed = [
@@ -67,7 +78,7 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
         Sample(2, size(2), 0),
     ]
     check(reader.read(mixed), mixed)
-    assert_equal(reader.stats().reads, 4)
+    assert_equal(reader.stats().reads - before, 4)
     var keep = List(reader.current()[3])
     for turn in range(32):
         var requests = List[Sample]()
