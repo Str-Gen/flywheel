@@ -40,6 +40,15 @@ page resident. Keep the file stable. Truncating a live mapping can fault
 the process. Require `.pread` or `.uring` for fixed staging boundaries.
 Attach a device before scanning to select its transfer policy up front.
 
+On Linux, attaching a discrete GPU before the first read can switch a
+multi-window file from buffered io_uring to parallel `pread`. With windows
+of at least 4 MiB and no lookahead, Flywheel checks up to 256 pages at
+the start and another 256 near the middle. If both are cached, the default
+can use half the available physical cores, rounded down, when that gives
+at least three workers. The limit is six. This also applies when the
+ring is unavailable. Use `method=.pread, readers=1` to stay single-threaded.
+Check `src.method()` and `src.readers()` after attaching.
+
 ## Windows and lookahead
 
 A staged source reads fixed windows into two reusable page-aligned slots,
@@ -106,8 +115,8 @@ Seeking to another window discards unused lookahead. `stream` calls
 `prepare_next()` for you.
 
 `FileWindows(path, readers=4)` splits large `pread` windows between workers,
-including when `auto` falls back to `pread`. The default is 1 and the limit
-is 256, with at least 512 KiB per parallel task. Mappings, ring requests and
+including when `auto` falls back to `pread`. The CPU default is 1 and the
+limit is 256, with at least 512 KiB per parallel task. Mappings, ring requests and
 `read_into` are unaffected. Start with one reader on a shared filesystem.
 
 ## Reading into your own buffer

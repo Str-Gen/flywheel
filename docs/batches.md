@@ -208,12 +208,13 @@ optional tail in bytes. Use a GPU build for the second command.
 The benchmark checks the CPU or GPU checksum against a sum accumulated
 while writing. Each trial includes a new reader on warm data, three
 rescans and a new reader after requesting eviction. It interleaves
-methods including pread with one, four and eight requested workers.
+methods including pread with one, four, six and eight requested workers.
 Setup includes opening and device attachment. Elapsed time covers
 consumption through the final result. Include setup once for a short job.
-The last columns give useful GB/s, Linux storage bytes and process CPU
-microseconds. For a one-window file, repeat runs can reuse the same
-staging bytes without issuing another read.
+The last columns give useful GB/s, Linux storage bytes, process CPU
+microseconds and the active pread worker limit. One-window repeats can
+reuse the staged bytes. For a small pinned file, this includes the
+device upload.
 
 ## Device delivery
 

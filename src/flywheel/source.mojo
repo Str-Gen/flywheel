@@ -3,7 +3,7 @@
 from std.math import align_up
 from std.ffi import external_call, get_errno
 from std.memory import ArcPointer
-from std.sys.info import CompilationTarget
+from std.sys.info import CompilationTarget, num_physical_cores
 from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 from max.algorithm import parallelize
 from ._binding import Binding, CAN_BIND
@@ -30,6 +30,7 @@ comptime _F_GETFL = Int32(3)
 comptime _F_SETFL = Int32(4)
 # Give each parallel reader at least this much.
 comptime _READER_BYTES = 512 << 10
+comptime _MAX_READERS = 256
 
 
 trait DeviceConsumer:
@@ -154,12 +155,13 @@ struct FileWindows(Movable):
             method: Use .auto for fallback or require a specific read method.
             window_bytes: Staged body size in bytes, 8 MiB by default.
             lookahead: Extra bytes after each body for parsing across windows.
-            readers: Parallel workers for large pread windows, from 1 to 256.
+            readers: Worker limit for large pread windows, from 1 to 256.
+                Auto may increase the default when attaching a device.
         """
         if "\x00" in path:
             raise Error("File path contains a NUL byte")
-        if readers < 1 or readers > 256:
-            raise Error(t"readers must be 1..256, got {readers}")
+        if readers < 1 or readers > _MAX_READERS:
+            raise Error(t"readers must be 1..{_MAX_READERS}, got {readers}")
         if window_bytes < 1 or window_bytes > MAX_READ_BYTES:
             raise Error(
                 t"window_bytes must be 1..{MAX_READ_BYTES}, got {window_bytes}"
@@ -249,6 +251,10 @@ struct FileWindows(Movable):
     def method(self) -> ReadMethod:
         """The read method in use. Never auto."""
         return self._method
+
+    def readers(self) -> Int:
+        """Current worker limit for pread windows, zero for other methods."""
+        return self._readers if self._method == .pread else 0
 
     def fallback_reason(self) -> Optional[String]:
         """Report a failed automatic selection, if any."""
@@ -646,6 +652,26 @@ struct FileWindows(Movable):
         if self._fallback and not self._end and ctx.device().is_host_unified():
             # A mapping avoids readback into the same physical memory pool.
             self.use_mapping()
+        comptime if CompilationTarget.is_linux():
+            if (
+                self._fallback
+                and not self._end
+                and not self._ahead
+                and (self._method == .uring or self._method == .pread)
+                and self._size > self._width >= 4 << 20
+                and self._readers == 1
+                and resident(self._fd(), 0, self._size).or_else(False)
+                and resident(self._fd(), self._size // 2, self._size).or_else(
+                    False
+                )
+            ):
+                # Prepare a cached window in parallel while the previous
+                # upload runs. Leave cores for the consumer.
+                var workers = min(6, num_physical_cores() // 2)
+                if workers >= 3:
+                    self._reads = None
+                    self._method = .pread
+                    self._readers = workers
         self._ensure_staging()
         var n = 0 if self._method == .mmap else self._storage[].length
         if self._method == .mmap and self._size and _can_map(ctx):
@@ -812,8 +838,8 @@ def _read_window(
     var tasks = min(readers, count // _READER_BYTES)
     if tasks <= 1:
         return pread_all(fd, dst, start, count)
-    var errors = List[Int](length=tasks, fill=0)
-    var results = errors.unsafe_ptr()
+    var errors = Array[Int, _MAX_READERS](fill=0)
+    var results = Span(errors).unsafe_ptr()
 
     def read_part(i: Int) {imm}:
         # SAFETY: disjoint subranges of the selected slot. Join every
@@ -825,7 +851,7 @@ def _read_window(
         )
 
     parallelize(read_part, tasks, tasks)
-    for result in errors:
+    for result in Span(errors)[:tasks]:
         if result:
             return result
     return 0

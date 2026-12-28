@@ -340,7 +340,8 @@ but a program runs without kernel support unless you ask for `uring` or
 
 - On Linux, `FileWindows` in `auto` mode can map a CPU scan, use direct
   I/O for cold aligned windows or overlap buffered reads with io_uring.
-  It can use `pread` without ring support. A GPU that shares memory with
+  It can use `pread` without ring support or to prepare large cached
+  windows in parallel for a GPU. A GPU that shares memory with
   the CPU can use a mapping when attached before the first read.
   [How the choice works](docs/file-windows.md#automatic-selection)
 - `BatchReader` starts with positioned reads and can change methods between
@@ -477,6 +478,7 @@ The callback receives `(ctx, samples, data)`. Its arguments are
 | `seek(pos)` | Set where `next_window` continues |
 | `tell()` | Get the offset of the next sequential read |
 | `size()`, `window_bytes()`, `method()` | File size, configured window size, read method in use |
+| `readers()` | Current worker limit for `pread` windows, zero with other methods |
 | `fallback_reason()` | Inspect an automatic selection failure, if any |
 | `limit()` | Where the selected window ends |
 | `select(pos, minimum=1)` | Load the window containing `pos`, with at least `minimum` bytes from there |

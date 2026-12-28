@@ -38,6 +38,7 @@ def host(path: String, mode: ReadMethod) raises:
         path, method=mode, window_bytes=_WIDTH, lookahead=91, readers=3
     )
     assert_equal(src.size(), _SIZE)
+    assert_equal(src.readers(), 3 if src.method() == .pread else 0)
     assert_true(src.transfer_kind() == .host)
     assert_equal(String(src.transfer_kind()), "host")
     var i = 0
@@ -261,6 +262,34 @@ def cached_stream(path: String) raises:
     assert_true(not src._device.value().cache)
     src.for_each(ctx, collect)
     check(Span(bytes), 0)
+
+    # A cached scan with more than one large window may use parallel
+    # pread. The exact choice depends on affinity and residency.
+    for method in [ReadMethod.auto, ReadMethod.pread]:
+        var multi = FileWindows(path, method=method, window_bytes=4 << 20)
+        multi.attach(ctx)
+        if method == .pread:
+            assert_equal(multi.readers(), 1)
+        elif multi.method() == .pread:
+            assert_true(1 <= multi.readers() <= 6)
+        else:
+            assert_equal(multi.readers(), 0)
+        var pos = 0
+
+        def part(
+            ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ) raises {mut bytes, mut pos}:
+            assert_equal(offset, pos)
+            assert_true(len(data) <= _SIZE - pos)
+            ctx.enqueue_copy(bytes.unsafe_ptr().unsafe_offset(pos), data)
+            pos += len(data)
+
+        for _ in range(2):
+            pos = 0
+            bytes = List[Byte](length=_SIZE, fill=0)
+            multi.for_each(ctx, part)
+            assert_equal(pos, _SIZE)
+            check(Span(bytes), 0)
 
 
 def early_drop(path: String, mode: ReadMethod) raises:

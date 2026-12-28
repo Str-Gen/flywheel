@@ -86,6 +86,7 @@ def measure[
             Float64(src.size()) / Float64(elapsed),
             after - before,
             cpu_us,
+            src.readers(),
             sep=",",
         )
         before = after
@@ -138,6 +139,7 @@ def run[
             (ReadMethod.mmap, Int(1)),
             (ReadMethod.pread, Int(1)),
             (ReadMethod.pread, Int(4)),
+            (ReadMethod.pread, Int(6)),
             (ReadMethod.pread, Int(8)),
         ]
         var required: List[ReadMethod] = [.uring, .direct]
@@ -149,7 +151,7 @@ def run[
                 continue
             modes.append((method, Int(1)))
         print(
-            "backend,bytes,width,trial,requested,readers,actual,transfer,cache,run,setup_ns,elapsed_ns,GBps,read_bytes,cpu_us"
+            "backend,bytes,width,trial,requested,readers,actual,transfer,cache,run,setup_ns,elapsed_ns,GBps,read_bytes,cpu_us,active_readers"
         )
         for trial in range(reps):
             for i in range(len(modes)):
