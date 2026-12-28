@@ -85,8 +85,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   sample alone can be misleading. Auto estimates the contiguous prefix
   up to one direct piece and considers the file's alignment. A sampler
   sending one range per call gets buffered readahead for consecutive
-  ranges shorter than 256 KiB. Cold whole files up to 4 KiB and cold batches after
-  ring fallback use pread with `POSIX_FADV_WILLNEED`. This asks Linux to
+  ranges shorter than 256 KiB. Cold whole files up to 4 KiB and scattered
+  cold batches after ring fallback use pread with `POSIX_FADV_WILLNEED`.
+  After fallback, the reader checks up to two returns to the first shard.
+  Nearby forward steps (each within twice the initial range length) leave
+  readahead to the kernel for sequential or interleaved scans. An explicit
+  hint asks Linux to
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint
   is harmless. `stats().hints` counts accepted hints. It cannot say how

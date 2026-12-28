@@ -634,11 +634,38 @@ struct _Engine(Movable):
             if self.cached.observe(slot.used, ns):
                 self.probe_in = 0
 
-    def _group(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) -> Bool:
+    def _needs_hints(self, requests: ImmSpan[Sample, _]) -> Bool:
+        if not self.advise or self.depth < 2 or len(requests) < 2:
+            return False
+        if not self.fallback:
+            return True
+        # Without a ring, let the kernel grow its own readahead window
+        # for a scan. Check up to two returns to the first file. A single
+        # close pair can occur by chance in a shuffle.
+        var first = requests[0]
+        guard case .some(n) = first.count else:
+            return True
+        if not 0 < n <= self.capacity or first.offset < 0:
+            return False
+        var previous = first.offset
+        var nearby = False
+        for r in requests[1 : min(self.depth, len(requests))]:
+            if r.file == first.file:
+                if r.offset < previous or r.offset - previous > 2 * n:
+                    return True
+                if nearby:
+                    return False
+                nearby = True
+                previous = r.offset
+        return not nearby
+
+    def _group(
+        mut self, mut slot: _Slot, requests: ImmSpan[Sample, _], hints: Bool
+    ) -> Bool:
         # Exact sizes give final destinations before any opens. Order
         # read-ahead hints and group shards competing for file slots.
         if len(requests) < 4 or (
-            len(self.paths) <= self.max_open and not self.advise
+            len(self.paths) <= self.max_open and not hints
         ):
             return False
         self.order.clear()
@@ -707,10 +734,11 @@ struct _Engine(Movable):
         return limit
 
     def _issue(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
-        var grouped = self._group(slot, requests)
+        var hints = self._needs_hints(requests)
+        var grouped = self._group(slot, requests, hints)
         var at = 0
         var checked = -1
-        var advised = 0 if self.advise else len(requests)
+        var advised = 0 if hints else len(requests)
         while at < len(requests):
             comptime if CompilationTarget.is_linux():
                 if at >= advised:

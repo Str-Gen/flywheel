@@ -229,6 +229,35 @@ def fallback(paths: List[String]) raises:
         check(reader.read(group), group)
     assert_equal(reader.stats().peak_pending, 0)
 
+    # Repeated access to a nearby part of each shard lets normal kernel
+    # readahead build up. A dispersed group still benefits from hints.
+    var scans = BatchReader(paths.copy(), depth=8)
+    scans._io._fallback(Error("ring denied"))
+    scans._io.probe_in = 8
+    var stream = [
+        Sample(1, 0, 512),
+        Sample(2, 0, 512),
+        Sample(1, 512, 512),
+        Sample(2, 512, 512),
+        Sample(1, 1280, 512),
+    ]
+    for pos in [448, 512, 1024]:
+        stream[2].offset = pos
+        assert_true(not scans._io._needs_hints(stream))
+        check(scans.read(stream), stream)
+    assert_equal(scans.stats().hints, 0)
+    stream[4].offset = 7168
+    assert_true(scans._io._needs_hints(stream))
+    stream[2].offset = 4096
+    assert_true(scans._io._needs_hints(stream))
+    check(scans.read(stream), stream)
+    stream[0].offset = 6144
+    assert_true(scans._io._needs_hints(stream))
+    check(scans.read(stream), stream)
+    stream[0].offset = Int.min
+    with assert_raises(contains="sample 0"):
+        _ = scans.read(stream)
+
 
 def scattered(paths: List[String], mode: ReadMethod) raises:
     # Sort hints in file order. Even a partially merged group must write
