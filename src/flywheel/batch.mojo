@@ -163,8 +163,8 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var borrowed_bytes: Int
     var hint_bytes: Int
 
-    def _record_hint(mut self, count: Int):
-        self.hints += 1
+    def _record_hint(mut self, count: Int, *, calls: Int = 1):
+        self.hints += calls
         self.hint_bytes += count
 
 
@@ -291,6 +291,7 @@ struct _Scatter(Movable):
     comptime BLOCK = 128 * Self.PAGE
     comptime PER_GROUP = 8
     var size: Int
+    var subpage: Bool
     var areas: List[_Area]
     var groups: Int
     var seen: Int
@@ -298,8 +299,9 @@ struct _Scatter(Movable):
     var demand: Int
     var hinted: Int
 
-    def __init__(out self, size: Int):
+    def __init__(out self, size: Int, *, subpage: Bool = False):
         self.size = size
+        self.subpage = subpage
         self.areas = List[_Area](
             length=ceildiv(size, Self.BLOCK),
             fill=_Area(Array[UInt64, 2](fill=0), False),
@@ -309,6 +311,22 @@ struct _Scatter(Movable):
         self.near = 0
         self.demand = 0
         self.hinted = 0
+
+    @staticmethod
+    def dispersed(requests: ImmSpan[Sample, _], size: Int) -> Bool:
+        """Check that the short records are widely scattered."""
+        # A regular stride or a small working set often benefits more
+        # from kernel readahead. Check only the first sixteen gaps.
+        var jumps = 0
+        var previous = 0
+        for i in range(min(17, len(requests))):
+            var start = requests[i].offset
+            if not 0 <= start < size:
+                return False
+            if i and abs(start - previous) >= size // 4:
+                jumps += 1
+            previous = start
+        return jumps >= 4
 
     def _budget(mut self, samples: ImmSpan[SampleInfo, _]) -> Tuple[Int, Int]:
         """Return the byte allowance and required start pages per area."""
@@ -349,10 +367,14 @@ struct _Scatter(Movable):
         # Wait for substantial coverage by bytes or by distinct pages.
         # Several short records can share each page.
         var limit = Self.PER_GROUP * Self.BLOCK
-        if self.seen * 3 >= pages or (
-            self.seen * 4 >= pages
-            and self.demand <= self.seen * (Self.PAGE // 4)
-        ):
+        var short = self.demand <= self.seen * (Self.PAGE // 4)
+        if self.subpage:
+            # With finer direct alignment, exact requests alone often
+            # bring in most pages. Avoid amplifying a partial shuffle.
+            if short and self.seen * 4 >= pages * 3:
+                return limit, 2
+            return 0, 0
+        if self.seen * 3 >= pages or (short and self.seen * 4 >= pages):
             return limit, 2
         if self.demand * 8 <= self.size:
             # A shuffle confined to a narrow part of the shard can be
@@ -410,14 +432,25 @@ struct _Scatter(Movable):
         if not jobs:
             return False
         var size = self.size
-        var accepted = Array[Bool, Self.PER_GROUP](fill=False)
+        # A successful WILLNEED can cover only the first 128 KiB.
+        # Split the late hints for short records on these filesystems.
+        var step = 128 << 10 if self.subpage else Self.BLOCK
+        var accepted = Array[Tuple[Int, Int], Self.PER_GROUP](fill=(0, 0))
         var results = Span(accepted)
 
         def warm(i: Int) {imm}:
             var start = selected[i] * Self.BLOCK
+            var end = min(start + Self.BLOCK, size)
+            var calls = 0
+            var total = 0
+            for pos in range(start, end, step):
+                var count = min(step, end - pos)
+                if _hint(fd, pos, count):
+                    total += count
+                    calls += 1
             # Each worker writes a distinct result. Only the caller uses
             # the queue and updates the history and counters after the join.
-            results[i] = _hint(fd, start, min(Self.BLOCK, size - start))
+            results[i] = (total, calls)
 
         if jobs >= 2 and parallelism_level() >= 2:
             parallelize(warm, jobs, 2)
@@ -426,13 +459,12 @@ struct _Scatter(Movable):
                 warm(i)
         var before = self.hinted
         for i in range(jobs):
-            var index = selected[i]
-            if not accepted[i]:
-                self.areas[index].hinted = False
+            var count, calls = accepted[i]
+            if not calls:
+                self.areas[selected[i]].hinted = False
                 continue
-            var count = min(Self.BLOCK, size - index * Self.BLOCK)
             self.hinted += count
-            stats._record_hint(count)
+            stats._record_hint(count, calls=calls)
         return self.hinted > before
 
 
@@ -1048,18 +1080,25 @@ struct _Engine(Movable):
             and choice == .uring
             and compact
             and separate
-            and self.alignment == _Scatter.PAGE
             and not self.scatter
             and self.depth >= 16
             and len(requests) >= 32
             and 256 <= n <= 3 * _Scatter.PAGE
             and self.capacity >= _Scatter.BLOCK
             and 4 << 20 <= size <= 256 << 20
+            and (
+                self.alignment == _Scatter.PAGE
+                or (
+                    0 < self.alignment < _Scatter.PAGE
+                    and n <= 1024
+                    and _Scatter.dispersed(requests, size)
+                )
+            )
             and external_call["getpagesize", Int32]() == _Scatter.PAGE
         ):
-            self.scatter = _Scatter(size)
-            # Start with exact hints to limit kernel readahead around
-            # dispersed sub-page records.
+            self.scatter = _Scatter(
+                size, subpage=self.alignment < _Scatter.PAGE
+            )
             self.advise = self.advise or n < _Scatter.PAGE
 
     def _fallback(mut self, reason: Error) raises:
@@ -1368,8 +1407,10 @@ struct _Engine(Movable):
                         # interior. Give the ring time to fill those holes.
                         var left = history.size - history.hinted
                         self.probe_in = 2 if left <= _Scatter.BLOCK else 31
-                    if history.groups == groups:
-                        # Repeated pages no longer need per-record hints.
+                    if history.groups == groups or (
+                        history.subpage and history.hinted
+                    ):
+                        # Repeated or already warmed pages need no hints.
                         self.advise = False
         if self.method == .direct or self.advise:
             if case .some(ref history) = self.reuse:

@@ -3,6 +3,7 @@
 from std.sys import argv
 from std.sys.info import CompilationTarget
 from std.ffi import external_call
+from std.math import ceildiv
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
@@ -425,8 +426,16 @@ def cold_shuffle(path: String) raises:
     comptime page = _Scatter.PAGE
     comptime size = 17 * 64 * page - 37
     write(path, 0, size)
+    var starts = [Sample(0, i * page, 512) for i in range(32)]
+    assert_true(not _Scatter.dispersed(starts, size))
+    for i in [3, 10]:
+        starts[i].offset += size // 2
+    assert_true(_Scatter.dispersed(starts, size))
+    starts[12].offset = Int.min
+    assert_true(not _Scatter.dispersed(starts, size))
     for blocks in [1, _Scatter.PER_GROUP]:
         check_shuffle(path, size, blocks * _Scatter.BLOCK)
+        check_shuffle(path, size, blocks * _Scatter.BLOCK, subpage=True)
     localized_shuffle(path, size)
 
 
@@ -470,12 +479,15 @@ def localized_shuffle(path: String, size: Int) raises:
     assert_equal(reader.stats().hints, hints)
 
 
-def check_shuffle(path: String, size: Int, capacity: Int) raises:
+def check_shuffle(
+    path: String, size: Int, capacity: Int, *, subpage: Bool = False
+) raises:
     comptime page = _Scatter.PAGE
+    var width = 1024 if subpage else page
     var reader = BatchReader([path.copy()], method=.uring, max_bytes=capacity)
     # A refused group must release each selected area for a later retry.
     # Include the partial block at the end of the file.
-    var denied = _Scatter(size)
+    var denied = _Scatter(size, subpage=subpage)
     var last = len(denied.areas) - 1
     var ids = [last - i for i in range(_Scatter.PER_GROUP)]
     for i in ids:
@@ -486,25 +498,26 @@ def check_shuffle(path: String, size: Int, capacity: Int) raises:
         assert_true(not denied.areas[i].hinted)
     assert_equal(stats.hint_bytes, 0)
     assert_equal(stats.hints, 0)
-    reader._io.scatter = _Scatter(size)
+    reader._io.scatter = _Scatter(size, subpage=subpage)
     for group in range(17):
         var sparse = [
-            Sample(0, (group * 32 + j) * 2 * page, page) for j in range(32)
+            Sample(0, (group * 32 + j) * 2 * page, width) for j in range(32)
         ]
         check(reader.read(sparse), sparse)
     assert_equal(reader.stats().hint_bytes, 0)
-    reader._io.scatter = _Scatter(size)
+    reader._io.scatter = _Scatter(size, subpage=subpage)
     for group in range(17):
         # Permute adjacent pairs, including the final short page.
         var requests: List[Sample] = [Sample(0, size, 0)]
         for i in range(group * 64, (group + 1) * 64):
             var start = (i // 2 * 107 % 544 * 2 + i % 2) * page
-            requests.append(Sample(0, start, min(page, size - start)))
+            requests.append(Sample(0, start, min(width, size - start)))
         var before = reader.stats().hint_bytes
         check(reader.read(requests), requests)
         var after = reader.stats().hint_bytes
         assert_true(after - before <= capacity)
-        if group < 8:
+        # Sub-page histories need starts on three quarters of the pages.
+        if group < (12 if subpage else 8):
             assert_equal(after, 0)
         reader.submit(requests)
         reader.cancel()
@@ -513,7 +526,7 @@ def check_shuffle(path: String, size: Int, capacity: Int) raises:
         if group == 8:
             # A dense prefix alone must not qualify a later fixed stride.
             var sparse = [
-                Sample(0, i % 17 * 64 * page, page) for i in range(32)
+                Sample(0, i % 17 * 64 * page, width) for i in range(32)
             ]
             check(reader.read(sparse), sparse)
             requests[len(requests) - 1] = Sample(0, size, 1)
@@ -527,8 +540,9 @@ def check_shuffle(path: String, size: Int, capacity: Int) raises:
     var hints = 0
     for i in range(len(history.areas)):
         if history.areas[i].hinted:
-            bytes += min(_Scatter.BLOCK, size - i * _Scatter.BLOCK)
-            hints += 1
+            var count = min(_Scatter.BLOCK, size - i * _Scatter.BLOCK)
+            bytes += count
+            hints += ceildiv(count, 128 << 10) if subpage else 1
     assert_equal(reader.stats().hint_bytes, bytes)
     assert_equal(reader.stats().hints, hints)
     if not bytes:

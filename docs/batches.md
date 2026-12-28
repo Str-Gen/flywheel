@@ -134,7 +134,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   Observed eviction can end the trial. Sharing a start block only informs
   the method choice. Each request still gets its own exact bytes.
 
-  On Linux with 4 KiB pages and direct alignment, a cold buffered queue
+  On Linux with 4 KiB pages, a cold buffered queue
   can also warm nearby ranges in one compact shard of 4–256 MiB. This
   needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
   tracks distinct start pages for ranges from 256 bytes to 12 KiB in
@@ -143,16 +143,25 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   new pages appear.
 
   After eight groups with fresh starts, a dense shuffle can qualify
-  for larger hints. The reader looks for requests covering over an
-  eighth of the file by byte count, or starts on at least a third of
-  its pages (a quarter for records averaging at most 1 KiB per new
-  start page). It can hint each 512 KiB area once, only for areas
-  requested in the group and with at least two observed start pages.
-  Below both thresholds, a dense region within a larger shard needs
-  at least 48 of its own 128 start pages. Short loops and isolated
-  strides rarely qualify. These extra hints cover at most the smaller
-  of 4 MiB and one slot per group. They
-  can increase physical reads if the job stops partway through the file.
+  for larger hints. Each 512 KiB area must be requested in the
+  current group and have at least two observed start pages.
+
+  - With 4 KiB direct alignment, the reader looks for requests covering
+    over an eighth of the file by byte count, or starts on at least a
+    third of its pages (a quarter for records averaging at most 1 KiB
+    per new start page). Below both thresholds, a dense region within
+    a larger shard needs at least 48 of its own 128 start pages.
+  - With finer direct alignment, the first range must be 256 bytes to
+    1 KiB. Initial per-record hints need at least four jumps of a quarter
+    of the shard or more in the first 16 gaps. Larger hints wait for
+    starts on three quarters of the pages, averaging at most 1 KiB per
+    new start page. The reader splits those hints into pieces of up to
+    128 KiB because some drives fetched only that much on larger requests.
+
+  Short loops and isolated strides rarely qualify. Within one history
+  each area gets at most one round of accepted hints. These extra hints
+  cover at most the smaller of 4 MiB and one slot per group. They can
+  increase physical reads if the job stops partway through the file.
   Large hints can block, so up to two runtime workers can issue them
   together. They share the open file and finish before returning to the
   caller. Only the reader thread submits to the queue. While more than
