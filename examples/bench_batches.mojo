@@ -14,7 +14,10 @@ from io_uring import DirectFile, FileRange, PositionedReader
 
 
 def byte_at(record: Int, i: Int) -> Byte:
-    return Byte((record * 73 + i * 17) ^ (i >> 7) ^ (record >> 8))
+    # Mix the record and position so transparent filesystem compression
+    # doesn't turn the disk tests into reads of a short repeating pattern.
+    var x = UInt32(i) * 2654435761 + UInt32(record) * 2246822519
+    return Byte((x ^ (x >> 15)) * 3266489917 >> 24)
 
 
 def checksum(data: ImmSpan[Byte, _]) -> UInt32:
@@ -129,14 +132,39 @@ struct Fixture(Movable):
             self.ranges.append(FileRange(request.offset, sizes[i]))
             self.total += sizes[i]
 
+    def acquire(
+        self, mut reader: BatchReader, begin: Int, group: Int, overlap: Bool
+    ) raises -> Int:
+        """Make this group current. Return wait time before any lookahead."""
+        var end = min(begin + group, len(self.requests))
+        var start = perf_counter_ns()
+        if not overlap:
+            _ = reader.read(Span(self.requests)[begin:end])
+            return perf_counter_ns() - start
+        if not begin:
+            reader.submit(Span(self.requests)[:end])
+        _ = reader.finish()
+        var waited = perf_counter_ns() - start
+        if end < len(self.requests):
+            var limit = min(end + group, len(self.requests))
+            reader.submit(Span(self.requests)[end:limit])
+        return waited
+
     def verify(
-        mut self, width: Int, layout: String, group: Int, mode: ReadMethod
+        mut self,
+        width: Int,
+        layout: String,
+        group: Int,
+        mode: ReadMethod,
+        depth: Int,
+        overlap: Bool,
     ) raises:
-        var reader = BatchReader(self.paths.copy(), method=mode)
+        var reader = BatchReader(self.paths.copy(), method=mode, depth=depth)
         var total: UInt32 = 0
         for begin in range(0, len(self.requests), group):
             var end = min(begin + group, len(self.requests))
-            var batch = reader.read(Span(self.requests)[begin:end])
+            _ = self.acquire(reader, begin, group, overlap)
+            var batch = reader.current()
             assert_equal(len(batch), end - begin)
             var pos = 0
             for j in range(begin, end):
@@ -217,6 +245,7 @@ def measure(
     depth: Int,
     trial: Int,
     cold: Bool,
+    overlap: Bool,
 ) raises:
     if cold:
         evict(data.paths)
@@ -262,8 +291,8 @@ def measure(
     for begin in range(0, len(data.requests), group):
         var end = min(begin + group, len(data.requests))
         var tick = perf_counter_ns()
-        var requests = Span(data.requests)[begin:end]
         if control:
+            var requests = Span(data.requests)[begin:end]
             var ranges = Span(data.ranges)[begin:end]
             var n = FileRange.total_bytes(ranges)
             var dst = Span(scratch)[:n]
@@ -294,9 +323,8 @@ def measure(
             waits.append(perf_counter_ns() - tick)
             sum += checksum(dst)
         else:
-            var batch = reader.read(requests)
-            waits.append(perf_counter_ns() - tick)
-            sum += checksum(batch.bytes)
+            waits.append(data.acquire(reader, begin, group, overlap))
+            sum += checksum(reader.current().bytes)
         times.append(perf_counter_ns() - tick)
         if not begin:
             first = perf_counter_ns() - start
@@ -336,21 +364,31 @@ def measure(
     )
 
 
+def trial_index(trial: Int, i: Int, n: Int) -> Int:
+    """Vary predecessors to balance warmed and displaced cache effects."""
+    var j = n - i - 1 if n % 2 and (trial // n) % 2 else i
+    var shift = (j + 1) // 2 if j % 2 else n - j // 2
+    return (trial + shift) % n
+
+
 def main() raises:
     var args = argv()
-    if len(args) < 7 or len(args) > 10:
+    var overlap = args[len(args) - 1] == "--overlap"
+    var argc = len(args) - Int(overlap)
+    if argc < 7 or argc > 10:
         raise Error(
             "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
             " BYTES GROUP REPS [seq|stride|shuffle] [warm|cold] [depth]"
+            " [--overlap]"
         )
     var layout = String(args[2])
     var n = Int(args[3])
     var width = Int(args[4])
     var group = Int(args[5])
     var reps = Int(args[6])
-    var order = String(args[7]) if len(args) > 7 else "seq"
-    var temp = String(args[8]) if len(args) > 8 else "warm"
-    var depth = Int(args[9]) if len(args) > 9 else 128
+    var order = String(args[7]) if argc > 7 else "seq"
+    var temp = String(args[8]) if argc > 8 else "warm"
+    var depth = Int(args[9]) if argc > 9 else 128
     if (
         n < 4
         or n > 65536
@@ -384,8 +422,8 @@ def main() raises:
     var tmp = TemporaryDirectory(dir=String(args[1]))
     try:
         var data = Fixture(tmp.name, layout, n, width, order)
-        data.verify(width, layout, group, .auto)
-        data.verify(width, layout, group, .pread)
+        data.verify(width, layout, group, .auto, depth, overlap)
+        data.verify(width, layout, group, .pread, depth, overlap)
         var ring = True
         try:
             _ = BatchReader([], method=.uring, depth=depth)
@@ -393,7 +431,7 @@ def main() raises:
             ring = False
             print("skipping ring controls", e)
         if ring:
-            data.verify(width, layout, group, .uring)
+            data.verify(width, layout, group, .uring, depth, overlap)
         var direct = ring and temp == "cold"
         if direct:
             try:
@@ -402,7 +440,8 @@ def main() raises:
                 direct = False
                 print("skipping direct control", e)
         if direct:
-            data.verify(width, layout, group, .direct)
+            data.verify(width, layout, group, .direct, depth, overlap)
+        print("overlap", overlap)
         print(
             "verified",
             layout,
@@ -435,12 +474,7 @@ def main() raises:
         )
         for trial in range(reps):
             for i in range(len(modes)):
-                # Balance predecessor effects. Rotating a fixed sequence
-                # always gives a method the same warmed or displaced cache.
-                var n = len(modes)
-                var j = n - i - 1 if n % 2 and (trial // n) % 2 else i
-                var shift = (j + 1) // 2 if j % 2 else n - j // 2
-                var index = (trial + shift) % n
+                var index = trial_index(trial, i, len(modes))
                 measure(
                     data,
                     saved[index],
@@ -449,6 +483,7 @@ def main() raises:
                     depth,
                     trial,
                     temp == "cold",
+                    overlap,
                 )
     finally:
         tmp.__exit__()

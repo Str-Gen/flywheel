@@ -134,3 +134,8 @@ depends-on = ["deps"]
 description = "Verify uploads and cancellation with the precompiled packages"
 cmd = "mojo run -D ASSERT=all -I build tests/test_batch_feed.mojo"
 depends-on = ["build"]
+
+[tasks.build-scan]
+description = "Build the Linux sequential scan and rescan benchmark"
+cmd = "mkdir -p build && mojo build -O3 -I src -I deps/io_uring examples/bench_scan.mojo -o build/scan"
+depends-on = ["deps"]

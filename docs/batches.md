@@ -96,6 +96,7 @@ build/batches build vision 1024 65536 32 7 shuffle cold
 build/batches build tokens 8192 4096 64 7 shuffle warm
 build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
+build/batches build packed 4096 131072 64 7 seq cold --overlap
 ```
 
 Arguments give layout, record count (power of two), maximum record bytes,
@@ -107,7 +108,8 @@ Loose/packed use identical fixed lengths. Images/vision use the same
 variable lengths loose and packed. Tokens are indexed byte sequences.
 Robot interleaves three streams with overlapping records and a smaller
 state stream. Sparse takes up to 4 KiB per record. These simulate access
-patterns without decoding any format.
+patterns without decoding any format. The byte generator mixes the
+record number and offset to limit compression by the filesystem.
 
 The untimed passes check every byte and boundary against a generator
 for each BatchReader method being timed.
@@ -124,11 +126,38 @@ and request eviction of only these fixtures. Check Linux process
 `read_bytes` before drawing conclusions about physical I/O. Kernel
 worker accounting and readahead can make it differ from requested bytes.
 
+Append `--overlap` to submit the following batch before checksumming
+the current one. The wait columns then include the initial submit and
+the time spent in each finish. Step time also includes submission of
+the next group, which can do substantial work even on an asynchronous
+path. Controls keep the same schedule with either setting.
+
 `sync` uses standard file reads. `raw` uses PositionedReader for a single
 shard. `windows` and `mapped` pack FileWindows views into scratch for the
 same contiguous result. Large shuffled trials omit the default window
 control when it would repeatedly reread whole windows. The separate
 open/size/close probe uses groups of up to 32 files.
+
+### Single-file control
+
+```sh
+pixi run --locked build-scan
+build/scan build cpu 256 8 7
+build/scan build gpu 256 8 7
+build/scan build cpu 1 8 5 137
+```
+
+Give a directory, processor, file MiB, window MiB, pass count and
+optional tail in bytes. Use a GPU build for the second command.
+The benchmark checks the CPU or GPU checksum against a sum accumulated
+while writing. Each trial includes a new reader on warm data, three
+rescans and a new reader after requesting eviction. It interleaves
+methods including pread with one, four and eight requested workers.
+Setup includes opening and device attachment. Elapsed time covers
+consumption through the final result. Include setup once for a short job.
+The last columns give useful GB/s, Linux storage bytes and process CPU
+microseconds. For a one-window file, repeat runs can reuse the same
+staging bytes without issuing another read.
 
 ## Device delivery
 
