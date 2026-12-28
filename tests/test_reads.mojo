@@ -98,6 +98,43 @@ def quarantine(path: String) raises:
     assert_equal(src._storage.count(), 2)
 
 
+def quarantine_batch(path: String) raises:
+    with open(path, "w") as f:
+        f.write("abc")
+
+    def close_reader(var reader: BatchReader):
+        pass
+
+    for cancel in [False, True]:
+        var reader = BatchReader([path.copy()], method=.uring, depth=2)
+        assert_equal(reader.read([Sample(0)])[0][1], Byte(98))
+        # Model auto after selecting the queue. A lost wait must never
+        # trigger a replay into a destination the kernel can still write.
+        reader._io.automatic = True
+        reader._io.probe_in = 1
+        reader.submit([Sample(0, 2, 1), Sample(0, 0, 1)])
+        var storage = reader._slots[1].storage.copy()
+        guard case .some(ref queue) = reader._io.queue else:
+            raise Error("Missing queue")
+        with assert_raises(contains="injected"):
+            _ = queue._wait_with_retry(broken)
+        with assert_raises(contains="Reopen"):
+            if cancel:
+                reader.cancel()
+            else:
+                _ = reader.finish()
+        with assert_raises(contains="Reopen"):
+            reader.submit([Sample(0)])
+        assert_equal(reader.method(), ReadMethod.uring)
+        assert_equal(reader.stats().reads, 3)
+        assert_equal(reader.current()[0][1], Byte(98))
+        # This handle, the slot and the two independent loans. Only the
+        # dependency's final drain can retire the loans now.
+        assert_equal(storage.count(), 4)
+        close_reader(reader^)
+        assert_equal(storage.count(), 1)
+
+
 def declined_lookahead(path: String) raises:
     with open(path, "w") as f:
         f.write("abc")
@@ -123,6 +160,7 @@ def main() raises:
         partial_shard(String(t"{tmp.name}/shard"))
         sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
+        quarantine_batch(String(t"{tmp.name}/batch"))
         declined_lookahead(String(t"{tmp.name}/declined"))
     finally:
         tmp.__exit__()

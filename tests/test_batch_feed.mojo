@@ -6,11 +6,12 @@ from std.testing import assert_equal, assert_raises, assert_true
 from max.gpu.host import DeviceBuffer, DeviceContext
 
 from flywheel import (
-    BatchReader,
     BatchFeed,
+    BatchReader,
+    HostWindow,
+    ReadMethod,
     Sample,
     SampleInfo,
-    ReadMethod,
     TransferKind,
 )
 from test_batches import byte_at, check, size, write
@@ -120,6 +121,52 @@ def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
         finish(feed^)
         for i in range(len(output)):
             assert_equal(output[i], byte_at(1, i))
+
+
+def lost_wait(
+    ctx: DeviceContext[], paths: List[String], output: MutSpan[Byte, _]
+) raises:
+    var reader = BatchReader(paths.copy(), method=.pread, max_bytes=128)
+    var feed = BatchFeed(ctx, reader)
+
+    def receive(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {imm output}:
+        # The caller owns output through the final drain of this feed.
+        device.enqueue_copy(output, data)
+
+    def interrupt(var other: BatchReader) raises {mut feed, mut reader}:
+        # Start a real pair of reads in the second slot, then inject the
+        # terminal state reached after both completion waits fail.
+        var requests = [Sample(1, 64, 64), Sample(1, 0, 64)]
+        ref slot = feed._slots[1].host
+        other._io.plan(requests)
+        other._io.start(slot, requests)
+        guard case .some(ref queue) = other._io.queue else:
+            raise Error("Missing queue")
+        queue._failed = True
+        with assert_raises(contains="Reopen"):
+            other._io.finish(slot)
+        assert_equal(slot.storage.count(), 3)
+        with assert_raises(contains="Outstanding read"):
+            feed.prepare(reader, requests)
+        assert_equal(feed._slots[1].host.storage.count(), 3)
+        # Keep the queue alive until after the attempted reuse.
+        assert_true(other._io.poisoned)
+
+    var other = BatchReader(paths.copy(), method=.uring, max_bytes=128)
+    feed.send(reader, [Sample(1, 0, 128)], receive)
+    interrupt(other^)
+    assert_true(not feed._pending)
+    for i in range(len(output)):
+        assert_equal(output[i], byte_at(1, i))
+    assert_equal(feed._slots[1].host.storage.count(), 1)
+    feed.send(reader, [Sample(2, 0, 128)], receive)
+    feed.synchronize()
+    for i in range(len(output)):
+        assert_equal(output[i], byte_at(2, i))
 
 
 def nested(ctx: DeviceContext[], paths: List[String]) raises:
@@ -271,6 +318,9 @@ def main() raises:
             else:
                 modes.append(ReadMethod.parse(arg))
         for mode in modes:
+            if mode == .uring:
+                var output = HostWindow[.uint8](ctx, 128)
+                lost_wait(ctx, paths, output.span())
             for slots in [1, 2, 3]:
                 exercise(ctx, paths, mode, slots, False)
     finally:
