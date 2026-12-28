@@ -25,7 +25,10 @@ enum ReadMethod(Equatable, ImplicitlyCopyable, Writable):
             case "direct":
                 return .direct
             case _:
-                raise Error("Choose auto, mmap, pread, uring or direct")
+                raise Error(
+                    t"Unknown read method '{name}'. Choose auto, mmap, pread,"
+                    t" uring or direct"
+                )
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the name that parse accepts."""
@@ -60,7 +63,9 @@ enum LinkMethod(Equatable, ImplicitlyCopyable, Writable):
             case "staged":
                 return .staged
             case _:
-                raise Error("Choose auto, peer or staged for device transfers")
+                raise Error(
+                    t"Unknown link method '{name}'. Choose auto, peer or staged"
+                )
 
     def write_to(self, mut writer: Some[Writer]):
         """Write the name that parse accepts."""

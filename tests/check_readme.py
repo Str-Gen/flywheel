@@ -23,6 +23,8 @@ def main():
     assert len(data) > 2 * (8 << 20)
     expected = {
         "sum of all bytes:": str(sum(data)),
+        "first footer byte:": str(data[-4]),
+        "next offset:": "0",
         "lines:": str(len(lines)),
         "longest line:": str(max(map(len, data.split(b"\n")))),
         "last value:": "4095",
@@ -54,8 +56,10 @@ def main():
                     assert output.split(label)[1].split()[0] == value, output
                     seen.add(label)
             ran += 1
-    if not args.cpu:
-        assert seen == set(expected), f"No example printed {set(expected) - seen}"
+    required = set(expected)
+    if args.cpu:
+        required -= {"last value:", "uppercase bytes:"}
+    assert required <= seen, f"No example printed {required - seen}"
     print(f"{ran} of {len(blocks)} README examples passed")
 
 

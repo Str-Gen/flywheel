@@ -3,6 +3,25 @@
 Start with the [README](../README.md) for complete examples. This page
 covers the behavior you may need when tuning or writing a parser.
 
+## Choose a read
+
+Open a stable regular file with `var src = FileWindows(path)`. All offsets and
+lengths are in bytes. Use `src.method()` to inspect the active read method.
+
+| Call | Result | Effect on `tell()` |
+| --- | --- | --- |
+| `src.next_window()` | Borrowed window or `None` at EOF | Advances by the body length on success |
+| `src.seek(pos)` | Sets the next sequential offset without reading | Sets it to `pos` |
+| `src.view_at(offset, count)` | Exactly `count` borrowed bytes | Unchanged |
+| `src.read_into(offset, Span(buffer))` | Fills caller-owned storage | Unchanged |
+| `src.select(pos)` then `src.view(pos)` | Borrowed bytes through the lookahead | Unchanged |
+| `src.for_each(ctx, body)` | Sends the entire file from offset zero to a GPU | Unchanged |
+
+`view_at` and `read_into` raise if the range extends past EOF. A zero-byte
+range is valid at any offset from zero through `size()`. A nonempty
+`view_at` selects a window and may map a range that exceeds the lookahead.
+`read_into` preserves the selection. Use it when you need two ranges at once.
+
 ## Windows and lookahead
 
 A staged source reads fixed windows into two reusable page-aligned slots,
@@ -18,6 +37,7 @@ of `window_bytes`. With `mmap`, one window covers the whole file.
 | `len(window)` | `Int` | Length of `body()` |
 | `bytes` | `ImmSpan[Byte]` | `body()` plus up to `lookahead` bytes |
 
+`tell()` reports where the next call to `next_window()` starts.
 `seek(pos)` sets where the next call continues and reads nothing. `pos` can
 be anything from 0 through `size()`, and other values raise an error. After
 seeking into the middle of a fixed window, the next one is shorter and ends
@@ -42,12 +62,11 @@ private mapping instead of an unbounded allocation.
 
 ## How long bytes stay valid
 
-Bytes from `view` or `next_window` are borrowed until the next call that can
-change the source: `select`, `next_window`, `seek`, `enqueue`, `prefetch`,
-`prepare_next`, `read_into`, `use_mapping`, `attach`, `stream`, `for_each`
-or `synchronize`. Using them afterwards is a compile error, even where the
-memory happens to be unchanged. If the window is still selected, call `view`
-again. It costs nothing.
+A span from `view`, `view_at` or `next_window` borrows from the source.
+Any method taking `mut self` ends that borrow, even if the bytes stay in
+place. For example, finish using a span before calling `seek`, `view_at`
+or `enqueue`. The compiler rejects later uses. If the window is still
+selected, call `view` again to borrow the bytes without another read.
 
 ## Reading ahead
 

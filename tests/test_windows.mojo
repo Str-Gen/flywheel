@@ -253,6 +253,28 @@ def short_read(path: String, mode: ReadMethod) raises:
         raise Error("Expected the first window")
 
 
+def failed_read_into(path: String, mode: ReadMethod) raises:
+    """A failed request returns caller storage and leaves the queue usable."""
+    write_file(path, _SIZE)
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    # Truncate before starting lookahead, leaving both windows intact.
+    var offset = _SIZE - 8191
+    write_file(path, offset + 113)
+    src.select(0)
+    var scratch = List[UInt8](length=8193, fill=91)
+    with assert_raises():
+        src.read_into(offset, Span(scratch)[1:8192])
+    assert_equal(scratch[0], 91)
+    assert_equal(scratch[8192], 91)
+    check(src.view(0), 0)
+    write_file(path, _SIZE)
+    src.read_into(offset, Span(scratch)[1:8192])
+    check(Span(scratch)[1:8192], offset)
+    assert_equal(scratch[0], 91)
+    assert_equal(scratch[8192], 91)
+    assert_true(src.method() == mode)
+
+
 def unselected_view(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     if src.method() == .mmap:
@@ -270,7 +292,7 @@ def keep_lookahead(path: String, mode: ReadMethod) raises:
     var src = FileWindows(path, method=mode, window_bytes=_WIDTH)
     src.select(0)
     src.prepare_next()
-    # Page-aligned scratch, as direct reads require.
+    # Exercise the aligned fast path for direct reads.
     var scratch = List[UInt8](length=3 * 4096, fill=0)
     var skip = -Int(scratch.unsafe_ptr()) & 4095
     src.read_into(4096, Span(scratch)[skip : skip + 4096])
@@ -288,6 +310,33 @@ def keep_lookahead(path: String, mode: ReadMethod) raises:
     src.select(0)
     assert_equal(src.view(0)[1], 0)
     write_file(path, _SIZE)
+
+
+def exact_ranges(path: String, mode: ReadMethod) raises:
+    var src = FileWindows(path, method=mode, window_bytes=_WIDTH, lookahead=16)
+    assert_equal(src.tell(), 0)
+    src.seek(37)
+    # Within one body, across lookahead, past lookahead, and at EOF.
+    for offset in [0, _WIDTH - 27, _WIDTH - 1, _SIZE - 32]:
+        var data = src.view_at(offset, 32)
+        assert_equal(len(data), 32)
+        check(data, offset)
+    assert_equal(len(src.view_at(_SIZE, 0)), 0)
+    for invalid in [-1, Int.max]:
+        with assert_raises(contains="offset="):
+            _ = src.view_at(invalid, 0)
+        with assert_raises(contains="count="):
+            _ = src.view_at(1, invalid)
+    with assert_raises(contains="size="):
+        _ = src.view_at(_SIZE - 1, 2)
+    assert_equal(src.tell(), 37)
+    guard case .some(window) = src.next_window() else:
+        raise Error("Expected a window after positioned reads")
+    assert_equal(window.offset, 37)
+    assert_equal(src.tell(), window.offset + len(window))
+    src.seek(src.size())
+    assert_true(not src.next_window())
+    assert_equal(src.tell(), _SIZE)
 
 
 def next_windows(path: String, mode: ReadMethod) raises:
@@ -437,10 +486,18 @@ def run(path: String) raises:
             raise Error("Expected --uring, --direct, --gpu or --share")
     write_file(path, 0)
     for invalid in [0, -1, 257]:
-        with assert_raises():
+        with assert_raises(contains="readers"):
             _ = FileWindows(path, readers=invalid)
+    for invalid in [-1, Int.max]:
+        with assert_raises(contains="window_bytes"):
+            _ = FileWindows(path, window_bytes=invalid)
+        with assert_raises(contains="lookahead"):
+            _ = FileWindows(path, lookahead=invalid)
+    with assert_raises(contains="multiple"):
+        _ = FileWindows(path, method=.direct, window_bytes=1)
     for mode in modes:
         var empty = FileWindows(path, method=mode)
+        assert_equal(len(empty.view_at(0, 0)), 0)
         empty.select(0, minimum=0)
         assert_equal(len(empty.view(0)), 0)
         assert_true(not empty.next_window())
@@ -456,8 +513,11 @@ def run(path: String) raises:
         for _ in range(4):
             early_drop(path, mode)
         unselected_view(path, mode)
+        exact_ranges(path, mode)
         next_windows(path, mode)
         if mode != .mmap:
+            if mode == .uring or mode == .direct:
+                failed_read_into(path, mode)
             short_read(path, mode)
             keep_lookahead(path, mode)
             failed_lookahead(path, mode)

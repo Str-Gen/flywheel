@@ -12,6 +12,8 @@ staging and synchronization yourself.
 | You want to... | Use |
 | --- | --- |
 | Scan or parse a file that is large or doesn't fit in memory | `FileWindows` |
+| Inspect a header or footer | [`src.view_at(offset, count)`](#read-an-exact-range) |
+| Keep bytes while reading another window | `src.read_into(offset, Span(buffer))` |
 | Feed a file to a GPU kernel | `FileWindows` with `for_each` |
 | Allocate one reusable host buffer for GPU copies | `HostWindow` |
 | Move buffers between two GPUs, even without peer access | `DeviceLink` |
@@ -36,10 +38,14 @@ git clone --recurse-submodules https://github.com/Str-Gen/flywheel.git
 mojo run -I flywheel/src -I flywheel/deps/io_uring app.mojo
 ```
 
-The second path is the [`io_uring` package](https://github.com/Str-Gen/io_uring),
-which comes with the clone.
+Flywheel requires [`io_uring` 0.3.0](https://github.com/Str-Gen/io_uring/releases/tag/v0.3.0)
+or a compatible 0.3.x release. The recursive clone includes 0.3.0. If you
+already have `mojo-io-uring` installed, omit `-I flywheel/deps/io_uring`.
 
 If your program only uses the CPU, add `--target-accelerator=none`.
+
+To try any example below from the Flywheel checkout, save it as `app.mojo`,
+put a file named `input.bin` beside it, and run `pixi run --locked app app.mojo`.
 
 ## Read a file on the CPU
 
@@ -63,6 +69,30 @@ def main() raises:
 
 Windows are 8 MiB unless you pass `window_bytes`. With `mmap`, one window
 covers the whole file.
+
+Use `src.tell()` to get the offset where the next window begins. At EOF
+it equals `src.size()`. Call `src.seek(0)` to scan again.
+
+### Read an exact range
+
+Use `view_at(offset, count)` to borrow exactly that many bytes, even across
+a window boundary. This reads the last four bytes without advancing the scan.
+
+```mojo
+from flywheel import FileWindows
+
+def main() raises:
+    var src = FileWindows("input.bin")
+    if src.size() < 4:
+        raise Error("Expected a four-byte footer")
+    var footer = src.view_at(src.size() - 4, 4)
+    print("first footer byte:", Int(footer[0]))
+    print("next offset:", src.tell())
+```
+
+A borrowed span lasts until the next call that mutates `src`. To keep the
+footer while scanning, allocate `var footer = List[Byte](length=4, fill=0)`
+and call `src.read_into(src.size() - 4, Span(footer))` instead.
 
 ### Records that cross a window boundary
 
@@ -112,7 +142,7 @@ def main() raises:
     print("lines:", lines)
 ```
 
-To jump around the file instead, use `select(pos)` and `view(pos)`. See
+To inspect several offsets in one window, use `select(pos)` and `view(pos)`. See
 [FileWindows in detail](docs/file-windows.md#choosing-windows-yourself).
 
 ## Send a file to a GPU
@@ -224,7 +254,7 @@ the page cache, so test with your own files.
 
 ### Do I need io_uring?
 
-**Your system doesn't.** Compiling needs the `io_uring` package from the clone,
+**Your system doesn't.** Compiling needs the `io_uring` package,
 but a program runs without kernel support unless you ask for `uring` or
 `direct`.
 
@@ -390,6 +420,10 @@ pixi run --locked bench /path/to/file gpu
 Add `--uring --direct` to `test` or `test-gpu` to require those methods on
 Linux. `pixi run --locked build` writes Flywheel and `io_uring` to `build/` as
 compiled packages. Use both with `-I build` and the same compiler version.
+
+The Conda build checks [modular-community](https://prefix.dev/channels/modular-community)
+for the pinned `mojo-io-uring` build. If missing, it builds the same release
+from the submodule.
 
 ## License
 

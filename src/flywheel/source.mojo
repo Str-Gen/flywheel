@@ -145,21 +145,34 @@ struct FileWindows(Movable):
         lookahead: Int = 0,
         readers: Int = 1,
     ) raises:
+        """Open a stable regular file for sequential or positioned reads.
+
+        Args:
+            path: File to keep open for the lifetime of this source.
+            method: Use .auto for fallback or require a specific read method.
+            window_bytes: Staged body size in bytes, 8 MiB by default.
+            lookahead: Extra bytes after each body for parsing across windows.
+            readers: Parallel workers for large pread windows, from 1 to 256.
+        """
+        if readers < 1 or readers > 256:
+            raise Error(t"readers must be 1..256, got {readers}")
+        if window_bytes < 1 or window_bytes > MAX_READ_BYTES:
+            raise Error(
+                t"window_bytes must be 1..{MAX_READ_BYTES}, got {window_bytes}"
+            )
+        if lookahead < 0 or lookahead > MAX_READ_BYTES:
+            raise Error(
+                t"lookahead must be 0..{MAX_READ_BYTES}, got {lookahead}"
+            )
+        var page = max(DIRECT_ALIGN, Int(external_call["getpagesize", Int32]()))
+        if method == .direct and window_bytes % page:
+            raise Error(
+                t"window_bytes for .direct must be a multiple of {page}, got"
+                t" {window_bytes}"
+            )
         var file = OpenFile(path, direct=method == .direct)
         var size = file.size()
         var fd = file.fd()
-        var page = max(DIRECT_ALIGN, Int(external_call["getpagesize", Int32]()))
-        if (
-            readers < 1
-            or readers > 256
-            or window_bytes < 1
-            or window_bytes > MAX_READ_BYTES
-            or lookahead < 0
-            or lookahead > MAX_READ_BYTES
-        ):
-            raise Error("Invalid file or window size")
-        if method == .direct and window_bytes % page:
-            raise Error("Direct windows must be page multiples")
         var stride = (min(size, window_bytes + lookahead) + page - 1) & -page
         var mapped = method == .mmap
         var storage = Region(
@@ -273,6 +286,34 @@ struct FileWindows(Movable):
         self._reads = None
         self._method = .pread
 
+    def _check_range(self, offset: Int, count: Int) raises:
+        # Subtract only after checking offset so even Int.max is safe.
+        if (
+            offset < 0
+            or offset > self._size
+            or count < 0
+            or count > self._size - offset
+        ):
+            raise Error(
+                t"File range out of bounds (offset={offset}, count={count},"
+                t" size={self._size})"
+            )
+
+    def view_at(
+        mut self, offset: Int, count: Int
+    ) raises -> ImmSpan[Byte, _WindowOrigin[ImmOrigin(origin_of(self))]]:
+        """Borrow exactly count bytes at offset without moving tell().
+
+        Selects a window, using a temporary mapping if the range crosses
+        its lookahead. A zero-length range through EOF needs no selection.
+        Use read_into to keep the bytes across mutations of this source.
+        """
+        if count == 0:
+            self._check_range(offset, count)
+            return {}
+        self.select(offset, minimum=count)
+        return self.view(offset)[:count]
+
     def read_into(mut self, offset: Int, dst: MutSpan[Byte, _]) raises:
         """Fill caller-owned storage without disturbing the current window.
 
@@ -281,8 +322,7 @@ struct FileWindows(Movable):
         Direct reads accept any range. Those whose offset, length and address
         are multiples of 4096 avoid a copy.
         """
-        if offset < 0 or offset > self._size or len(dst) > self._size - offset:
-            raise Error("File range out of bounds")
+        self._check_range(offset, len(dst))
         if not len(dst):
             return
         self._finish()
@@ -303,14 +343,11 @@ struct FileWindows(Movable):
                 )
 
     def select(mut self, pos: Int, *, minimum: Int = 1) raises:
-        """Make pos available. A rare oversized record gets its own mapping."""
-        if (
-            pos < 0
-            or pos > self._size
-            or minimum < 0
-            or minimum > self._size - pos
-        ):
-            raise Error("File range out of bounds")
+        """Select at least minimum bytes at pos for view, without moving tell().
+
+        A range larger than the available window gets a temporary mapping.
+        """
+        self._check_range(pos, minimum)
         if (
             self._start <= pos
             and pos < self._limit
@@ -401,6 +438,10 @@ struct FileWindows(Movable):
         self._next = self._limit
         return Window(pos, self.view(pos), self._limit - pos)
 
+    def tell(self) -> Int:
+        """Offset of the next sequential read, equal to size() at EOF."""
+        return self._next
+
     def seek(mut self, pos: Int) raises:
         """Set where next_window continues, from 0 through the file size.
 
@@ -408,7 +449,7 @@ struct FileWindows(Movable):
         passes the offset just after that record.
         """
         if pos < 0 or pos > self._size:
-            raise Error("Seek position out of bounds")
+            raise Error(t"Seek position must be 0..{self._size}, got {pos}")
         self._next = pos
 
     def prepare_next(mut self):
