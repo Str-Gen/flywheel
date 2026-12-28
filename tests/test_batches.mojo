@@ -321,7 +321,7 @@ def mapping(paths: List[String]) raises:
             check(small.read(group), group)
             ref mapped = small._io.mapping.value()
             assert_equal(mapped.file, file)
-            assert_true(mapped.region.length < 8 * 37 + page)
+            assert_true(mapped.region.length < 32 * 37 + page)
     assert_equal(small.stats().mapped_bytes, 3 * 4 * 37)
     var reader = BatchReader([paths[1].copy()], method=.mmap)
     var requests = [Sample(0, i * 31, 57) for i in range(32)]
@@ -334,6 +334,30 @@ def mapping(paths: List[String]) raises:
     write(paths[1], 1, size(1))
     assert_equal(List(reader.read(requests).bytes), kept)
     assert_equal(reader.stats().opens, 1)
+
+
+def cached_pipeline(path: String) raises:
+    # Cross both method trials and a short tail. No particular decision
+    # is required on a host without cache probes or a working queue.
+    comptime width = 32 << 10
+    write(path, 0, 8 * width)
+    var requests = [
+        Sample(0, i * 3 % 8 * width, width) for i in range(8 * 72 + 3)
+    ]
+    var reader = BatchReader([path.copy()], max_bytes=8 * width)
+    var seen = 0
+
+    def consume(batch: Batch[_]) raises {mut seen, imm requests}:
+        var end = min(seen + 8, len(requests))
+        check(batch, Span(requests)[seen:end])
+        seen = end
+
+    reader.for_each(requests, 8, consume)
+    assert_equal(seen, len(requests))
+    assert_true(len(reader._slots) <= 2)
+    check(reader.current(), Span(requests)[seen - 3 :])
+    assert_equal(reader.stats().bytes, len(requests) * width)
+    assert_equal(reader._slots[0].storage.count(), 1)
 
 
 def million_records(paths: List[String]) raises:
@@ -381,6 +405,7 @@ def main() raises:
         fallback(paths)
         cold_ranges(paths)
         mapping(paths)
+        cached_pipeline(String(t"{tmp.name}/pipeline"))
         million_records(paths)
         for bad in [0, -1, Int.max]:
             with assert_raises():

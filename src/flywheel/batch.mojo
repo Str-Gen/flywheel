@@ -281,7 +281,9 @@ struct _Engine(Movable):
         self.generation = 1
         self.queue = None
         self.mapping = None
-        self.map_limit = max(capacity, min(8 * capacity, 64 << 20))
+        # Match the cacheable scan horizon of FileWindows. This mapping
+        # covers file pages, not an additional anonymous staging area.
+        self.map_limit = max(capacity, min(32 * capacity, 256 << 20))
         self.stats = BatchStats(0, 0, 0, 0, 0, 0)
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
@@ -451,7 +453,7 @@ struct _Engine(Movable):
                 return .uring
         return .direct if n > 4096 else .uring
 
-    def _choose(mut self, requests: ImmSpan[Sample, _]) raises:
+    def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
         if not len(requests):
             return
         if self.probe_in:
@@ -485,9 +487,9 @@ struct _Engine(Movable):
         # Check its neighbourhood before treating the shard as cached.
         var compact = (
             len(self.paths) == 1
-            and len(requests) >= 16
+            and len(requests) >= 8
             and first.count
-            and n <= 4096
+            and n <= 131072
             and entry.size <= self.map_limit
             and requests[1].offset != first.offset + n
         )
@@ -504,7 +506,7 @@ struct _Engine(Movable):
         var choice = ReadMethod.pread
         if not hot:
             choice = self._cold(requests, n)
-        elif compact:
+        elif compact and (not overlap or n <= 16384 or self.depth < 4):
             choice = .mmap
             self.probe_in = 127
         elif (
@@ -519,7 +521,12 @@ struct _Engine(Movable):
                     second.offset != first.offset + n
                 )
             if separate:
+                # With lookahead a queued read can run while the callback
+                # consumes the previous batch. Compare it with the same
+                # synchronous path we would otherwise take.
                 choice = self.cached.method
+                if compact and choice == .pread:
+                    choice = .mmap
                 self.cached.measuring = self.cached.sample < len(
                     self.cached.costs
                 )
@@ -745,7 +752,13 @@ struct _Engine(Movable):
         if case .some(ref queue) = self.queue:
             queue.submit()
 
-    def start(mut self, mut slot: _Slot, requests: ImmSpan[Sample, _]) raises:
+    def start(
+        mut self,
+        mut slot: _Slot,
+        requests: ImmSpan[Sample, _],
+        *,
+        overlap: Bool = False,
+    ) raises:
         if self.poisoned:
             raise Error("Completion wait failed. Reopen the reader")
         if len(requests) > self.limit:
@@ -757,7 +770,7 @@ struct _Engine(Movable):
         self.retry = False
         if self.automatic or self.fallback:
             try:
-                self._choose(requests)
+                self._choose(requests, overlap)
             except e:
                 self._fallback(e)
         var t = perf_counter_ns() if self.cached.measuring else 0
@@ -829,16 +842,25 @@ struct BatchReader(Movable):
                 "Call finish() or cancel() before requesting another batch"
             )
 
-    def _start(mut self, requests: ImmSpan[Sample, _], index: Int) raises:
+    def _start(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        *,
+        keep: Bool = False,
+        overlap: Bool = False,
+    ) raises:
         self._idle()
+        if not keep:
+            self._current = -1
+        var index = 1 if self._current == 0 else 0
         if index == len(self._slots):
             self._slots.append(_Slot(self._io.capacity))
-        self._io.start(self._slots[index], requests)
+        self._io.start(self._slots[index], requests, overlap=overlap)
         self._pending = True
 
     def submit(mut self, requests: ImmSpan[Sample, _]) raises:
         """Start the next batch. Borrow current() again to work during I/O."""
-        self._start(requests, 1 if self._current == 0 else 0)
+        self._start(requests, keep=True, overlap=True)
 
     def cancel(mut self) raises:
         """Drain and discard the submitted batch. A read error still raises."""
@@ -883,9 +905,7 @@ struct BatchReader(Movable):
         mut self, requests: ImmSpan[Sample, _]
     ) raises -> Batch[_WindowOrigin[ImmOrigin(origin_of(self))]]:
         """Read one bounded batch, reusing a single slot."""
-        self._idle()
-        self._current = -1
-        self._start(requests, 0)
+        self._start(requests)
         return self.finish()
 
     def for_each(
@@ -905,10 +925,9 @@ struct BatchReader(Movable):
             raise Error("batch_size must be positive and within max_samples")
         for i in range(0, len(requests), batch_size):
             var end = i + min(batch_size, len(requests) - i)
-            if self._pending:
-                _ = self.finish()
-            else:
-                _ = self.read(requests[i:end])
+            if not self._pending:
+                self._start(requests[i:end], overlap=end < len(requests))
+            _ = self.finish()
             if self._io.queue and end < len(requests):
                 var limit = end + min(batch_size, len(requests) - end)
                 try:

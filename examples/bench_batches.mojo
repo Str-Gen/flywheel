@@ -475,8 +475,7 @@ def main() raises:
         if (
             temp == "warm"
             and len(data.paths) == 1
-            and layout != "sparse"
-            and data.total <= 64 << 20
+            and (n * width if layout == "sparse" else data.total) <= 256 << 20
         ):
             data.verify(width, layout, group, .mmap, depth, overlap)
             modes.append("mmap")

@@ -59,9 +59,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   They can read extra blocks and copy bytes into the destination.
 - `method=.mmap` keeps one read-only source mapping across requests.
   It copies just the selected ranges to their packed positions. The
-  mapping covers up to eight times `max_bytes`, capped at 64 MiB unless
+  mapping covers up to 32 times `max_bytes`, capped at 256 MiB unless
   one slot is larger, in which case it can cover one slot. Allow up to
-  one page each for the unaligned start and end. Changing files or
+  one page each for the unaligned start and end. Touched file pages
+  can count toward resident memory until reclaimed. Changing files or
   leaving this range replaces the mapping. The reader checks the file
   size before using it in each batch. **Never truncate a file during
   a read.** As with FileWindows, changing a live mapping can cause
@@ -87,18 +88,20 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   is harmless. `stats().hints` counts accepted hints. It cannot say how
   many pages the kernel actually fetched. Explicit pread skips hints.
   On one cached shard that fits the mapping limit, batches of at least
-  16 scattered ranges starting at 4 KiB or smaller favor a mapping.
+  eight scattered ranges starting at 128 KiB or smaller favor a mapping.
   Other cached requests favor pread. For sustained batches of eight or more
   independent reads with depth at least four, the reader can compare
-  pread with buffered io_uring once. This covers loose files starting
+  the synchronous method with buffered io_uring once. A mapping enters
+  this comparison only with CPU lookahead (`submit` or `for_each`) and
+  a first range larger than 16 KiB. The pread comparison covers loose files starting
   at 16 KiB when the catalogue exceeds the file budget, and separate
-  indexed reads starting at 1 KiB. It allows four batches for pread
+  indexed reads starting at 1 KiB. It allows four batches for synchronous reads
   and twenty for the ring to settle before timing twenty batches each. It
   excludes caller work between submit and finish. A ring that improves
   median time per byte by about 5% gets up to seven further groups of
   twenty real batches to confirm that it keeps up. Two consecutive
-  groups averaging more than 15% above the pread baseline (ignoring the
-  single slowest batch in each) revert to pread. This catches sustained
+  groups averaging more than 15% above the synchronous baseline (ignoring the
+  single slowest batch in each) restore that method. This catches sustained
   worker stalls even when most individual reads are quick. No extra
   payload is read. Cache sampling is advisory and mixed workloads can
   defeat it.
