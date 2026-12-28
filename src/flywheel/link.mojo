@@ -84,11 +84,11 @@ struct _Channel(Movable):
         var slot = step % _SLOTS
         if step >= _SLOTS:
             self.slots[slot].sent.synchronize()
-        # SAFETY: slot*chunk <= base and the pool has at least
-        # min(len(src), _SLOTS*chunk) elements. This slot is now idle.
+        # The previous upload has finished with this slot.
         var n = min(chunk, len(src) - base)
+        var start = slot * chunk
         ctx.enqueue_copy(
-            stage.span().unsafe_ptr().unsafe_offset(slot * chunk),
+            stage.span()[start : start + n],
             src.create_sub_buffer[dt](base, n),
         )
         ctx.stream().record_event(self.slots[slot].ready)
@@ -107,12 +107,12 @@ struct _Channel(Movable):
             return
         var slot = step % _SLOTS
         self.slots[slot].ready.synchronize()
-        # SAFETY: matching lengths give this upload exactly the range
-        # initialized by the corresponding download. Keep it until sent.
+        # Keep the downloaded range intact until sent.
         var n = min(chunk, len(dst) - base)
+        var start = slot * chunk
         self.up.enqueue_copy(
             dst.create_sub_buffer[dt](base, n),
-            stage.span().unsafe_ptr().unsafe_offset(slot * chunk),
+            stage.span()[start : start + n],
         )
         self.up.stream().record_event(self.slots[slot].sent)
 
@@ -283,7 +283,7 @@ struct DeviceLink[dtype: DType](Movable):
         n: Int,
     ) raises:
         ctx.enqueue_copy(
-            stage.span().unsafe_ptr(),
+            stage.span()[:n],
             src.create_sub_buffer[Self.dtype](base, n),
         )
 
@@ -297,7 +297,7 @@ struct DeviceLink[dtype: DType](Movable):
     ) raises:
         ctx.enqueue_copy(
             dst.create_sub_buffer[Self.dtype](base, n),
-            stage.span().unsafe_ptr(),
+            stage.span()[:n],
         )
 
     def exchange(

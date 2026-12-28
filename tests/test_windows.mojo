@@ -167,6 +167,17 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     check(Span(host)[3:], 3, 0xFF)
     assert_equal(host[2], 0)
     print("gpu", mode, src.method(), src.transfer_kind(), "OK")
+    # A range larger than the staging slot uses a separate mapping.
+    # Copy an interior slice across a boundary, even in shared mode.
+    var offset = _WIDTH + 73
+    src.select(offset, minimum=_WIDTH + 809)
+    if src.method() != .mmap:
+        assert_true(Bool(src._spill))
+    var across = 2 * _WIDTH - 29
+    var target = HostWindow[.uint8](ctx, 713)
+    ctx.enqueue_copy(target.span(), src.enqueue(across, len(target)))
+    src.synchronize()
+    check(target.span(), across)
     src.prefetch(3)
     src.use_mapping()
     src.select(_WIDTH + 7)

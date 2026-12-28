@@ -138,7 +138,7 @@ struct Binding(Movable):
         if len(host):
             # SAFETY: the owner's region is aligned and writable. It drops
             # the registration and waits before unmapping the pages.
-            var p = host.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+            var p = host.unsafe_ptr()
             var pages: Bytes
             try:
                 pages = ctx.wrap_host_memory[.uint8](p, len(host))
@@ -173,7 +173,7 @@ struct Binding(Movable):
                 pass
         comptime if CAN_BIND:
             var dst = self.ctx.enqueue_create_buffer[.uint8](len(src))
-            self.ctx.enqueue_copy(dst, src.unsafe_ptr())
+            self.ctx.enqueue_copy(dst, src)
             return dst^
         else:
             raise Error("No accelerator target")

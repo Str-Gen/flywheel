@@ -639,20 +639,10 @@ struct FileWindows(Movable):
         comptime origin = _WindowOrigin[origin_of(self)]
         # SAFETY: self owns both regions. The cast only narrows the origin,
         # so that any change to self ends the borrow.
-        match self._spill:
-            case .some(ref spill):
-                var p = spill.bytes().unsafe_ptr()
-                return Span(
-                    unsafe_ptr=p.unsafe_origin_cast[origin](), length=count
-                )
-            case .none:
-                var p = self._storage[].bytes()[self._slot :].unsafe_ptr()
-                return Span(
-                    unsafe_ptr=p.unsafe_mut_cast[False]().unsafe_origin_cast[
-                        origin
-                    ](),
-                    length=count,
-                )
+        if case .some(ref spill) = self._spill:
+            return spill.bytes()[:count].unsafe_origin_cast[origin]()
+        var data = self._storage[].bytes()[self._slot : self._slot + count]
+        return data.as_imm().unsafe_origin_cast[origin]()
 
     def view(
         self, offset: Int
@@ -809,22 +799,18 @@ struct FileWindows(Movable):
         """
         if count <= 0 or pos < self._start or count > self._end - pos:
             raise Error("Invalid transfer range")
-        var index = -1 if self._spill else self._slot + pos - self._start
         var start = pos - self._start
-        var bytes = self._window()[start : start + count]
-        # SAFETY: device is borrowed mutably below, so this borrow of self
-        # must end. The pages stay in place until the copy is fenced.
-        var src = ImmSpan[Byte, ImmUntrackedOrigin](
-            unsafe_ptr=bytes.unsafe_ptr().unsafe_origin_cast[
-                ImmUntrackedOrigin
-            ](),
-            length=count,
-        )
         guard case .some(ref device) = self._device else:
             raise Error("Call attach before enqueue")
         if case .some(ref cache) = device.cache:
             device.pending = True
-            return cache.create_sub_buffer[.uint8](pos - self._start, count)
+            return cache.create_sub_buffer[.uint8](start, count)
+        # Borrow the backing region independently of the stream state.
+        # Only the regular slots belong to the registration.
+        if case .some(ref spill) = self._spill:
+            return device.enqueue(spill.bytes()[start : start + count], -1)
+        var index = self._slot + start
+        var src = self._storage[].bytes()[index : index + count]
         return device.enqueue(src, index)
 
     def synchronize(mut self) raises:
