@@ -89,6 +89,31 @@ def exercise(
     print("feed", mode, feed.transfer_kind(), slots, pos)
 
 
+def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
+    var reader = BatchReader(paths.copy(), max_bytes=128)
+    var output = List[Byte](length=128, fill=0)
+
+    def receive(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {mut output}:
+        # SAFETY: the consuming helper drops the feed before returning.
+        device.enqueue_copy(output.unsafe_ptr(), data)
+
+    def finish(var feed: BatchFeed) raises {mut reader, imm receive}:
+        feed.send(reader, [Sample(1, 0, 128)], receive)
+
+    for overlap in [True, False]:
+        var feed = BatchFeed(ctx, reader, overlap=overlap)
+        if not overlap:
+            assert_true(not feed.overlaps())
+        output[1] = 0
+        finish(feed^)
+        for i in range(len(output)):
+            assert_equal(output[i], byte_at(1, i))
+
+
 def main() raises:
     var ctx = DeviceContext()
     var tmp = TemporaryDirectory()
@@ -98,6 +123,7 @@ def main() raises:
             var path = String(t"{tmp.name}/{i}")
             write(path, i, size(i))
             paths.append(path^)
+        drop_pending(ctx, paths)
         var modes: List[ReadMethod] = [.auto, .pread]
         for arg in argv()[1:]:
             if arg == "share":

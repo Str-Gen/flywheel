@@ -16,39 +16,73 @@ struct _Stage(Movable):
     var binding: Binding
     var device: Optional[Bytes]
     var ready: DeviceEvent
+    var consumed: Optional[DeviceEvent]
     var busy: Bool
 
     def __init__(
-        out self, ctx: DeviceContext[], width: Int, share: Bool
+        out self,
+        ctx: DeviceContext[],
+        up: DeviceContext[],
+        width: Int,
+        share: Bool,
     ) raises:
         self.host = _Slot(width)
-        self.binding = Binding(ctx, self.host.storage[].bytes(), share=share)
-        self.ready = ctx.create_event()
+        self.binding = Binding(up, self.host.storage[].bytes(), share=share)
+        self.ready = up.create_event()
+        self.consumed = None
         self.busy = False
         if case .shared(_) = self.binding.pages:
             self.device = None
         else:
-            self.device = ctx.enqueue_create_buffer[.uint8](width)
+            if ctx != up:
+                self.consumed = ctx.create_event()
+            self.device = up.enqueue_create_buffer[.uint8](width)
 
     def transfer_kind(self) -> TransferKind:
         if not self.device:
             return .shared
         return .pinned if self.binding.registered() else .pageable
 
-    def deliver(mut self, ctx: DeviceContext[], body: Some[_Body]) raises:
+    def _upload(
+        self,
+        ctx: DeviceContext[],
+        up: DeviceContext[],
+        dst: Bytes,
+        body: Some[_Body],
+    ) raises:
+        if len(dst):
+            # SAFETY: this is the completed prefix of a live slot. Its next
+            # writer waits for ready, even if the device consumer is slow.
+            up.enqueue_copy(dst, self.host.storage[].bytes().unsafe_ptr())
+        up.stream().record_event(self.ready)
+        if self.consumed:
+            ctx.stream().enqueue_wait_for(self.ready)
+        body(ctx, self.host.samples, dst)
+        if case .some(ref done) = self.consumed:
+            ctx.stream().record_event(done)
+
+    def deliver(
+        mut self, ctx: DeviceContext[], up: DeviceContext[], body: Some[_Body]
+    ) raises:
         var n = self.host.used
         if case .some(ref device) = self.device:
-            # Upload on the consumer stream, after its previous use of device.
-            # The host can refill as soon as the copy completes.
-            var dst = device.create_sub_buffer[.uint8](0, n)
-            if n:
-                ctx.enqueue_copy(dst, self.host.storage[].bytes().unsafe_ptr())
-            ctx.stream().record_event(self.ready)
-            body(ctx, self.host.samples, dst)
+            if n == len(device):
+                self._upload(ctx, up, device, body)
+            else:
+                self._upload(
+                    ctx, up, device.create_sub_buffer[.uint8](0, n), body
+                )
         else:
             guard case .shared(ref pages) = self.binding.pages else:
                 raise Error("Missing shared registration")
-            body(ctx, self.host.samples, pages.create_sub_buffer[.uint8](0, n))
+            if n == len(pages):
+                body(ctx, self.host.samples, pages)
+            else:
+                body(
+                    ctx,
+                    self.host.samples,
+                    pages.create_sub_buffer[.uint8](0, n),
+                )
             # Shared storage must outlive the last consumer kernel too.
             ctx.stream().record_event(self.ready)
         self.busy = True
@@ -67,6 +101,7 @@ struct BatchFeed(Movable):
     """
 
     var _ctx: DeviceContext[]
+    var _up: DeviceContext[]
     var _slots: List[_Stage]
     var _next: Int
     var _pending: Bool
@@ -79,17 +114,34 @@ struct BatchFeed(Movable):
         *,
         slots: Int = 2,
         share: Bool = False,
+        overlap: Bool = True,
     ) raises:
         """Reserve slots of reader.max_bytes() each on host and device."""
         if not 1 <= slots <= 16:
             raise Error("slots must be in 1..16")
         self._ctx = ctx.copy()
+        self._up = ctx.copy()
+        if (
+            overlap
+            and slots > 1
+            and not share
+            and not ctx.device().is_host_unified()
+        ):
+            try:
+                self._up = DeviceContext(Int(ctx.device().id), api=ctx.api())
+            except:
+                # A single stream also orders the copy before the consumer.
+                pass
         self._slots = List[_Stage](capacity=slots)
         self._next = 0
         self._pending = False
         self._failed = False
         for _ in range(slots):
-            self._slots.append(_Stage(ctx, reader.max_bytes(), share))
+            self._slots.append(_Stage(ctx, self._up, reader.max_bytes(), share))
+
+    def overlaps(self) -> Bool:
+        """Whether uploads use an independent stream."""
+        return self._up != self._ctx
 
     def transfer_kind(self, slot: Int = 0) raises -> TransferKind:
         """Inspect the transfer policy of this slot."""
@@ -102,6 +154,8 @@ struct BatchFeed(Movable):
         if self._pending:
             self._failed = True
             self._ctx.synchronize()
+            if self._up != self._ctx:
+                self._up.synchronize()
             self._failed = False
             self._pending = False
             for i in range(len(self._slots)):
@@ -123,11 +177,15 @@ struct BatchFeed(Movable):
                 raise Error("Reader max_bytes exceeds the feed capacity")
             if stage.busy:
                 stage.ready.synchronize()
+                # Refill the host immediately. Order only the next device
+                # write after the last callback on the consumer stream.
+                if case .some(ref done) = stage.consumed:
+                    self._up.stream().enqueue_wait_for(done)
                 stage.busy = False
             reader._io.start(stage.host, requests)
             reader._io.finish(stage.host)
             self._pending = True
-            stage.deliver(self._ctx, body)
+            stage.deliver(self._ctx, self._up, body)
             self._next = (self._next + 1) % len(self._slots)
         except e:
             try:
@@ -156,7 +214,7 @@ struct BatchFeed(Movable):
     def __deinit__(deinit self):
         if self._pending:
             try:
-                self._ctx.synchronize()
+                self.synchronize()
             except:
                 abort("Cannot release batch slots with device work outstanding")
         _ = self._slots^

@@ -53,7 +53,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   the ring can overlap copies. The sample is advisory and mixed workloads
   can defeat it. Setup failure or a failed direct open allows fallback to
   pread. A failed completion can retry only after draining all loans.
-  Inspect `method()`, `fallback_reason()` and `stats()`. The counters include attempted reads,
+  Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits.
 
@@ -124,9 +124,12 @@ destination alive through the drain, including exceptional exits.
 
 `transfer_kind(slot)` reports the actual registration. A pinned or pageable
 slot copies the packed bytes once to the device. Its upload event releases
-the host pages for refill. Stream ordering protects device storage through
-the previous callback's last kernel. Shared slots skip the copy and move
-the reuse event after the callback. Require sharing with `share=True`.
+the host pages for refill. With multiple slots on a discrete GPU the feed
+tries a separate upload stream. An event after each callback orders the
+next write to that device slot. The consumer waits on the upload event
+without blocking the host. Inspect `overlaps()` or set `overlap=False` for one stream.
+With a single stream, stream order alone protects the device storage.
+Shared slots skip the copy and move the reuse event after the callback. Require sharing with `share=True`.
 This is host staging, including with O_DIRECT. A read failure never delivers
 an incomplete batch. Earlier callbacks may already have run. Callback errors
 drain the stream before propagating and a failed fence must succeed before
