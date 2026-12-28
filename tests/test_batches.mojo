@@ -291,6 +291,24 @@ def scoped(paths: List[String], mode: ReadMethod) raises:
     assert_equal(len(reader._slots), 2 if reader._io.queue else 1)
 
 
+def cold_ranges(paths: List[String]) raises:
+    var reader = BatchReader(paths.copy())
+    ref engine = reader._io
+    var pages = [Sample(1, 0, 4096), Sample(1, 65536, 4096)]
+    var run = [Sample(1, 0, 32768), Sample(1, 32768, 32768)]
+    engine.alignment = 512
+    assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
+    assert_equal(engine._cold(run, 32768), ReadMethod.direct)
+    var tiny = [Sample(1, 4, 777), Sample(1, 2048, 808)]
+    assert_equal(engine._cold(tiny, 777), ReadMethod.uring)
+    assert_true(not engine.advise)
+    engine.alignment = 4096
+    assert_equal(engine._cold(pages, 4096), ReadMethod.uring)
+    assert_equal(engine._cold(run, 32768), ReadMethod.uring)
+    pages[0].offset = 1
+    assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
+
+
 def mapping(paths: List[String]) raises:
     # Even a tiny budget must cover a sample that straddles a page.
     var page = Int(external_call["getpagesize", Int32]())
@@ -359,6 +377,7 @@ def main() raises:
             assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
         fallback(paths)
+        cold_ranges(paths)
         mapping(paths)
         million_records(paths)
         for bad in [0, -1, Int.max]:

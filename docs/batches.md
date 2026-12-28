@@ -70,14 +70,16 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 - `method=.auto` starts with synchronous positioned reads. Require a path
   with `.pread`, `.uring`, `.direct` or `.mmap`.
   On Linux, auto checks the first requested page with `mincore` every
-  32 batches, skipping small jobs. Before switching from a queue or hinted reads to
+  32 batches (128 on the compact mapped path), skipping small jobs.
+  Before switching from a queue or hinted reads to
   an apparently cached shard, it checks up to 256 pages from this position to avoid
   mistaking one overlapping read for a hot file. The probe reads no contents.
   Cold large requests favor direct I/O. The first cold indexed file can
   supply an alignment estimate through `DirectFile`. Page-sized alignment
-  favors buffered I/O for unaligned ranges. Each direct read still respects
+  favors buffered I/O for unaligned ranges, adjacent runs and scattered
+  aligned 4 KiB pages. Each direct read still respects
   the target file's own constraints. Small scattered ranges favor buffered
-  io_uring, sometimes with read-ahead hints. Merged small sequential ranges
+  io_uring, sometimes with read-ahead hints above 1 KiB. Merged small sequential ranges
   favor pread. Cold whole files up to 4 KiB and cold batches after
   ring fallback use pread with `POSIX_FADV_WILLNEED`. This asks Linux to
   start fetching the requested bytes into its page cache in groups of at
@@ -90,7 +92,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   independent reads with depth at least four, the reader can compare
   pread with buffered io_uring once. This covers loose files starting
   at 16 KiB when the catalogue exceeds the file budget, and separate
-  indexed reads starting at 2 KiB. It allows four batches for pread
+  indexed reads starting at 1 KiB. It allows four batches for pread
   and twenty for the ring to settle before timing twenty batches each. It
   excludes caller work between submit and finish. A ring that improves
   median time per byte by about 5% gets up to seven further groups of

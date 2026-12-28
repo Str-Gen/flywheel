@@ -403,6 +403,11 @@ struct _Engine(Movable):
         if adjacent and n <= 4096:
             # Merged, consecutive reads already benefit from readahead.
             return .pread
+        # Sample the first cold shard once. The dependency still enforces
+        # each file's actual constraints on every direct read.
+        if not self.alignment:
+            self.alignment = direct_alignment(self.paths[first.file])
+            self.stats.opens += 1
         if (
             n >= 4096
             and same
@@ -410,16 +415,18 @@ struct _Engine(Movable):
             and second.offset >= 0
             and abs(second.offset - first.offset) > 2 * n
         ):
+            if (
+                n == 4096
+                and self.alignment >= 4096
+                and not (first.offset | second.offset) % self.alignment
+            ):
+                return .uring
             # Sparse fixed records can waste many pages of readahead.
             return .direct
-        # Sample the first cold shard once. The dependency still enforces
-        # each file's actual constraints on every direct read.
-        if not self.alignment:
-            self.alignment = direct_alignment(self.paths[first.file])
-            self.stats.opens += 1
         if same and not adjacent and n <= 12288:
-            # Start fetching scattered pages before submitting the ring.
-            self.advise = self.alignment < 4096 or (
+            # Hints can overlap dispersed reads, but their cost dominates
+            # for many sub-KiB records sharing the same pages.
+            self.advise = (self.alignment < 4096 and n > 1024) or (
                 n > 4096 and len(requests) < self.depth
             )
             return .uring
@@ -433,6 +440,10 @@ struct _Engine(Movable):
                 # Page-sized padding and bounce copies can cost more than
                 # the page cache. Merged runs need only a single pread.
                 return .pread if adjacent else .uring
+            if adjacent:
+                # Prefer buffered readahead to a single direct request
+                # when the filesystem works in page-sized blocks.
+                return .uring
         return .direct if n > 4096 else .uring
 
     def _choose(mut self, requests: ImmSpan[Sample, _]) raises:
@@ -490,10 +501,11 @@ struct _Engine(Movable):
             choice = self._cold(requests, n)
         elif compact:
             choice = .mmap
+            self.probe_in = 127
         elif (
             self.depth >= 4
             and len(requests) >= 8
-            and n >= (2048 if first.count else 16384)
+            and n >= (1024 if first.count else 16384)
         ):
             var separate = len(self.paths) > self.max_open
             if first.count:
