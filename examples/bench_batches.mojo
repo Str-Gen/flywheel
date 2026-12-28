@@ -354,6 +354,7 @@ def measure(
         times[steps * 99 // 100],
         stats.hints - previous.hints,
         stats.mapped_bytes - previous.mapped_bytes,
+        stats.borrowed_bytes - previous.borrowed_bytes,
         sep=",",
     )
     if cold and reader.method() == .mmap:
@@ -471,7 +472,7 @@ def main() raises:
             length=len(modes), fill_with=lambda i: Optional[BatchReader]()
         )
         print(
-            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns,hints,mapped_bytes"
+            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns,hints,mapped_bytes,borrowed_bytes"
         )
         for trial in range(reps):
             for i in range(len(modes)):

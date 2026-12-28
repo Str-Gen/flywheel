@@ -396,8 +396,8 @@ def mapping(paths: List[String]) raises:
             check(small.read(group), group)
             ref mapped = small._io.mapping.value()
             assert_equal(mapped.file, file)
-            assert_true(mapped.region.length < 32 * 37 + page)
-    assert_equal(small.stats().mapped_bytes, 3 * 4 * 37)
+            assert_true(mapped.region[].length < 32 * 37 + page)
+    assert_equal(small.stats().borrowed_bytes, 3 * 4 * 37)
     var reader = BatchReader([paths[1].copy()], method=.mmap)
     var requests = [Sample(0, i * 31, 57) for i in range(32)]
     var kept = List(reader.read(requests).bytes)
@@ -409,6 +409,44 @@ def mapping(paths: List[String]) raises:
     write(paths[1], 1, size(1))
     assert_equal(List(reader.read(requests).bytes), kept)
     assert_equal(reader.stats().opens, 1)
+
+
+def mapped_view(paths: List[String]) raises:
+    var reader = BatchReader(
+        paths.copy(), method=.mmap, max_open=1, max_bytes=37
+    )
+    var first = [Sample(0), Sample(1, 2021, 16), Sample(1, 2037, 21)]
+    var second = [Sample(2, 15, 36)]
+    var batch = reader.read(first)
+    check(batch, first)
+    guard case .some(ref mapped) = reader._io.mapping else:
+        raise Error("Missing mapped source")
+    assert_equal(
+        Int(batch.bytes.unsafe_ptr()),
+        mapped.region[].address + 2021 - mapped.start,
+    )
+    assert_equal(mapped.region.count(), 2)
+    # Evict both the source mapping and descriptor. The completed slot
+    # must keep its own read-only view, even on a failed submission.
+    reader.submit(second)
+    check(reader.current(), first)
+    reader.cancel()
+    assert_true(not reader._slots[1].source)
+    check(reader.current(), first)
+    with assert_raises(contains="sample 1"):
+        reader.submit([Sample(3, 37, 1), Sample(-1)])
+    check(reader.current(), first)
+    reader.submit(second)
+    check(reader.finish(), second)
+    assert_true(not reader._slots[0].source)
+    assert_equal(reader.stats().borrowed_bytes, 37 + 2 * 36)
+    # Reuse the slot for packed copies and then an empty file.
+    var split = [Sample(1, 9, 18), Sample(1, 0, 19)]
+    check(reader.read(split), split)
+    assert_equal(reader.stats().mapped_bytes, 1 + 37)
+    assert_true(not reader._slots[1].source)
+    var empty = [Sample(0)]
+    check(reader.read(empty), empty)
 
 
 def cached_pipeline(path: String) raises:
@@ -428,7 +466,7 @@ def cached_pipeline(path: String) raises:
         check(scan.read(run), run)
     assert_equal(scan.stats().reads, 2)
     if scan.method() == .mmap:
-        assert_equal(scan.stats().mapped_bytes, 8 * width)
+        assert_equal(scan.stats().borrowed_bytes, 8 * width)
 
     var requests = [
         Sample(0, i * 3 % 8 * width, width) for i in range(8 * 72 + 3)
@@ -494,6 +532,7 @@ def main() raises:
         fallback(paths)
         cold_ranges(paths)
         mapping(paths)
+        mapped_view(paths)
         cached_pipeline(String(t"{tmp.name}/pipeline"))
         million_records(paths)
         for bad in [0, -1, Int.max]:

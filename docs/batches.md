@@ -11,7 +11,7 @@ per file. Shuffle, shard or join your own index and pass one batch of
 this list identifies even identical requests. Empty files and empty
 ranges through EOF each produce one entry.
 
-`read(requests)` returns a borrowed batch. It reuses one host allocation.
+`read(requests)` returns a borrowed batch. It reuses one host slot.
 Use `for_each(requests, batch_size, body)` for a sequence of groups,
 including any short tail. Define `body(batch: Batch[_]) raises`. Only
 the current callback can borrow its payload and metadata. A queued
@@ -61,15 +61,19 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   storage per outstanding request. Unaligned direct reads can add one
   128 KiB bounce block per queue slot plus alignment in io_uring 0.3.0.
   They can read extra blocks and copy bytes into the destination.
-- `method=.mmap` keeps one read-only source mapping across requests.
-  It copies just the selected ranges to their packed positions. The
-  mapping covers up to 32 times `max_bytes`, capped at 256 MiB unless
+- `method=.mmap` reuses a read-only source mapping across requests.
+  When one merged read supplies the entire CPU batch, the result borrows
+  that interval directly. Otherwise it copies the selected ranges to
+  their packed positions. Device feeds always fill their own host slots.
+  The mapping covers up to 32 times `max_bytes`, capped at 256 MiB unless
   one slot is larger, in which case it can cover one slot. Allow up to
   one page each for the unaligned start and end. Touched file pages
   can count toward resident memory until reclaimed. Changing files or
-  leaving this range replaces the mapping. The reader checks the file
-  size before using it in each batch. **Never truncate a file during
-  a read.** As with FileWindows, changing a live mapping can cause
+  leaving this range replaces the active mapping. A completed CPU
+  batch can keep one previous mapping live across `submit` or device
+  delivery, even if its descriptor has been evicted. The reader checks
+  the file size before using a mapping in each batch. **Keep files stable
+  for the lifetime of the reader.** Truncating a live mapping can cause
   SIGBUS. Choose `.pread` or a queued method to avoid file mappings
   for payload access.
 - `method=.auto` starts with synchronous positioned reads. Require a path
@@ -143,6 +147,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits. `mapped_bytes` counts
   bytes copied from a mapped file into the packed destination.
+  `borrowed_bytes` counts bytes provided directly from a file mapping.
 
 ## Reproduce the synthetic CPU benchmark
 
@@ -187,8 +192,10 @@ which method precedes each test. Setup includes copying the paths into
 a new reader. The first batch pays for any deferred queue construction
 and allocation.
 First and elapsed include checksumming. The first three percentiles
-cover batch waits. The next three include the checksum. The final columns count
-accepted read-ahead hints and bytes copied from a mapping. Use enough
+cover batch waits. The next three include the checksum. Page faults for
+borrowed bytes can occur during that checksum. The final columns count
+accepted read-ahead hints, bytes copied from a mapping and bytes borrowed
+in place. Use enough
 batches for the requested tail. CPU time is
 process time. High-water memory and open descriptors include the whole
 process, including other readers held for reuse. Cold runs call fsync

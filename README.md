@@ -3,7 +3,7 @@
 **Read batches of files, indexed samples or large sequential windows in Mojo.**
 
 Give Flywheel a list of files and request whole files or byte ranges in
-any order. Each batch arrives in one reusable buffer on the CPU or GPU.
+any order. Each batch arrives as one contiguous view on the CPU or GPU.
 For a sequential scan, open one file and consume a window at a time.
 
 ## When should I use it?
@@ -69,8 +69,9 @@ def main() raises:
 
 `batch[i]` borrows request i. `batch.bytes` is their concatenation and
 `batch.samples[i]` records the file, source offset, start in the batch
-and count. Use the bytes before changing the reader. Copy only what
-you need to retain. The default limit is 8 MiB and 4,096 samples per call.
+and count. A contiguous CPU batch can borrow the file mapping directly.
+Use the bytes before changing the reader. Copy only what you need to
+retain. The default limit is 8 MiB and 4,096 samples per call.
 For a complete example that mixes whole files with indexed reads, try
 `pixi run --locked app examples/batches.mojo README.md pixi.toml`.
 [Whole files and read-ahead](examples/batches.mojo) · [Limits and errors](docs/batches.md)

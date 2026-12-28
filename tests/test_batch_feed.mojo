@@ -13,7 +13,7 @@ from flywheel import (
     ReadMethod,
     TransferKind,
 )
-from test_batches import byte_at, size, write
+from test_batches import byte_at, check, size, write
 
 
 def exercise(
@@ -173,6 +173,33 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
         assert_equal(a[0], byte_at(1, i))
 
 
+def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
+    var reader = BatchReader(
+        paths.copy(), method=.mmap, max_open=1, max_bytes=128
+    )
+    var first = [Sample(1, 17, 128)]
+    check(reader.read(first), first)
+    var feed = BatchFeed(ctx, reader, slots=1, share=share)
+    var result = List[Byte](length=128, fill=0)
+
+    def collect(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {mut result}:
+        assert_equal(len(data), len(result))
+        # SAFETY: the feed drains before result is read or released.
+        device.enqueue_copy(result.unsafe_ptr(), data)
+
+    feed.for_each(reader, [Sample(2, 13, 64), Sample(2, 77, 64)], 2, collect)
+    for i in range(len(result)):
+        assert_equal(result[i], byte_at(2, 13 + i))
+    # Only CPU results may borrow directly from the file.
+    assert_equal(reader.stats().borrowed_bytes, 128)
+    assert_equal(reader.stats().mapped_bytes, 128)
+    check(reader.current(), first)
+
+
 def reuse_busy_slot(
     ctx: DeviceContext[], paths: List[String], share: Bool
 ) raises:
@@ -232,10 +259,12 @@ def main() raises:
             paths.append(path^)
         drop_pending(ctx, paths)
         nested(ctx, paths)
+        mapped_input(ctx, paths, False)
         reuse_busy_slot(ctx, paths, False)
         var modes: List[ReadMethod] = [.auto, .pread, .mmap]
         for arg in argv()[1:]:
             if arg == "share":
+                mapped_input(ctx, paths, True)
                 reuse_busy_slot(ctx, paths, True)
                 exercise(ctx, paths, .auto, 2, True)
             else:

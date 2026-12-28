@@ -69,11 +69,17 @@ struct _Slot(Movable):
     var storage: ArcPointer[Region]
     var samples: List[SampleInfo]
     var used: Int
+    var allow_view: Bool
+    var source: Optional[ArcPointer[Region]]
+    var start: Int
 
-    def __init__(out self, capacity: Int) raises:
+    def __init__(out self, capacity: Int, *, allow_view: Bool = False) raises:
         self.storage = ArcPointer(Region(-1, capacity))
         self.samples = []
         self.used = 0
+        self.allow_view = allow_view
+        self.source = None
+        self.start = 0
 
 
 union _Handle(Movable):
@@ -101,7 +107,7 @@ struct _Mapped(Movable):
 
     var file: Int
     var start: Int
-    var region: Region
+    var region: ArcPointer[Region]
 
     def __init__(out self, entry: _Entry, offset: Int, limit: Int) raises:
         var page = Int(external_call["getpagesize", Int32]())
@@ -109,22 +115,24 @@ struct _Mapped(Movable):
             raise Error("Could not determine mapping alignment")
         self.file = entry.file
         self.start = 0 if entry.size <= limit else offset - offset % page
-        self.region = Region(
-            entry.handle.fd(),
-            min(entry.size - self.start, limit + offset % page),
-            self.start,
+        self.region = ArcPointer(
+            Region(
+                entry.handle.fd(),
+                min(entry.size - self.start, limit + offset % page),
+                self.start,
+            )
         )
 
     def contains(self, file: Int, offset: Int, count: Int) -> Bool:
         return (
             self.file == file
             and offset >= self.start
-            and offset - self.start <= self.region.length - count
+            and offset - self.start <= self.region[].length - count
         )
 
     def read(self, offset: Int, dst: MutSpan[Byte, _]):
         var pos = offset - self.start
-        dst.copy_from(self.region.bytes()[pos : pos + len(dst)])
+        dst.copy_from(self.region[].bytes()[pos : pos + len(dst)])
 
 
 @fieldwise_init
@@ -137,6 +145,7 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var peak_pending: Int
     var hints: Int
     var mapped_bytes: Int
+    var borrowed_bytes: Int
 
 
 struct _CachedReads(Movable):
@@ -309,7 +318,7 @@ struct _Engine(Movable):
         # Match the cacheable scan horizon of FileWindows. This mapping
         # covers file pages, not an additional anonymous staging area.
         self.map_limit = max(capacity, min(32 * capacity, 256 << 20))
-        self.stats = BatchStats(0, 0, 0, 0, 0, 0)
+        self.stats = BatchStats(0, 0, 0, 0, 0, 0, 0)
         self.poisoned = False
         self.automatic = method == .auto and CompilationTarget.is_linux()
         self.probe_in = 0
@@ -862,10 +871,19 @@ struct _Engine(Movable):
                         raise Error(
                             t"file {file}: mapping at {offset}, count {n}: {e}"
                         )
-                self.mapping.value().read(
-                    offset, slot.storage[].bytes()[start : start + n]
-                )
-                self.stats.mapped_bytes += n
+                guard case .some(ref mapped) = self.mapping else:
+                    raise Error("Missing file mapping")
+                if slot.allow_view and at == len(requests) and n == slot.used:
+                    # The complete CPU batch is one interval. The next
+                    # submit can evict this mapping before current() ends.
+                    slot.source = mapped.region.copy()
+                    slot.start = offset - mapped.start
+                    self.stats.borrowed_bytes += n
+                else:
+                    mapped.read(
+                        offset, slot.storage[].bytes()[start : start + n]
+                    )
+                    self.stats.mapped_bytes += n
             else:
                 var dst = slot.storage[].bytes()[start : start + n]
                 var rc = pread_all(entry.handle.fd(), dst, offset, n)
@@ -907,6 +925,7 @@ struct _Engine(Movable):
         """Issue the planned group once its destination is writable."""
         slot.samples.clear()
         slot.used = 0
+        slot.start = 0
         var t = perf_counter_ns() if self.cached.measuring else 0
         try:
             self._issue(slot, requests, hinted=hinted)
@@ -976,6 +995,9 @@ struct BatchReader(Movable):
                 "Call finish() or cancel() before requesting another batch"
             )
 
+    def _next_slot(self) -> Int:
+        return 1 if self._current == 0 else 0
+
     def _start(
         mut self,
         requests: ImmSpan[Sample, _],
@@ -985,11 +1007,11 @@ struct BatchReader(Movable):
     ) raises:
         self._idle()
         if not keep:
-            self._current = -1
+            self._release()
         self._io.plan(requests, overlap=overlap)
-        var index = 1 if self._current == 0 else 0
+        var index = self._next_slot()
         if index == len(self._slots):
-            self._slots.append(_Slot(self._io.capacity))
+            self._slots.append(_Slot(self._io.capacity, allow_view=True))
         self._io.start(self._slots[index], requests)
         self._pending = True
 
@@ -1001,7 +1023,14 @@ struct BatchReader(Movable):
         """Drain and discard the submitted batch. A read error still raises."""
         if self._pending:
             self._pending = False
+            var index = self._next_slot()
+            self._slots[index].source = None
             self._io.drain()
+
+    def _release(mut self):
+        if self._current >= 0:
+            self._slots[self._current].source = None
+            self._current = -1
 
     def current(self) raises -> Batch[_WindowOrigin[origin_of(self)]]:
         """Borrow the most recently completed batch."""
@@ -1009,19 +1038,19 @@ struct BatchReader(Movable):
             raise Error("No completed batch")
         ref slot = self._slots[self._current]
         comptime origin = _WindowOrigin[origin_of(self)]
-        # SAFETY: this slot is complete, never the one being filled. Narrow
-        # both borrows to the same reader interior, invalidated on mutation.
-        var data = slot.storage[].bytes().unsafe_ptr().unsafe_mut_cast[False]()
+        # SAFETY: this slot holds the complete range and its metadata,
+        # never the slot being filled. It keeps either region alive. Both
+        # views borrow the reader interior, invalidated on mutation.
+        var data: ImmSpan[Byte, origin]
+        if case .some(ref source) = slot.source:
+            var mapped = source[].bytes().as_imm()
+            data = mapped.unsafe_origin_cast[origin]()
+        else:
+            var packed = slot.storage[].bytes().as_imm()
+            data = packed.unsafe_origin_cast[origin]()
         return Batch[origin](
-            Span(
-                unsafe_ptr=data.unsafe_origin_cast[origin](), length=slot.used
-            ),
-            Span(
-                unsafe_ptr=slot.samples.unsafe_ptr().unsafe_origin_cast[
-                    origin
-                ](),
-                length=len(slot.samples),
-            ),
+            data[slot.start : slot.start + slot.used],
+            Span(slot.samples).unsafe_origin_cast[origin](),
         )
 
     def finish(
@@ -1031,8 +1060,9 @@ struct BatchReader(Movable):
         if not self._pending:
             raise Error("Call submit() first")
         self._pending = False
-        var index = 1 if self._current == 0 else 0
+        var index = self._next_slot()
         self._io.finish(self._slots[index])
+        self._release()
         self._current = index
         return self.current()
 

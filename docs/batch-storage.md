@@ -10,14 +10,18 @@ a writable byte. Overlapping inputs still get separate output ranges.
 | --- | --- | --- |
 | Open file | File cache and a shared reference per queued operation | A drained generation can be evicted |
 | Kernel write | A loan owns a reference to the region and its disjoint destination | Collect the completion, including any error. Publish only after every read succeeds |
-| CPU use | `Batch` borrows both byte and boundary spans from the completed slot | Last use of the borrow before the next mutating call. Copy a slice to retain it |
+| CPU use | `Batch` borrows both spans from the completed slot. It holds a reference to the source mapping for an in-place result | Last use of the borrow before the next mutating call. Copy a slice to retain it |
 | Pinned upload | Feed owns the slot and registration | The upload event releases the host bytes. A separate consumer event or stream order protects the device bytes |
 | Shared device view | The device aliases the host pages | The event **after** the last consumer operation releases the host slot |
 | Error or drop | An outstanding loan or GPU fence still protects the pages | Cancel and drain. A lost kernel completion quarantines the queue. A failed final GPU drain aborts before freeing live pages. See [failure handling](file-windows.md#terminal-failures) |
 
 `pread` and buffered io_uring copy from the page cache into the final
-positions. The mapped batch path copies the selected ranges once from
-the source mapping. A CPU FileWindows mapping can be consumed in place.
+positions. A single merged interval can serve a CPU batch directly
+from the file mapping. The slot holds its own reference until the
+reader replaces or discards the result. The next submission can
+evict the mapping from the cache without invalidating `current()`.
+All other mapped batches copy each requested byte once into the host
+slot. A CPU FileWindows mapping can also be consumed in place.
 Direct I/O can require aligned scratch and a copy. All device paths use
 host storage. A pinned slot sends the useful prefix once per upload.
 The shared path has no explicit payload upload. It can still generate
@@ -68,6 +72,14 @@ from that pread case. The queued methods still allocate shared handles
 when files turn over. An outstanding queued batch of 32 raised the region's
 reference count from 1 to 33, or 17 when the file limit forced an early
 drain. Cancellation returned it to 1.
+
+On the first 9955WX, a separate run read a warm 4 MiB mapping in
+64 ranges per batch. A contiguous batch raised the mapping's reference
+count from one to two. Submitting another on the same mapping raised it
+to three and cancellation returned it to two. Permuting those ranges
+required packing and kept the count at one. With both layouts, adding
+100 batches after warmup added no calls to the Mojo aligned allocator
+or free function. The mapping itself needs one shared owner allocation.
 
 On the second RTX 5080, 20 and 30 total sends through two 128 KiB slots
 each made two driver host registrations and two unregisters. Both
