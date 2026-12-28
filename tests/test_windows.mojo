@@ -1,6 +1,6 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
-from flywheel import DeviceConsumer, FileWindows, ReadMethod
+from flywheel import DeviceConsumer, FileWindows, HostWindow, ReadMethod
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from std.math import ceildiv
@@ -299,6 +299,36 @@ def parallel_stream(path: String) raises:
             multi.for_each(ctx, part)
             assert_equal(pos, _SIZE)
             check(Span(bytes), 0)
+
+
+def backpressure(path: String, share: Bool) raises:
+    # A mapped file stays selected throughout the scan. A callback can
+    # still have at most one preceding consumer in flight on this stream.
+    comptime width = 4096
+    var ctx = DeviceContext()
+    var mode = ReadMethod.pread if share else ReadMethod.mmap
+    var src = FileWindows(path, method=mode, window_bytes=width)
+    src.attach(ctx, share=share)
+    var host = HostWindow[.uint8](ctx, 128 * width)
+    for i in range(len(host)):
+        host.span()[i] = 0
+    var lag = width if share else 2 * width
+
+    def collect(
+        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+    ) raises {mut host, imm lag}:
+        if offset >= lag:
+            var start = offset - lag
+            check(host.span()[start : start + width], start)
+        if offset == len(host):
+            raise Error("Stop after 128 windows")
+        # SAFETY: disjoint destinations. The event for the next upload
+        # follows this copy. On shared pages it follows this callback.
+        ctx.enqueue_copy(host.span().unsafe_ptr().unsafe_offset(offset), data)
+
+    with assert_raises(contains="Stop after 128 windows"):
+        src.for_each(ctx, collect)
+    check(host.span(), 0)
 
 
 def early_drop(path: String, mode: ReadMethod) raises:
@@ -620,6 +650,9 @@ def run(path: String) raises:
     if with_gpu:
         comptime if _GPU:
             parallel_stream(path)
+            backpressure(path, False)
+            if share:
+                backpressure(path, True)
     for mode in modes:
         host(path, mode)
         for _ in range(4):

@@ -395,9 +395,9 @@ struct FileWindows(Movable):
 
         A range larger than the available window gets a temporary mapping.
         """
-        self._select(pos, minimum, uploaded=False)
+        self._select(pos, minimum, released=False)
 
-    def _select(mut self, pos: Int, minimum: Int, *, uploaded: Bool) raises:
+    def _select(mut self, pos: Int, minimum: Int, *, released: Bool) raises:
         self._check_range(pos, minimum)
         if (
             self._start <= pos
@@ -407,7 +407,7 @@ struct FileWindows(Movable):
             return
         # A pinned stream can release the host slot as soon as its copy
         # completes. Shared pages still need the last consumer to finish.
-        if not uploaded:
+        if not released:
             self.synchronize()
         if case .some(ref device) = self._device:
             device.cache = None
@@ -796,12 +796,13 @@ struct FileWindows(Movable):
             ctx = device.ctx.copy()
         else:
             raise Error("No accelerator target")
-        var copied: Optional[DeviceEvent] = None
-        if self._size > self._width and self.transfer_kind() == .pinned:
+        var shared = self.transfer_kind() == .shared
+        var released: Optional[DeviceEvent] = None
+        if self._size > self._width:
             try:
-                copied = ctx.create_event()
+                released = ctx.create_event()
             except:
-                # The ordinary select path drains the stream before reuse.
+                # The loop can still throttle submissions with a stream wait.
                 pass
         try:
             if self._single_upload():
@@ -809,20 +810,24 @@ struct FileWindows(Movable):
                 self.prefetch(0)
             var pos = 0
             while pos < self._size:
-                var uploaded = False
                 if pos:
-                    if case .some(ref event) = copied:
+                    # A mapping can stay selected for the entire file.
+                    # Bound queued work even when _select is a no-op.
+                    if case .some(ref event) = released:
                         event.synchronize()
-                        uploaded = True
-                self._select(pos, 1, uploaded=uploaded)
+                    else:
+                        self.synchronize()
+                self._select(pos, 1, released=pos != 0)
                 var count = min(self._limit - pos, self._width)
                 var data = self.enqueue(pos, count)
-                if case .some(ref event) = copied:
-                    # Kernels consume an independent device allocation on
-                    # this stream. Keep the binding pending for the final
-                    # drain, including on any read or callback failure.
-                    ctx.stream().record_event(event)
+                if not shared:
+                    if case .some(ref event) = released:
+                        ctx.stream().record_event(event)
                 body(ctx, pos, data)
+                if shared:
+                    if case .some(ref event) = released:
+                        # The kernel still reads the host pages.
+                        ctx.stream().record_event(event)
                 pos += count
                 self.prepare_next()
         except e:

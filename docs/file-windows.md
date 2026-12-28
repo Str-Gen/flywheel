@@ -155,11 +155,13 @@ of device memory until the selection changes, the device is reattached
 or the source is dropped. Shared pages need no upload. An explicit
 `prefetch` can cache a larger pinned staging window.
 
-On a pinned multi-window scan, Flywheel records an event after each
-upload. Once the copy completes, the host can reuse the staging slot
-while kernels still consume the independent device buffer. Shared pages
-stay in use through the last consumer. Without an upload event the
-reader waits for the stream before replacing the window.
+On a multi-window scan, Flywheel records an event after each upload.
+Once the copy completes, the host can reuse the staging slot while
+kernels still consume the independent device buffer. Even when a
+mapping stays selected for the whole scan, at most one earlier callback's
+work can still be running at the next callback. For shared pages the
+event follows the consumer, so those pages stay live through the last
+kernel. Without an event the reader waits for the stream between windows.
 Both keep the first error and wait for queued work before raising it.
 `for_each` attaches `ctx` with the default policy if nothing is attached, and
 the source stays attached. After `attach(ctx, share=True)` it keeps sharing.
