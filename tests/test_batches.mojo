@@ -151,6 +151,23 @@ def cached_choice() raises:
         assert_equal(trial.method == .uring, cost == 50)
 
 
+def collisions(paths: List[String], mode: ReadMethod) raises:
+    # Every file would land at the same index with a modulo-only cache.
+    var reader = BatchReader(
+        paths.copy(), method=mode, max_open=4, depth=4, max_bytes=65536
+    )
+    var group: List[Sample] = [Sample(1), Sample(5), Sample(9), Sample(13)]
+    for _ in range(8):
+        check(reader.read(group), group)
+    assert_equal(reader.stats().opens, 4)
+    if mode == .direct or mode == .uring:
+        assert_equal(reader.stats().peak_pending, 4)
+        # A miss after a full queue must not invalidate any started read.
+        group.append(Sample(17))
+        check(reader.read(group), group)
+        assert_equal(len(reader._io.files), 4)
+
+
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
     var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
@@ -202,6 +219,7 @@ def main() raises:
         for arg in argv()[1:]:
             modes.append(ReadMethod.parse(arg))
         for mode in modes:
+            collisions(paths, mode)
             for depth in [1, 16]:
                 exercise(paths, mode, depth)
     finally:

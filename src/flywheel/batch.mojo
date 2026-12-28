@@ -158,6 +158,8 @@ struct _Engine(Movable):
     var max_open: Int
     var depth: Int
     var files: List[Optional[_Entry]]
+    var locations: List[Int32]
+    var victim: Int
     var generation: UInt64
     var queue: Optional[Reads]
     var stats: BatchStats
@@ -202,6 +204,13 @@ struct _Engine(Movable):
         self.files = List[Optional[_Entry]](
             length=self.max_open, fill_with=lambda i: Optional[_Entry]()
         )
+        # One small inverse index when the catalogue cannot fit. A Dict
+        # of open files would allocate repeatedly under heavy eviction.
+        self.locations = List[Int32](
+            length=len(self.paths) if len(self.paths) > self.max_open else 0,
+            fill=-1,
+        )
+        self.victim = 0
         self.generation = 1
         self.queue = None
         self.stats = BatchStats(0, 0, 0, 0)
@@ -246,13 +255,34 @@ struct _Engine(Movable):
             self.retry = True
             raise failure^
 
+    def _victim(mut self) raises -> Int:
+        # Skip live handles. Only a full set of queued files can force a
+        # drain. Advancing the cursor avoids rescanning a busy prefix.
+        for _ in range(self.max_open):
+            var index = self.victim
+            self.victim = (index + 1) % self.max_open
+            if case .some(ref old) = self.files[index]:
+                if old.generation == self.generation:
+                    continue
+            return index
+        self.drain()
+        return self.victim
+
     def _open(mut self, file: Int) raises -> Int:
-        var index = file % self.max_open
+        var rotating = len(self.locations) != 0
+        var index: Int
+        if rotating:
+            index = Int(self.locations[file])
+            if index >= 0:
+                return index
+            index = self._victim()
+        else:
+            index = file
         if case .some(ref old) = self.files[index]:
             if old.file == file:
                 return index
-            if old.generation == self.generation:
-                self.drain()
+            if rotating:
+                self.locations[old.file] = -1
             self.files[index] = None
         var handle: _Handle
         var size: Int
@@ -268,6 +298,8 @@ struct _Engine(Movable):
             handle = .queued(queued^)
         self.stats.opens += 1
         self.files[index] = _Entry(file, handle^, size, 0)
+        if rotating:
+            self.locations[file] = Int32(index)
         return index
 
     def _switch(mut self, method: ReadMethod) raises:
@@ -276,7 +308,10 @@ struct _Engine(Movable):
         if self.method == method:
             return
         for i in range(len(self.files)):
-            self.files[i] = None
+            if case .some(ref old) = self.files[i]:
+                if len(self.locations):
+                    self.locations[old.file] = -1
+                self.files[i] = None
         self.queue = None
         self.method = .pread
         if method != .pread:
