@@ -1,4 +1,4 @@
-"""Bounded file windows for host and accelerator pipelines."""
+"""Ordered batches and bounded file windows for CPUs and accelerators."""
 from .source import DeviceConsumer, FileWindows, Window
 from .host import HostCopy, HostWindow
 from .link import DeviceLink

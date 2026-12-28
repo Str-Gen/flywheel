@@ -19,12 +19,12 @@ For a sequential scan, open one file and consume a window at a time.
 | Allocate one reusable host buffer for GPU copies | `HostWindow` |
 | Move buffers between two GPUs, even without peer access | `DeviceLink` |
 
-**You probably don't need it if:**
+**When to use something simpler**
 
-- the file is small. `open(path, "r")` and a normal read are simpler.
-- the input is a pipe or socket, or the file changes while you read it.
+- For one small file, try `open(path, "r")` and a normal read.
+- For pipes, sockets or files that change while you read them, use another reader.
   Flywheel needs a regular file that stays the same.
-- you want to write files. Flywheel only reads them.
+- For writes, use another library. Flywheel only reads files.
 
 Flywheel gives you bytes. Parsing and decompression are up to you.
 
@@ -71,6 +71,8 @@ def main() raises:
 `batch.samples[i]` records the file, source offset, start in the batch
 and count. Use the bytes before changing the reader. Copy only what
 you need to retain. The default limit is 8 MiB and 4,096 samples per call.
+For a complete example that mixes whole files with indexed reads, try
+`pixi run --locked app examples/batches.mojo README.md pixi.toml`.
 [Whole files and read-ahead](examples/batches.mojo) · [Limits and errors](docs/batches.md)
 
 ### Process groups on the CPU
@@ -302,9 +304,9 @@ Neither call includes lookahead. If records can cross windows, use `select`,
 
 ## Three rules to remember
 
-1. **A window lasts until you next change the source.** The buffers are
-   reused, so `next_window`, `select`, `seek`, `enqueue` and similar calls end
-   it. Using old bytes after that is a compile error:
+1. **Borrowed bytes last until you next change the reader.** The buffers are
+   reused, so `read`, `submit`, `next_window`, `select`, `seek`, `enqueue` and
+   similar calls end the borrow. Using stale data gives the compile error
    `use of invalidated interior reference`. Copy what you need to keep.
 2. **Device data lasts until your function returns.** Queue all work on the
    `ctx` you were given and don't keep `data`. The compiler does not catch
@@ -341,6 +343,11 @@ but a program runs without kernel support unless you ask for `uring` or
   It can use `pread` without ring support. A GPU that shares memory with
   the CPU can use a mapping when attached before the first read.
   [How the choice works](docs/file-windows.md#automatic-selection)
+- `BatchReader` starts with positioned reads and can change methods between
+  batches. Linux choices depend on cache residency, order, alignment and
+  measured delivery time. Check `reader.method()` after a read, and
+  `reader.fallback_reason()` for a failed automatic selection.
+  [Batch scheduling and limits](docs/batches.md#limits)
 - `uring` and `direct` raise an error instead of falling back. They need
   Linux 5.6 or newer.
 
@@ -433,6 +440,35 @@ tuning.
 
 ## API at a glance
 
+**`BatchReader(paths^, *, method=.auto, max_bytes=8 << 20, max_samples=4096, max_open=64, depth=128)`**
+
+Use a `List[String]` for paths. Pass a list or span of `Sample(file)` or
+`Sample(file, offset, count)` requests. Each returned `Batch` borrows both
+its `bytes` and its `samples` from the reader. Each `SampleInfo` has the
+original `file` and `offset`, the packed `start` and the byte `count`.
+
+| Member | What it does |
+| --- | --- |
+| `read(requests)` | Load one ordered batch. Use `batch[i]` for the bytes of request i |
+| `for_each(requests, batch_size, body)` | Call `body(batch)` with each group, including a short tail |
+| `submit(requests)`, `current()` | Start the next batch, then borrow the previous result again |
+| `finish()`, `cancel()` | Wait for the submission and publish or discard it |
+| `method()`, `fallback_reason()`, `max_bytes()` | Inspect read policy and slot capacity |
+| `stats()` | Get `BatchStats` with opens, reads, logical bytes, peak pending requests, hints and mapped bytes |
+
+**`BatchFeed(ctx, reader, *, slots=2, share=False, overlap=True)`**
+
+The callback receives `(ctx, samples, data)`. Its arguments are
+`DeviceContext[]`, `List[SampleInfo]` and `DeviceBuffer[.uint8]`.
+
+| Member | What it does |
+| --- | --- |
+| `for_each(reader, requests, batch_size, body)` | Deliver groups to the device and drain |
+| `send(reader, requests, body)` | Queue one batch and return after the callback |
+| `prepare(reader, requests)`, `consume(body)` | Split host preparation from device delivery |
+| `synchronize()`, `cancel()` | Wait for queued work. Cancel also discards prepared input |
+| `overlaps()`, `transfer_kind(slot=0)` | Inspect the upload stream and registration policy |
+
 **`FileWindows(path, *, method=.auto, window_bytes=8 << 20, lookahead=0, readers=1)`**
 
 | Member | What it does |
@@ -478,6 +514,8 @@ All three print as the plain name, such as `mmap`. `ReadMethod` and
 
 ## More documentation
 
+- [Ordered batches](docs/batches.md) covers ownership, limits, automatic
+  selection, multi-device input and benchmark commands.
 - [FileWindows in detail](docs/file-windows.md): read-ahead, parallel readers,
   alignment and device transfers
 - [DeviceLink in detail](docs/device-link.md): transfer rules and staging
@@ -490,8 +528,12 @@ With [pixi](https://pixi.sh) installed, run these from the repository root:
 
 ```sh
 pixi run --locked test            # CPU tests
-pixi run --locked test-package    # the same tests on the compiled package
+pixi run --locked test-batches    # requests, bounds, callbacks and cancellation
+pixi run --locked test-reads      # wait failure injection, needs io_uring
+pixi run --locked test-package    # window and batch tests on the compiled package
 pixi run --locked test-gpu        # needs a GPU
+pixi run --locked test-batch-feed # uploads, early exits and two feeds
+pixi run --locked test-batch-feed-package
 pixi run --locked test-link       # DeviceLink, needs a GPU
 pixi run --locked test-readme     # every example above, needs a GPU
 pixi run --locked test-compile-fail  # misuse the compiler must reject
@@ -501,7 +543,9 @@ pixi run --locked bench /path/to/file gpu
 ```
 
 Add `--uring --direct` to `test` or `test-gpu` to require those methods on
-Linux. `pixi run --locked build` writes Flywheel and `io_uring` to `build/` as
+Linux. For the batch tests, pass `uring direct`. Append `share` to the
+batch feed tests to require shared host pages.
+`pixi run --locked build` writes Flywheel and `io_uring` to `build/` as
 compiled packages. Use both with `-I build` and the same compiler version.
 
 The Conda build checks [modular-community](https://prefix.dev/channels/modular-community)

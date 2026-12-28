@@ -6,6 +6,10 @@ from flywheel import BatchReader, Sample
 
 def main() raises:
     var args = argv()
+    if len(args) != 3:
+        raise Error(
+            "Pass two files of at least three bytes each, up to 8 MiB combined"
+        )
     var files = BatchReader([String(args[1]), String(args[2])])
     var batch = files.read([Sample(1), Sample(0)])
     print(len(batch), len(batch.bytes))

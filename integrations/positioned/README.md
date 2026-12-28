@@ -1,5 +1,10 @@
 # Positioned reads into a Flywheel stream
 
+For an ordered batch of whole files or ranges with preserved sample
+boundaries, start with [BatchReader and BatchFeed](../../docs/batches.md).
+This lower-level example takes an already open file and a caller-supplied
+`PositionedReader`. A single range can span several device callbacks.
+
 Use this optional module on Linux when an application knows which
 ranges it needs. It joins two existing contracts. `PositionedReader` owns
 the file I/O queue and writes to a caller-supplied span. `PositionedFeed`
