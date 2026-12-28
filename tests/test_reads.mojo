@@ -1,8 +1,10 @@
 """A broken completion wait must leave storage in the queue."""
 
 from std.memory import ArcPointer
+from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises
 
+from flywheel import FileWindows
 from flywheel._posix import Region
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
@@ -12,11 +14,46 @@ def broken(mut queue: ReadQueue[_Loan]) raises -> Optional[Finished[_Loan]]:
     raise Error("injected wait failure")
 
 
+def quarantine(path: String) raises:
+    with open(path, "w") as f:
+        f.write("abc")
+    var src = FileWindows(path, method=.uring)
+    src._fallback = True
+    ref queue = src._reads.value()
+    _ = queue.start(src._file, 0, src._storage, 0, 3)
+    with assert_raises(contains="injected"):
+        _ = queue.wait[broken]()
+    var dst = List[Byte](length=3, fill=0)
+    with assert_raises(contains="Reopen"):
+        src.read_into(0, dst)
+    with assert_raises(contains="Reopen"):
+        src.use_mapping()
+    assert_equal(src._storage.count(), 2)
+
+
 def main() raises:
+    var tmp = TemporaryDirectory()
+    try:
+        quarantine(String(t"{tmp.name}/data"))
+    finally:
+        tmp.__exit__()
     var file = OpenFile("/dev/zero")
     var storage = ArcPointer(Region(-1, 4096))
     var reads = Reads(direct=False, depth=1)
+    with assert_raises():
+        _ = reads.start(file, -1, storage, 0, 4096)
+    assert_equal(reads.pending(), 0)
+    assert_equal(storage.count(), 1)
+    # A refused kernel read must return its loan and leave the queue usable.
+    var directory = OpenFile(".")
+    _ = reads.start(directory, 0, storage, 0, 4096)
+    with assert_raises():
+        _ = reads.wait().take()
+    assert_equal(storage.count(), 1)
     _ = reads.start(file, 0, storage, 0, 4096)
+    var scratch = List[Byte](length=1, fill=1)
+    with assert_raises(contains="pending"):
+        reads.read_now(file, 0, scratch)
     with assert_raises(contains="injected"):
         _ = reads.wait[broken]()
     assert_equal(reads.pending(), 1)

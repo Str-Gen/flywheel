@@ -263,6 +263,10 @@ struct FileWindows(Movable):
 
     def _finish(mut self) raises:
         """Wait for any lookahead and keep its bytes for the next select."""
+        if case .some(ref reads) = self._reads:
+            # A failed foreground wait can leave a loan even with no
+            # lookahead. Neither fallback nor a device may reuse its bytes.
+            reads.check()
         if case .reading(_, var id) = self._idle:
             _ = self._wait(id)
 

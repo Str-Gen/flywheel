@@ -141,8 +141,7 @@ struct Reads(Movable):
         submit: Bool = True,
     ) raises -> RequestId:
         comptime if _LINUX:
-            if self._failed:
-                raise Error("Completion wait failed. Reopen the reader")
+            self.check()
             var id = self._queue.read(
                 file._file, FileRange(offset, loan.length), loan^
             )
@@ -155,6 +154,11 @@ struct Reads(Movable):
     def submit(mut self):
         comptime if _LINUX:
             self._queue.submit()
+
+    def check(self) raises:
+        """A lost wait quarantines the queue and all of its destinations."""
+        if self._failed:
+            raise Error("Completion wait failed. Reopen the reader")
 
     def pending(self) -> Int:
         comptime if _LINUX:
@@ -169,8 +173,7 @@ struct Reads(Movable):
     ](mut self) raises -> Finished[_Loan]:
         """Hand back one loan, or quarantine the queue on terminal failure."""
         comptime if _LINUX:
-            if self._failed:
-                raise Error("Completion wait failed. Reopen the reader")
+            self.check()
             try:
                 if case .some(var done) = collect(self._queue):
                     return done^
@@ -194,6 +197,8 @@ struct Reads(Movable):
         mut self, file: OpenFile, offset: Int, dst: MutSpan[Byte, _]
     ) raises:
         """Fill dst before returning. Nothing else may be pending."""
+        if self.pending():
+            raise Error("Finish pending reads before lending caller storage")
         _ = self._start(file, offset, _Loan(dst, None))
         var done: Finished[_Loan]
         try:
