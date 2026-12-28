@@ -78,8 +78,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 
 ## Reproduce the synthetic CPU benchmark
 
-Use Linux with a working ring. Allow space for the fixture in the first
-argument (a directory on the filesystem of interest). For example:
+Run on Linux. The benchmark reports unavailable ring and direct controls
+and still tests the automatic path. Allow space for the fixture in the first
+argument (a directory on the filesystem of interest).
 
 ```sh
 pixi run --locked build-batches
@@ -105,10 +106,12 @@ patterns without decoding any format.
 
 The untimed passes check every byte and boundary against a generator
 for each BatchReader method being timed.
-Timed passes checksum the whole payload and rotate method order. Setup
+Timed passes checksum the whole payload and vary method order to balance
+which method precedes each test. Setup
 includes path copies and queue construction on the first reader pass.
 First and elapsed include checksumming. The first three percentiles
-cover batch waits. The final three include the checksum. Use enough
+cover batch waits. The next three include the checksum. The final column
+counts accepted read-ahead hints. Use enough
 batches for the requested tail. CPU time is
 process time. High-water memory and open descriptors include the whole
 process, including other readers held for reuse. Cold runs call fsync

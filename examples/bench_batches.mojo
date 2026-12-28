@@ -10,7 +10,7 @@ from std.testing import assert_equal
 from std.time import perf_counter_ns
 
 from flywheel import BatchReader, FileWindows, ReadMethod, Sample
-from io_uring import FileRange, PositionedReader
+from io_uring import DirectFile, FileRange, PositionedReader
 
 
 def byte_at(record: Int, i: Int) -> Byte:
@@ -331,6 +331,7 @@ def measure(
         times[steps // 2],
         times[steps * 95 // 100],
         times[steps * 99 // 100],
+        stats.hints - previous.hints,
         sep=",",
     )
 
@@ -385,8 +386,22 @@ def main() raises:
         var data = Fixture(tmp.name, layout, n, width, order)
         data.verify(width, layout, group, .auto)
         data.verify(width, layout, group, .pread)
-        data.verify(width, layout, group, .uring)
-        if temp == "cold":
+        var ring = True
+        try:
+            _ = BatchReader([], method=.uring, depth=depth)
+        except e:
+            ring = False
+            print("skipping ring controls", e)
+        if ring:
+            data.verify(width, layout, group, .uring)
+        var direct = ring and temp == "cold"
+        if direct:
+            try:
+                _ = DirectFile(data.paths[0])
+            except e:
+                direct = False
+                print("skipping direct control", e)
+        if direct:
             data.verify(width, layout, group, .direct)
         print(
             "verified",
@@ -401,26 +416,31 @@ def main() raises:
             data.expected,
         )
         metadata(data.paths)
-        var modes: List[String] = ["auto", "pread", "uring", "sync"]
-        if len(data.paths) == 1:
-            modes.append("raw")
+        var modes: List[String] = ["auto", "pread", "sync"]
+        if ring:
+            modes.append("uring")
+            if len(data.paths) == 1:
+                modes.append("raw")
         if layout != "robot" and (len(data.paths) == 1 or n <= 1024):
             modes.append("mapped")
             if order == "seq" or n <= 1024 or len(data.paths) > 1:
                 modes.append("windows")
-        if temp == "cold":
+        if direct:
             modes.append("direct")
         var saved = List[Optional[BatchReader]](
             length=len(modes), fill_with=lambda i: Optional[BatchReader]()
         )
         print(
-            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns"
+            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns,hints"
         )
         for trial in range(reps):
             for i in range(len(modes)):
-                var index = (i + trial // 2) % len(modes)
-                if trial % 2:
-                    index = len(modes) - index - 1
+                # Balance predecessor effects. Rotating a fixed sequence
+                # always gives a method the same warmed or displaced cache.
+                var n = len(modes)
+                var j = n - i - 1 if n % 2 and (trial // n) % 2 else i
+                var shift = (j + 1) // 2 if j % 2 else n - j // 2
+                var index = (trial + shift) % n
                 measure(
                     data,
                     saved[index],
