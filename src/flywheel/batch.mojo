@@ -107,6 +107,12 @@ struct _Entry(Movable):
     var size: Int
     var generation: UInt64
 
+    def evicted(self) -> Int32:
+        # A nonnegative location names an open slot. Use the negative
+        # half for sizes so repeated passes need no extra catalogue.
+        # -1 means probe again, including empty and very large files.
+        return Int32(-1 - self.size) if self.size <= Int(Int32.max) else -1
+
 
 struct _Mapped(Movable):
     """One bounded, read-only source window shared by consecutive reads."""
@@ -632,24 +638,26 @@ struct _Engine(Movable):
         self.drain()
         return self.victim
 
-    def _new_entry(mut self, file: Int) raises -> _Entry:
+    def _new_entry(mut self, file: Int, known: Int) raises -> _Entry:
         # Elsewhere OpenFile already holds a plain standard file handle.
         comptime if CompilationTarget.is_linux():
             if self.method == .pread or self.method == .mmap:
                 var plain = CachedFile(self.paths[file])
-                var size = plain.size()
+                var size = known if known else plain.size()
                 return _Entry(file, .plain(plain^), size, 0)
         var handle = OpenFile(self.paths[file], direct=self.method == .direct)
-        var size = handle.size()
+        var size = known if known else handle.size()
         return _Entry(file, .queued(handle^), size, 0)
 
     def _open(mut self, file: Int) raises -> Int:
         var rotating = len(self.locations) != 0
         var index: Int
+        var known = 0
         if rotating:
             index = Int(self.locations[file])
             if index >= 0:
                 return index
+            known = -1 - index
             index = self._victim()
         else:
             index = file
@@ -657,12 +665,12 @@ struct _Engine(Movable):
             if old.file == file:
                 return index
             if rotating:
-                self.locations[old.file] = -1
+                self.locations[old.file] = old.evicted()
             if case .some(ref mapped) = self.mapping:
                 if mapped.file == old.file:
                     self.mapping = None
             self.files[index] = None
-        self.files[index] = self._new_entry(file)
+        self.files[index] = self._new_entry(file, known)
         self.stats.opens += 1
         if rotating:
             self.locations[file] = Int32(index)
@@ -681,7 +689,7 @@ struct _Engine(Movable):
         for i in range(len(self.files)):
             if case .some(ref old) = self.files[i]:
                 if len(self.locations):
-                    self.locations[old.file] = -1
+                    self.locations[old.file] = old.evicted()
                 self.files[i] = None
         self.queue = None
         self.method = .pread
@@ -1292,7 +1300,7 @@ struct _Engine(Movable):
             elif self.method == .mmap:
                 # Files must stay stable. Catch truncation between batches
                 # before touching a retained mapping, including on a hit.
-                if file != checked:
+                if file != checked or not self.mapping:
                     if file_size(entry.handle.fd()) != entry.size:
                         raise Error(
                             t"file {file}: size changed before mapped read at"

@@ -202,6 +202,35 @@ def collisions(paths: List[String], mode: ReadMethod) raises:
         assert_equal(len(reader._io.files), 4)
 
 
+def evicted_sizes(paths: List[String], mode: ReadMethod) raises:
+    var reader = BatchReader(paths.copy(), method=mode, max_open=1)
+    for file in [0, 1, 2]:
+        var request = [Sample(file)]
+        check(reader.read(request), request)
+    assert_equal(reader._io.locations[0], Int32(-1))
+    assert_equal(reader._io.locations[1], Int32(-1 - size(1)))
+    assert_equal(reader._io.locations[2], Int32(0))
+    # Even after eviction a truncated file must fail the original
+    # whole-file request. A mapped reader checks before dereferencing.
+    write(paths[1], 1, 7)
+    with assert_raises(contains="file 1"):
+        _ = reader.read([Sample(1)])
+    with assert_raises():
+        _ = reader.current()
+    write(paths[1], 1, size(1))
+    var mixed = [Sample(1), Sample(0), Sample(1, 17, 8)]
+    check(reader.read(mixed), mixed)
+    # A size too large for the index must trigger a new probe on reopen.
+    guard case .some(ref entry) = reader._io.files[0] else:
+        raise Error("Missing file after reopen")
+    entry.size = Int(Int32.max)
+    assert_equal(entry.evicted(), Int32.min)
+    entry.size += 1
+    _ = reader.read([Sample(2)])
+    assert_equal(reader._io.locations[1], Int32(-1))
+    check(reader.read(mixed), mixed)
+
+
 def fallback(paths: List[String]) raises:
     # Exercise the restricted-container path even on machines with rings.
     var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
@@ -765,6 +794,7 @@ def main() raises:
             if mode == .direct:
                 direct_revisit(paths)
             collisions(paths, mode)
+            evicted_sizes(paths, mode)
             scoped(paths, mode)
             if mode != .direct:
                 scattered(paths, mode)

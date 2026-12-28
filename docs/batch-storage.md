@@ -73,6 +73,15 @@ when files turn over. An outstanding queued batch of 32 raised the region's
 reference count from 1 to 33, or 17 when the file limit forced an early
 drain. Cancellation returned it to 1.
 
+After eviction, a nonempty file shorter than 2 GiB can leave its size
+in the existing four-byte index. A separate `strace -c` run on each of
+the 9955WX and 5950X used 256 files of 4 KiB, 16 open slots and 11
+sequential passes. All 2,816 opens were still necessary. Auto, pread,
+buffered and direct queues made 256 `lseek` calls each, down from 2,816.
+Mapped reads made 3,072 instead of 5,632, preserving one size check per
+file in each pass before touching a mapping. The experiment counted
+these calls separately from the throughput measurements.
+
 On the first 9955WX, a separate run read a warm 4 MiB mapping in
 64 ranges per batch. A contiguous batch raised the mapping's reference
 count from one to two. Submitting another on the same mapping raised it

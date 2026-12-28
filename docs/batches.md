@@ -46,9 +46,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   integers. There is no payload reorder buffer.
 - `max_open` defaults to 64 cached files. On Linux the reader caps it
   at half the process soft descriptor limit, with a minimum of one.
-  A larger catalogue adds one four-byte slot index per file. Eviction
-  rotates past any handle still in use. The reader waits when every slot
-  is busy. Larger catalogues and batches using read-ahead hints sort an
+  A larger catalogue adds one four-byte slot index per file. On eviction
+  that same index can remember a stable length of 1 through 2,147,483,647
+  bytes, saving a size check on reopen. Mapped reads still check the
+  length before touching the file. Eviction skips handles still in use.
+  The reader waits when every slot is busy. Larger catalogues and
+  batches using read-ahead hints sort an
   extra index per sample by file and offset for groups of at least four
   explicit ranges. Only the issue order changes.
   Allow room for the ring, one transient alignment probe on the first cold
