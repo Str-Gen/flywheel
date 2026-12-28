@@ -56,7 +56,16 @@ struct Fixture(Movable):
         n: Int,
         width: Int,
         order: String,
+        *,
+        take: Optional[Int] = None,
+        cycle: Optional[Int] = None,
     ) raises:
+        # Keep the entire fixture on disk even for a short job. Replaying a
+        # prefix is different from shuffling a smaller, easily cached file.
+        var records = take.or_else(n)
+        var period = cycle.or_else(records)
+        if not 1 <= period <= records <= n:
+            raise Error("Expected 1 <= cycle <= take <= N")
         var loose = layout == "loose" or layout == "images"
         var variable = (
             layout == "images" or layout == "vision" or layout == "tokens"
@@ -108,8 +117,9 @@ struct Fixture(Movable):
         elif order == "stride":
             for i in range(units):
                 sequence[i] = (i * 40503 + 13) % units
-        for j in range(n):
-            var i = sequence[j // streams] * streams + j % streams
+        for j in range(records):
+            var k = j % period
+            var i = sequence[k // streams] * streams + k % streams
             var request = sources[i]
             self.requests.append(Sample(i) if loose else request)
             self.records.append(i)
@@ -372,13 +382,28 @@ def trial_index(trial: Int, i: Int, n: Int) -> Int:
 
 def main() raises:
     var args = argv()
-    var overlap = args[len(args) - 1] == "--overlap"
-    var argc = len(args) - Int(overlap)
+    var overlap = False
+    var take: Optional[Int] = None
+    var cycle: Optional[Int] = None
+    var argc = len(args)
+    while argc > 1:
+        var arg = args[argc - 1]
+        if arg == "--overlap" and not overlap:
+            overlap = True
+        elif arg.startswith("--take=") and not take:
+            take = Int(arg.removeprefix("--take="))
+        elif arg.startswith("--cycle=") and not cycle:
+            cycle = Int(arg.removeprefix("--cycle="))
+        elif arg.startswith("--"):
+            raise Error(t"Unknown or repeated option {arg}")
+        else:
+            break
+        argc -= 1
     if argc < 7 or argc > 10:
         raise Error(
             "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
             " BYTES GROUP REPS [seq|stride|shuffle] [warm|cold] [depth]"
-            " [--overlap]"
+            " [--overlap] [--take=RECORDS] [--cycle=RECORDS]"
         )
     var layout = String(args[2])
     var n = Int(args[3])
@@ -422,7 +447,9 @@ def main() raises:
         raise Error("Invalid layout, order or cache setting")
     var tmp = TemporaryDirectory(dir=String(args[1]))
     try:
-        var data = Fixture(tmp.name, layout, n, width, order)
+        var data = Fixture(
+            tmp.name, layout, n, width, order, take=take, cycle=cycle
+        )
         data.verify(width, layout, group, .auto, depth, overlap)
         data.verify(width, layout, group, .pread, depth, overlap)
         data.verify(width, layout, group, .mmap, depth, overlap)
@@ -444,6 +471,9 @@ def main() raises:
         if direct:
             data.verify(width, layout, group, .direct, depth, overlap)
         print("overlap", overlap)
+        if take or cycle:
+            var count = len(data.requests)
+            print("take", count, "cycle", cycle.or_else(count))
         print(
             "verified",
             layout,

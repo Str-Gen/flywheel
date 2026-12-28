@@ -171,12 +171,20 @@ build/batches build packed 1048576 128 256 7 shuffle warm
 build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
 build/batches build packed 4096 131072 64 7 seq cold --overlap
+build/batches build packed 4096 4096 64 7 shuffle cold --take=64
+build/batches build tokens 16384 8192 64 7 stride cold --take=2048 --cycle=256
 ```
 
 Arguments give layout, record count (power of two), maximum record bytes,
 records per batch, passes, order, cache state and optional queue depth.
 Use `seq` for file order, `shuffle` for a seeded permutation and `stride`
 for a fixed odd stride. All four robot streams move together.
+To measure a short job on the same files, use `--take` to stop after
+a given number of records. Add `--cycle` to repeat the first part of the
+order within a pass. The last example reads the first 256 records of
+the strided order eight times per pass. Both options count records.
+Keep `1 <= cycle <= take <= N`. The output gives the plan length and
+period separately from the on-disk record count in `verified`.
 The fixture is at most 2 GiB and uses a private temporary directory.
 Loose files are limited to 65,536. Indexed layouts accept up to
 1,048,576 records. The benchmark keeps a plan to replay the same
