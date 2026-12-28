@@ -52,8 +52,8 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 - `method=.auto` starts with synchronous positioned reads. Require a path
   with `.pread`, `.uring` or `.direct`. Use FileWindows for `.mmap`.
   On Linux, auto checks the first requested page with `mincore` every
-  32 batches, skipping small jobs. Before leaving buffered io_uring for
-  a cached shard, it checks up to 64 pages from this position to avoid
+  32 batches, skipping small jobs. Before switching from a queue or hinted reads to
+  an apparently cached shard, it checks up to 256 pages from this position to avoid
   mistaking one overlapping read for a hot file. The probe reads no contents.
   Cold large requests favor direct I/O. The first cold indexed file can
   supply an alignment estimate through `DirectFile`. Page-sized alignment

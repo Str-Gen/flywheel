@@ -363,9 +363,11 @@ struct _Engine(Movable):
             )
             return .uring
         if self.alignment >= 4096:
-            var combined = (
-                first.offset | n | second.offset | second.count.or_else(0)
-            )
+            # Short metadata ranges can misalign every following output
+            # even when the first two files contain aligned frames.
+            var combined = 0
+            for r in requests[: min(8, len(requests))]:
+                combined |= r.offset | r.count.or_else(0)
             if combined % self.alignment:
                 # Page-sized padding and bounce copies can cost more than
                 # the page cache. Merged runs need only a single pread.
@@ -404,8 +406,8 @@ struct _Engine(Movable):
             return
         # A previous buffered range may have pulled just this page in.
         # Check its neighbourhood before treating the shard as cached.
-        var buffered = self.method == .uring or self.advise
-        var end = entry.size if buffered and first.count else 0
+        var check_more = self.method != .pread or self.advise
+        var end = entry.size if check_more and first.count else 0
         guard case .some(hot) = resident(
             entry.handle.fd(), first.offset, end
         ) else:

@@ -140,7 +140,7 @@ def pread_all(
 
 
 def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
-    """Check up to 64 pages for residency without faulting them in."""
+    """Check up to 256 pages for residency without faulting them in."""
     comptime if CompilationTarget.is_linux():
         var page = Int(external_call["getpagesize", Int32]())
         if page <= 0:
@@ -148,10 +148,10 @@ def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
         var start = offset - offset % page
         var count = 1
         if end > offset:
-            count = min(64, 1 + (end - 1 - start) // page)
+            count = min(256, 1 + (end - 1 - start) // page)
         try:
             var probe = Region(fd, count * page, start)
-            var state = Array[Byte, 64](fill=0)
+            var state = Array[Byte, 256](fill=0)
             # mincore writes one byte per page in the supplied mapping.
             var rc = external_call["mincore", Int32](
                 probe.address, probe.length, Pointer(to=state)
