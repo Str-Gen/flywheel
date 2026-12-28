@@ -40,7 +40,7 @@ def quarantine(path: String) raises:
     ref queue = src._reads.value()
     _ = queue.start(src._file, 0, src._storage, 0, 3)
     with assert_raises(contains="injected"):
-        _ = queue.wait[broken]()
+        _ = queue._wait_with_retry(broken)
     var dst = List[Byte](length=3, fill=0)
     with assert_raises(contains="Reopen"):
         src.read_into(0, dst)
@@ -89,11 +89,26 @@ def main() raises:
         _ = reads.wait().take()
     assert_equal(storage.count(), 1)
     _ = reads.start(file, 0, storage, 0, 4096)
+    var calls = 0
+
+    def interrupted(
+        mut queue: ReadQueue[_Loan],
+    ) raises {mut calls} -> Optional[Finished[_Loan]]:
+        calls += 1
+        if calls == 1:
+            raise Error("transient wait failure")
+        return queue.wait()
+
+    _ = reads._wait_with_retry(interrupted).take()
+    assert_equal(calls, 2)
+    assert_equal(reads.pending(), 0)
+    assert_equal(storage.count(), 1)
+    _ = reads.start(file, 0, storage, 0, 4096)
     var scratch = List[Byte](length=1, fill=1)
     with assert_raises(contains="pending"):
         reads.read_now(file, 0, scratch)
     with assert_raises(contains="injected"):
-        _ = reads.wait[broken]()
+        _ = reads._wait_with_retry(broken)
     assert_equal(reads.pending(), 1)
     assert_equal(storage.count(), 2)
     with assert_raises(contains="Reopen"):

@@ -87,10 +87,6 @@ struct _Loan(IoBuffer):
         )
 
 
-def _collect(mut queue: ReadQueue[_Loan]) raises -> Optional[Finished[_Loan]]:
-    return queue.wait()
-
-
 struct Reads(Movable):
     """An io_uring queue. Construction raises where io_uring is unavailable."""
 
@@ -170,22 +166,25 @@ struct Reads(Movable):
         else:
             return 0
 
-    def wait[
-        collect: def(mut ReadQueue[_Loan]) thin raises -> Optional[
-            Finished[_Loan]
-        ] = _collect
-    ](mut self) raises -> Finished[_Loan]:
+    def wait(mut self) raises -> Finished[_Loan]:
         """Hand back one loan, or quarantine the queue on terminal failure."""
+        return self._wait_with_retry(ReadQueue[_Loan].wait)
+
+    def _wait_with_retry(
+        mut self,
+        collect: Some[
+            def(mut ReadQueue[_Loan]) raises -> Optional[Finished[_Loan]]
+        ],
+    ) raises -> Finished[_Loan]:
         comptime if _LINUX:
             self.check()
+            var result: Optional[Finished[_Loan]]
             try:
-                if case .some(var done) = collect(self._queue):
-                    return done^
+                result = collect(self._queue)
             except:
                 # The dependency handles EINTR. Retry a failed wait once.
                 try:
-                    if case .some(var retry) = collect(self._queue):
-                        return retry^
+                    result = collect(self._queue)
                 except e:
                     # No more submissions to these pages. ReadQueue retains
                     # the file and region if even its final drain fails.
@@ -193,6 +192,8 @@ struct Reads(Movable):
                     raise Error(
                         t"Reopen after terminal completion failure: {e}"
                     )
+            if case .some(var done) = result^:
+                return done^
             abort("no read is pending")
         else:
             abort("io_uring requires Linux")
