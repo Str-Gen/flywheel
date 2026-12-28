@@ -47,7 +47,11 @@ struct OpenFile(Movable):
             return RawFileDescriptor(self._file)._raw()
 
     def size(self) raises -> Int:
-        return file_size(self.fd())
+        comptime if _LINUX:
+            return file_size(self.fd())
+        else:
+            # Match the target's FileHandle.seek declaration of lseek.
+            return Int(self._file.seek(0, 2))
 
 
 struct _Loan(IoBuffer):

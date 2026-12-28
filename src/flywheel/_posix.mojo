@@ -93,6 +93,9 @@ struct CachedFile(Movable):
     def fd(self) -> Int32:
         return self.descriptor._raw()
 
+    def size(self) raises -> Int:
+        return file_size(self.fd())
+
     def __deinit__(deinit self):
         try:
             self.descriptor^.close()

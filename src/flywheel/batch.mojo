@@ -9,7 +9,6 @@ from ._posix import (
     MAX_READ_BYTES,
     CachedFile,
     Region,
-    file_size,
     pread_all,
     resident,
 )
@@ -268,6 +267,17 @@ struct _Engine(Movable):
         self.drain()
         return self.victim
 
+    def _new_entry(mut self, file: Int) raises -> _Entry:
+        # Elsewhere OpenFile already holds a plain standard file handle.
+        comptime if CompilationTarget.is_linux():
+            if self.method == .pread:
+                var plain = CachedFile(self.paths[file])
+                var size = plain.size()
+                return _Entry(file, .plain(plain^), size, 0)
+        var handle = OpenFile(self.paths[file], direct=self.method == .direct)
+        var size = handle.size()
+        return _Entry(file, .queued(handle^), size, 0)
+
     def _open(mut self, file: Int) raises -> Int:
         var rotating = len(self.locations) != 0
         var index: Int
@@ -284,20 +294,8 @@ struct _Engine(Movable):
             if rotating:
                 self.locations[old.file] = -1
             self.files[index] = None
-        var handle: _Handle
-        var size: Int
-        if self.method == .pread:
-            var plain = CachedFile(self.paths[file])
-            size = file_size(plain.fd())
-            handle = .plain(plain^)
-        else:
-            var queued = OpenFile(
-                self.paths[file], direct=self.method == .direct
-            )
-            size = queued.size()
-            handle = .queued(queued^)
+        self.files[index] = self._new_entry(file)
         self.stats.opens += 1
-        self.files[index] = _Entry(file, handle^, size, 0)
         if rotating:
             self.locations[file] = Int32(index)
         return index

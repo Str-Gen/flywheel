@@ -204,6 +204,9 @@ def main() raises:
             write(path, i, size(i))
             paths.append(path^)
         paths.append(String(t"{tmp.name}/missing"))
+        # Also instantiate stdlib lseek beside the reader on a cross build.
+        with open(paths[1], "r") as f:
+            assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
         million_records(paths)
         for bad in [0, -1, Int.max]:
