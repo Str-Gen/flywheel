@@ -396,9 +396,26 @@ def cold_shuffle(path: String) raises:
     comptime page = _Scatter.PAGE
     comptime size = 17 * 64 * page - 37
     write(path, 0, size)
-    var reader = BatchReader(
-        [path.copy()], method=.uring, max_bytes=_Scatter.BLOCK
-    )
+    for blocks in [1, _Scatter.PER_GROUP]:
+        check_shuffle(path, size, blocks * _Scatter.BLOCK)
+
+
+def check_shuffle(path: String, size: Int, capacity: Int) raises:
+    comptime page = _Scatter.PAGE
+    var reader = BatchReader([path.copy()], method=.uring, max_bytes=capacity)
+    # A refused group must release each selected area for a later retry.
+    # Include the partial block at the end of the file.
+    var denied = _Scatter(size)
+    var last = len(denied.areas) - 1
+    var ids = [last - i for i in range(_Scatter.PER_GROUP)]
+    for i in ids:
+        denied.areas[i].hinted = True
+    var stats = reader.stats()
+    assert_true(not denied._warm(-1, ids, stats))
+    for i in ids:
+        assert_true(not denied.areas[i].hinted)
+    assert_equal(stats.hint_bytes, 0)
+    assert_equal(stats.hints, 0)
     reader._io.scatter = _Scatter(size)
     for group in range(17):
         var sparse = [
@@ -416,7 +433,7 @@ def cold_shuffle(path: String) raises:
         var before = reader.stats().hint_bytes
         check(reader.read(requests), requests)
         var after = reader.stats().hint_bytes
-        assert_true(after - before <= _Scatter.BLOCK)
+        assert_true(after - before <= capacity)
         if group < 8:
             assert_equal(after, 0)
         reader.submit(requests)

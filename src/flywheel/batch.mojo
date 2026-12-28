@@ -1,5 +1,6 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
+from max.algorithm import parallelize
 from std.bit import pop_count
 from std.collections import BitSet
 from std.ffi import external_call
@@ -156,20 +157,20 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     var borrowed_bytes: Int
     var hint_bytes: Int
 
+    def _record_hint(mut self, count: Int):
+        self.hints += 1
+        self.hint_bytes += count
 
-def _hint(
-    entry: _Entry, offset: Int, count: Int, mut stats: BatchStats
-) -> Bool:
+
+def _hint(fd: Int32, offset: Int, count: Int) -> Bool:
     """Request page-cache read-ahead for a nonempty interval in this file."""
     comptime if CompilationTarget.is_linux():
         comptime POSIX_FADV_WILLNEED = Int32(3)
-        if not external_call["posix_fadvise", Int32](
-            entry.handle.fd(), offset, count, POSIX_FADV_WILLNEED
-        ):
-            stats.hints += 1
-            stats.hint_bytes += count
-            return True
-    return False
+        return not external_call["posix_fadvise", Int32](
+            fd, offset, count, POSIX_FADV_WILLNEED
+        )
+    else:
+        return False
 
 
 struct _CachedReads(Movable):
@@ -282,6 +283,7 @@ struct _Scatter(Movable):
 
     comptime PAGE = 4096
     comptime BLOCK = 128 * Self.PAGE
+    comptime PER_GROUP = 8
     var size: Int
     var areas: List[_Area]
     var groups: Int
@@ -339,7 +341,7 @@ struct _Scatter(Movable):
             return 0
         # Wait for substantial coverage by bytes or by distinct pages.
         # Sub-page records can share most of their storage.
-        var limit = 4 << 20
+        var limit = Self.PER_GROUP * Self.BLOCK
         if self.seen * 3 >= pages:
             return limit
         if self.demand * 8 <= self.size:
@@ -364,7 +366,10 @@ struct _Scatter(Movable):
             return False
         var group = samples[: min(256, len(samples))]
         var budget = min(capacity, self._budget(group))
-        var before = self.hinted
+        if budget < Self.BLOCK:
+            return False
+        var selected = Array[Int, Self.PER_GROUP](fill=0)
+        var jobs = 0
         for sample in group:
             if budget < Self.BLOCK:
                 break
@@ -377,13 +382,44 @@ struct _Scatter(Movable):
                 or pop_count(area.starts[0]) + pop_count(area.starts[1]) < 2
             ):
                 continue
-            var start = i * Self.BLOCK
-            var count = min(Self.BLOCK, self.size - start)
-            if not _hint(entry, start, count, stats):
-                break
+            selected[jobs] = i
+            jobs += 1
             area.hinted = True
+            budget -= Self.BLOCK
+        return self._warm(entry.handle.fd(), Span(selected)[:jobs], stats)
+
+    def _warm(
+        mut self, fd: Int32, selected: ImmSpan[Int, _], mut stats: BatchStats
+    ) -> Bool:
+        # A large WILLNEED can block on storage. Let a few independent
+        # ranges make progress together while the ring reads this group.
+        var jobs = len(selected)
+        if not jobs:
+            return False
+        var size = self.size
+        var accepted = Array[Bool, Self.PER_GROUP](fill=False)
+        var results = Span(accepted)
+
+        def warm(i: Int) {imm}:
+            var start = selected[i] * Self.BLOCK
+            # Each worker writes a distinct result. Only the caller uses
+            # the queue and updates the history and counters after the join.
+            results[i] = _hint(fd, start, min(Self.BLOCK, size - start))
+
+        if jobs >= 2 and parallelism_level() >= 2:
+            parallelize(warm, jobs, 2)
+        else:
+            for i in range(jobs):
+                warm(i)
+        var before = self.hinted
+        for i in range(jobs):
+            var index = selected[i]
+            if not accepted[i]:
+                self.areas[index].hinted = False
+                continue
+            var count = min(Self.BLOCK, size - index * Self.BLOCK)
             self.hinted += count
-            budget -= count
+            stats._record_hint(count)
         return self.hinted > before
 
 
@@ -1114,7 +1150,8 @@ struct _Engine(Movable):
             if not n:
                 continue
             left -= n
-            _ = _hint(f, r.offset, n, self.stats)
+            if _hint(f.handle.fd(), r.offset, n):
+                self.stats._record_hint(n)
         return limit
 
     def hint_files(
@@ -1289,7 +1326,7 @@ struct _Engine(Movable):
                         # Sampling the just-hinted pages can hide a cold
                         # interior. Give the ring time to fill those holes.
                         var left = history.size - history.hinted
-                        self.probe_in = 0 if left <= _Scatter.BLOCK else 31
+                        self.probe_in = 2 if left <= _Scatter.BLOCK else 31
         if self.method == .direct or self.advise:
             if case .some(ref history) = self.reuse:
                 history.mark(slot.samples)

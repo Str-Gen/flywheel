@@ -141,6 +141,11 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   in the group and with at least two observed start pages. These extra
   hints cover at most the smaller of 4 MiB and one slot per group. They
   can increase physical reads if the job stops partway through the file.
+  Large hints can block, so up to two runtime workers can issue them
+  together. They share the open file and finish before returning to the
+  caller. Only the reader thread submits to the queue. Once at most
+  one area remains, auto gives the reads two more groups to finish
+  before checking for a cached shard.
   The history uses at most 512 entries (12 KiB on x86-64). It borrows
   no payload and disappears when the reader changes methods.
 
