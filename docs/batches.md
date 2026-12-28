@@ -82,6 +82,8 @@ build/batches build sparse 1024 131072 32 7 shuffle cold 16
 
 Arguments give layout, record count (power of two), maximum record bytes,
 records per batch, passes, order, cache state and optional queue depth.
+Use `seq` for file order, `shuffle` for a seeded permutation and `stride`
+for a fixed odd stride. All four robot streams move together.
 The fixture is at most 2 GiB and uses a private temporary directory.
 Loose/packed use identical fixed lengths. Images/vision use the same
 variable lengths loose and packed. Tokens are indexed byte sequences.
@@ -89,11 +91,13 @@ Robot interleaves three streams with overlapping records and a smaller
 state stream. Sparse takes up to 4 KiB per record. These simulate access
 patterns without decoding any format.
 
-The untimed pass checks every byte and boundary against a generator.
+The untimed passes check every byte and boundary against a generator
+for each BatchReader method being timed.
 Timed passes checksum the whole payload and rotate method order. Setup
 includes path copies and queue construction on the first reader pass.
-First and elapsed include checksumming. The percentiles cover batch
-waits only. Use enough batches for the requested tail. CPU time is
+First and elapsed include checksumming. The first three percentiles
+cover batch waits. The final three include the checksum. Use enough
+batches for the requested tail. CPU time is
 process time. High-water memory and open descriptors include the whole
 process, including other readers held for reuse. Cold runs call fsync
 and request eviction of only these fixtures. Check Linux process

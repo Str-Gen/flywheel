@@ -3,6 +3,7 @@
 from std.ffi import external_call
 from std.io import FileHandle, RawFileDescriptor
 from std.os import listdir
+from std.random import seed, shuffle
 from std.sys import argv, simd_width_of
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal
@@ -67,7 +68,7 @@ struct Fixture(Movable):
         layout: String,
         n: Int,
         width: Int,
-        shuffled: Bool,
+        order: String,
     ) raises:
         var loose = layout == "loose" or layout == "images"
         var variable = (
@@ -109,21 +110,30 @@ struct Fixture(Movable):
                     sizes[i] = take
                     offset += count
             self.paths.append(path^)
+        # Keep synchronized robot streams together. An odd stride is a
+        # permutation too, but hides file-cache conflicts on power-of-two sets.
+        var streams = 4 if robot else 1
+        var units = n // streams
+        var sequence = List[Int](length=units, fill_with=lambda i: i)
+        if order == "shuffle":
+            seed(718)
+            shuffle(sequence)
+        elif order == "stride":
+            for i in range(units):
+                sequence[i] = (i * 40503 + 13) % units
         for j in range(n):
-            var i = j
-            if shuffled:
-                # Odd stride visits every member of a power-of-two population.
-                i = (j * 40503 + 13) % n
-                if robot:
-                    i = ((j // 4 * 40503 + 13) % (n // 4)) * 4 + j % 4
+            var i = sequence[j // streams] * streams + j % streams
             var request = sources[i]
             self.requests.append(Sample(i) if loose else request)
             self.records.append(i)
             self.ranges.append(FileRange(request.offset, sizes[i]))
             self.total += sizes[i]
 
-    def verify(mut self, width: Int, layout: String, group: Int) raises:
-        var reader = BatchReader(self.paths.copy())
+    def verify(
+        mut self, width: Int, layout: String, group: Int, mode: ReadMethod
+    ) raises:
+        var reader = BatchReader(self.paths.copy(), method=mode)
+        var total: UInt32 = 0
         for begin in range(0, len(self.requests), group):
             var end = min(begin + group, len(self.requests))
             var batch = reader.read(Span(self.requests)[begin:end])
@@ -149,9 +159,13 @@ struct Fixture(Movable):
                     ) if idx < 0 else byte_at(record, idx)
                     if data[k] != expected:
                         raise Error(t"wrong record {record}, byte {k}")
-                    self.expected += UInt32(expected)
+                    total += UInt32(expected)
                 pos += len(data)
             assert_equal(pos, len(batch.bytes))
+        if mode == .auto:
+            self.expected = total
+        else:
+            assert_equal(total, self.expected)
 
 
 def metadata(paths: List[String]) raises:
@@ -207,6 +221,7 @@ def measure(
     if cold:
         evict(data.paths)
     var waits = List[Int](capacity=len(data.requests))
+    var times = List[Int](capacity=len(data.requests))
     var before = read_bytes()
     var t = perf_counter_ns()
     var method = ReadMethod.auto
@@ -282,6 +297,7 @@ def measure(
             var batch = reader.read(requests)
             waits.append(perf_counter_ns() - tick)
             sum += checksum(batch.bytes)
+        times.append(perf_counter_ns() - tick)
         if not begin:
             first = perf_counter_ns() - start
     var elapsed = perf_counter_ns() - start
@@ -289,6 +305,7 @@ def measure(
     var physical = read_bytes() - before
     assert_equal(sum, data.expected)
     sort(Span(waits))
+    sort(Span(times))
     var steps = len(waits)
     var stats = reader.stats()
     print(
@@ -311,6 +328,9 @@ def measure(
         String(reader.method()) if not control else "-",
         high_water(),
         len(listdir("/proc/self/fd")),
+        times[steps // 2],
+        times[steps * 95 // 100],
+        times[steps * 99 // 100],
         sep=",",
     )
 
@@ -320,7 +340,7 @@ def main() raises:
     if len(args) < 7 or len(args) > 10:
         raise Error(
             "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
-            " BYTES GROUP REPS [seq|shuffle] [warm|cold] [depth]"
+            " BYTES GROUP REPS [seq|stride|shuffle] [warm|cold] [depth]"
         )
     var layout = String(args[2])
     var n = Int(args[3])
@@ -355,14 +375,19 @@ def main() raises:
             "robot",
             "sparse",
         )
-        or order not in ("seq", "shuffle")
+        or order not in ("seq", "stride", "shuffle")
         or temp not in ("warm", "cold")
+        or not 1 <= depth <= 1024
     ):
         raise Error("Invalid layout, order or cache setting")
     var tmp = TemporaryDirectory(dir=String(args[1]))
     try:
-        var data = Fixture(tmp.name, layout, n, width, order == "shuffle")
-        data.verify(width, layout, group)
+        var data = Fixture(tmp.name, layout, n, width, order)
+        data.verify(width, layout, group, .auto)
+        data.verify(width, layout, group, .pread)
+        data.verify(width, layout, group, .uring)
+        if temp == "cold":
+            data.verify(width, layout, group, .direct)
         print(
             "verified",
             layout,
@@ -379,7 +404,7 @@ def main() raises:
         var modes: List[String] = ["auto", "pread", "uring", "sync"]
         if len(data.paths) == 1:
             modes.append("raw")
-        if layout != "robot" and n <= 1024:
+        if layout != "robot" and (len(data.paths) == 1 or n <= 1024):
             modes.append("mapped")
             if order == "seq" or n <= 1024 or len(data.paths) > 1:
                 modes.append("windows")
@@ -389,7 +414,7 @@ def main() raises:
             length=len(modes), fill_with=lambda i: Optional[BatchReader]()
         )
         print(
-            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds"
+            "mode,trial,setup_ns,first_ns,elapsed_ns,GBps,samples_s,steps,p50_ns,p95_ns,p99_ns,cpu_us,read_bytes,opens,reads,peak,actual,process_hwm_kib,process_fds,step50_ns,step95_ns,step99_ns"
         )
         for trial in range(reps):
             for i in range(len(modes)):
