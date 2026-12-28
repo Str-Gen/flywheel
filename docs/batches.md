@@ -132,5 +132,6 @@ With a single stream, stream order alone protects the device storage.
 Shared slots skip the copy and move the reuse event after the callback. Require sharing with `share=True`.
 This is host staging, including with O_DIRECT. A read failure never delivers
 an incomplete batch. Earlier callbacks may already have run. Callback errors
-drain the stream before propagating and a failed fence must succeed before
-the next refill.
+drain both streams before propagating. A failed fence must succeed before
+the next refill. After a terminal disk wait failure reopen both the reader
+and feed. An outstanding kernel loan prevents reuse even by another reader.

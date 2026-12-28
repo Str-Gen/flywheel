@@ -108,6 +108,11 @@ def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
         var feed = BatchFeed(ctx, reader, overlap=overlap)
         if not overlap:
             assert_true(not feed.overlaps())
+        # A loan can survive a terminal wait error on another reader.
+        var outstanding = feed._slots[0].host.storage.copy()
+        with assert_raises(contains="Outstanding read"):
+            feed.send(reader, [Sample(1, 0, 128)], receive)
+        _ = outstanding^
         output[1] = 0
         finish(feed^)
         for i in range(len(output)):

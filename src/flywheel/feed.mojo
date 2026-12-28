@@ -173,6 +173,11 @@ struct BatchFeed(Movable):
         try:
             reader._idle()
             ref stage = self._slots[self._next]
+            # A different reader may have lost its completion queue. In
+            # that case its outstanding loans still own this slot, even
+            # after this feed has drained both GPU streams.
+            if stage.host.storage.count() != 1:
+                raise Error("Outstanding read on this slot. Reopen the feed")
             if reader.max_bytes() > stage.host.storage[].length:
                 raise Error("Reader max_bytes exceeds the feed capacity")
             if stage.busy:
