@@ -135,6 +135,11 @@ asynchronous results.
 
 `for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
 at most `window_bytes()` at a time, even with `mmap`.
+On a pinned multi-window scan, Flywheel records an event after each
+upload. Once the copy completes, the host can reuse the staging slot
+while kernels still consume the independent device buffer. Shared pages
+stay in use through the last consumer. Without an upload event the
+reader waits for the stream before replacing the window.
 Both keep the first error and wait for queued work before raising it.
 `for_each` attaches `ctx` with the default policy if nothing is attached, and
 the source stays attached. After `attach(ctx, share=True)` it keeps sharing.

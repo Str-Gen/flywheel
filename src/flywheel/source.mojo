@@ -4,7 +4,7 @@ from std.math import align_up
 from std.ffi import external_call, get_errno
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 from max.algorithm import parallelize
 from ._binding import Binding, CAN_BIND
 from ._posix import (
@@ -381,6 +381,9 @@ struct FileWindows(Movable):
 
         A range larger than the available window gets a temporary mapping.
         """
+        self._select(pos, minimum, uploaded=False)
+
+    def _select(mut self, pos: Int, minimum: Int, *, uploaded: Bool) raises:
         self._check_range(pos, minimum)
         if (
             self._start <= pos
@@ -388,8 +391,10 @@ struct FileWindows(Movable):
             and minimum <= self._end - pos
         ):
             return
-        # Once the device is done, the current slot is free as well.
-        self.synchronize()
+        # A pinned stream can release the host slot as soon as its copy
+        # completes. Shared pages still need the last consumer to finish.
+        if not uploaded:
+            self.synchronize()
         if case .some(ref device) = self._device:
             device.cache = None
         self._spill = None
@@ -743,12 +748,29 @@ struct FileWindows(Movable):
             ctx = device.ctx.copy()
         else:
             raise Error("No accelerator target")
+        var copied: Optional[DeviceEvent] = None
+        if self._size > self._width and self.transfer_kind() == .pinned:
+            try:
+                copied = ctx.create_event()
+            except:
+                # The ordinary select path drains the stream before reuse.
+                pass
         try:
             var pos = 0
             while pos < self._size:
-                self.select(pos)
+                var uploaded = False
+                if pos:
+                    if case .some(ref event) = copied:
+                        event.synchronize()
+                        uploaded = True
+                self._select(pos, 1, uploaded=uploaded)
                 var count = min(self._limit - pos, self._width)
                 var data = self.enqueue(pos, count)
+                if case .some(ref event) = copied:
+                    # Kernels consume an independent device allocation on
+                    # this stream. Keep the binding pending for the final
+                    # drain, including on any read or callback failure.
+                    ctx.stream().record_event(event)
                 body(ctx, pos, data)
                 pos += count
                 self.prepare_next()

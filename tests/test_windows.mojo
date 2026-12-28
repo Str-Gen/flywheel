@@ -212,9 +212,19 @@ def closures(path: String, mode: ReadMethod, share: Bool) raises:
         assert_true(kind == .shared)
     received = 0
     stop = False
+    src.prefetch(0)
     src.for_each(ctx, collect)
     assert_equal(received, src.size())
     check(Span(bytes), 0)
+    if mode != .mmap:
+        # A previous exact selection can leave a temporary mapping.
+        # Finish its upload before replacing it with a staging slot.
+        src.select(0, minimum=_WIDTH + 133)
+        received = 0
+        bytes = List[Byte](length=src.size(), fill=0)
+        src.for_each(ctx, collect)
+        assert_equal(received, src.size())
+        check(Span(bytes), 0)
     with assert_raises(contains="different device context"):
         src.for_each(DeviceContext(), collect)
     assert_true(src.transfer_kind() == kind)
