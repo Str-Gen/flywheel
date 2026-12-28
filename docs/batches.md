@@ -115,6 +115,21 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   `stats().hints` counts accepted hints. `hint_bytes` sums their requested
   lengths, including repeated ranges. Neither counter says how many pages
   the kernel actually fetched. Explicit pread skips hints.
+
+  On Linux with 4 KiB pages and direct alignment, a cold buffered queue
+  can also warm nearby ranges in one compact shard of 4–256 MiB. This
+  needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
+  tracks distinct start pages for small ranges in the first 256 samples
+  of each group. It looks for a dense shuffle over more than eight
+  groups, with requests for over an eighth of the file or starts on at
+  least a third of its pages. Short loops and isolated strides rarely
+  qualify. It can hint each 512 KiB area once, only for areas requested
+  in the group and with at least two observed start pages. These extra
+  hints cover at most the smaller of 4 MiB and one slot per group. They
+  can increase physical reads if the job stops partway through the file.
+  The history uses at most 512 entries (12 KiB on x86-64). It borrows
+  no payload and disappears when the reader changes methods.
+
   On one cached shard that fits the mapping limit, batches of at least
   four ranges starting at 128 KiB or smaller favor a mapping, even
   when the ranges merge. Otherwise a cold buffered queue waits for two

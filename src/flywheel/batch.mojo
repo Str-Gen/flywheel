@@ -1,6 +1,8 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
+from std.bit import pop_count
 from std.ffi import external_call
+from std.math import ceildiv
 from std.memory import ArcPointer
 from std.runtime import parallelism_level
 from std.sys.info import CompilationTarget, num_physical_cores
@@ -268,6 +270,122 @@ struct _CachedReads(Movable):
         return True
 
 
+@fieldwise_init
+struct _Area(Copyable):
+    var starts: Array[UInt64, 2]
+    var hinted: Bool
+
+
+struct _Scatter(Movable):
+    """Track distinct requests in one cold shard, one bit per start page."""
+
+    comptime PAGE = 4096
+    comptime BLOCK = 128 * Self.PAGE
+    var size: Int
+    var areas: List[_Area]
+    var groups: Int
+    var seen: Int
+    var near: Int
+    var demand: Int
+    var hinted: Int
+
+    def __init__(out self, size: Int):
+        self.size = size
+        self.areas = List[_Area](
+            length=ceildiv(size, Self.BLOCK),
+            fill=_Area(Array[UInt64, 2](fill=0), False),
+        )
+        self.groups = 0
+        self.seen = 0
+        self.near = 0
+        self.demand = 0
+        self.hinted = 0
+
+    def _budget(mut self, samples: ImmSpan[SampleInfo, _]) -> Int:
+        var spread: UInt64 = 0
+        var fresh = 0
+        for sample in samples:
+            if not 512 <= sample.count <= 3 * Self.PAGE:
+                continue
+            var page = sample.offset // Self.PAGE
+            var bit = UInt64(1) << UInt64(page % 64)
+            ref mask = self.areas[page // 128].starts[(page // 64) % 2]
+            spread |= bit
+            if mask & bit:
+                continue
+            if mask & ((bit << 1) | (bit >> 1)):
+                self.near += 1
+            mask |= bit
+            fresh += 1
+            self.demand += sample.count
+        self.seen += fresh
+        if fresh * 8 < len(samples):
+            return 0
+        self.groups += 1
+        var pages = ceildiv(self.size, Self.PAGE)
+        # A dense shuffle has roughly seen**2 / pages neighbouring
+        # starts early in a pass. Also check the current group. A shuffle
+        # can turn into a sparse stride or a loop over a small subset.
+        if (
+            self.groups <= 8
+            or Int(pop_count(spread)) <= min(32, len(samples) // 2)
+            or self.near * 2 * pages < self.seen * self.seen
+            or (
+                self.demand >= self.seen * Self.PAGE
+                and fresh * 8 < len(samples) * 7
+            )
+        ):
+            return 0
+        # Wait for substantial coverage by bytes or by distinct pages.
+        # Sub-page records can share most of their storage.
+        var limit = 4 << 20
+        if self.seen * 3 >= pages:
+            return limit
+        if self.demand * 8 <= self.size:
+            return 0
+        if self.groups <= 16:
+            limit = Self.BLOCK
+        return min(limit, 4 * self.demand - self.hinted)
+
+    def hint(
+        mut self,
+        entry: _Entry,
+        samples: ImmSpan[SampleInfo, _],
+        capacity: Int,
+        mut stats: BatchStats,
+    ) -> Bool:
+        # All nonempty ranges have been validated against this file.
+        if (
+            len(samples) < 32
+            or self.size != entry.size
+            or self.hinted == self.size
+        ):
+            return False
+        var group = samples[: min(256, len(samples))]
+        var budget = min(capacity, self._budget(group))
+        var before = self.hinted
+        for sample in group:
+            if budget < Self.BLOCK:
+                break
+            if not sample.count:
+                continue
+            var i = sample.offset // Self.BLOCK
+            ref area = self.areas[i]
+            if (
+                area.hinted
+                or pop_count(area.starts[0]) + pop_count(area.starts[1]) < 2
+            ):
+                continue
+            var start = i * Self.BLOCK
+            var count = min(Self.BLOCK, self.size - start)
+            if not _hint(entry, start, count, stats):
+                break
+            area.hinted = True
+            self.hinted += count
+            budget -= count
+        return self.hinted > before
+
+
 struct _Engine(Movable):
     """One thread owns the cache and queue, even with multiple consumers."""
 
@@ -297,6 +415,7 @@ struct _Engine(Movable):
     var retry: Bool
     var order: List[Int]
     var cached: _CachedReads
+    var scatter: Optional[_Scatter]
 
     def __init__(
         out self,
@@ -361,6 +480,7 @@ struct _Engine(Movable):
         self.fallback = None
         self.order = []
         self.cached = _CachedReads()
+        self.scatter = None
         self.retry = False
         match method:
             case .auto:
@@ -446,6 +566,7 @@ struct _Engine(Movable):
         if self.method == method:
             return
         self.mapping = None
+        self.scatter = None
         if not self.queue and (method == .pread or method == .mmap):
             self.method = method
             return
@@ -681,6 +802,7 @@ struct _Engine(Movable):
             return
         self.advise = False
         var choice = ReadMethod.mmap if compact else ReadMethod.pread
+        var size = entry.size
         if not hot:
             choice = self._cold(requests, n)
             self.confirm_hot = choice == .uring and not compact
@@ -701,6 +823,21 @@ struct _Engine(Movable):
         ):
             choice = self.cached.choose(choice)
         self._switch(choice)
+        if (
+            not hot
+            and choice == .uring
+            and compact
+            and separate
+            and self.alignment == _Scatter.PAGE
+            and not self.scatter
+            and self.depth >= 16
+            and len(requests) >= 32
+            and 512 <= n <= 3 * _Scatter.PAGE
+            and self.capacity >= _Scatter.BLOCK
+            and 4 << 20 <= size <= 256 << 20
+            and external_call["getpagesize", Int32]() == _Scatter.PAGE
+        ):
+            self.scatter = _Scatter(size)
 
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
@@ -992,6 +1129,13 @@ struct _Engine(Movable):
                     )
         if case .some(ref queue) = self.queue:
             queue.submit()
+            if case .some(ref history) = self.scatter:
+                if case .some(ref f) = self.files[0]:
+                    if history.hint(f, slot.samples, self.capacity, self.stats):
+                        # Sampling the just-hinted pages can hide a cold
+                        # interior. Give the ring time to fill those holes.
+                        var left = history.size - history.hinted
+                        self.probe_in = 0 if left <= _Scatter.BLOCK else 31
 
     def plan(
         mut self,

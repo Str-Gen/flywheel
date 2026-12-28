@@ -6,7 +6,7 @@ from std.ffi import external_call
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
-from flywheel.batch import _CachedReads
+from flywheel.batch import _CachedReads, _Scatter
 from flywheel import Batch, BatchReader, ReadMethod, Sample
 
 
@@ -390,6 +390,68 @@ def cold_ranges(paths: List[String]) raises:
     assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
 
 
+def cold_shuffle(path: String) raises:
+    # Inject a cold decision so this also runs with a warm fixture and
+    # on filesystems whose direct reads need only sector alignment.
+    comptime page = _Scatter.PAGE
+    comptime size = 17 * 64 * page - 37
+    write(path, 0, size)
+    var reader = BatchReader(
+        [path.copy()], method=.uring, max_bytes=_Scatter.BLOCK
+    )
+    reader._io.scatter = _Scatter(size)
+    for group in range(17):
+        var sparse = [
+            Sample(0, (group * 32 + j) * 2 * page, page) for j in range(32)
+        ]
+        check(reader.read(sparse), sparse)
+    assert_equal(reader.stats().hint_bytes, 0)
+    reader._io.scatter = _Scatter(size)
+    for group in range(17):
+        # Permute adjacent pairs, including the final short page.
+        var requests: List[Sample] = [Sample(0, size, 0)]
+        for i in range(group * 64, (group + 1) * 64):
+            var start = (i // 2 * 107 % 544 * 2 + i % 2) * page
+            requests.append(Sample(0, start, min(page, size - start)))
+        var before = reader.stats().hint_bytes
+        check(reader.read(requests), requests)
+        var after = reader.stats().hint_bytes
+        assert_true(after - before <= _Scatter.BLOCK)
+        if group < 8:
+            assert_equal(after, 0)
+        reader.submit(requests)
+        reader.cancel()
+        check(reader.current(), requests)
+        assert_equal(reader.stats().hint_bytes, after)
+        if group == 8:
+            # A dense prefix alone must not qualify a later fixed stride.
+            var sparse = [
+                Sample(0, i % 17 * 64 * page, page) for i in range(32)
+            ]
+            check(reader.read(sparse), sparse)
+            requests[len(requests) - 1] = Sample(0, size, 1)
+            with assert_raises(contains="sample 64"):
+                reader.submit(requests)
+            check(reader.current(), sparse)
+            assert_equal(reader.stats().hint_bytes, after)
+    guard case .some(ref history) = reader._io.scatter else:
+        raise Error("Lost the cold history")
+    var bytes = 0
+    var hints = 0
+    for i in range(len(history.areas)):
+        if history.areas[i].hinted:
+            bytes += min(_Scatter.BLOCK, size - i * _Scatter.BLOCK)
+            hints += 1
+    assert_equal(reader.stats().hint_bytes, bytes)
+    assert_equal(reader.stats().hints, hints)
+    if not bytes:
+        # Refusal of the underlying advice is allowed. Check that the
+        # filesystem also refuses ordinary hints for this file.
+        var probe = [Sample(0, 0, page), Sample(0, page, page)]
+        _ = reader._io._advise(probe, 0, 0, False)
+        assert_equal(reader.stats().hints, 0)
+
+
 def mapping(paths: List[String]) raises:
     # Even a tiny budget must cover a sample that straddles a page.
     var page = Int(external_call["getpagesize", Int32]())
@@ -569,6 +631,8 @@ def main() raises:
         for arg in argv()[1:]:
             modes.append(ReadMethod.parse(arg))
         for mode in modes:
+            if mode == .uring:
+                cold_shuffle(String(t"{tmp.name}/shuffle"))
             collisions(paths, mode)
             scoped(paths, mode)
             if mode != .direct:
