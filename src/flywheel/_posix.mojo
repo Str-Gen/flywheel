@@ -3,7 +3,7 @@
 from std.ffi import ErrNo, external_call, get_errno
 from std.io import FileDescriptor, RawFileDescriptor
 from std.io.file import O_CLOEXEC, O_RDONLY
-from std.math import ceildiv
+from std.math import align_up, ceildiv
 from std.os import SEEK_END
 from std.sys.info import CompilationTarget
 from io_uring.mojix.mm import Advice, madvise
@@ -13,6 +13,7 @@ from io_uring.mojix.mm import Advice, madvise
 comptime DIRECT_ALIGN = 4096
 # Bound a single read request, and so the window and lookahead sizes.
 comptime MAX_READ_BYTES = 1 << 30
+comptime RESIDENCY_PAGES = 256
 
 comptime _PROT_READ = Int32(1)
 comptime _PROT_WRITE = Int32(2)
@@ -71,19 +72,26 @@ struct Region(Movable):
 
     def prefer_large_pages(mut self):
         """Reduce first-touch cost for slots we will fill or register."""
+        if self.length >= 2 << 20:
+            self._advise(Advice.HUGEPAGE)
+
+    def avoid_readahead(mut self):
+        """Limit unexpected disk reads on faults in a sparse access pattern."""
+        self._advise(Advice.RANDOM)
+
+    def _advise(mut self, advice: Advice):
         comptime if CompilationTarget.is_linux():
-            if self.length >= 2 << 20:
-                # SAFETY: this is a fresh, writable anonymous mapping.
-                # The hint borrows its address only for the system call.
-                try:
-                    madvise(
-                        unsafe_ptr=self.bytes().unsafe_ptr(),
-                        len=UInt(self.length),
-                        advice=Advice.HUGEPAGE,
-                    )
-                except:
-                    # Ordinary pages work on kernels without this advice.
-                    pass
+            # SAFETY: the live region owns the full page-aligned mapping.
+            # These hints borrow its address only for the system call.
+            try:
+                madvise(
+                    unsafe_ptr=self.bytes().unsafe_ptr(),
+                    len=UInt(self.length),
+                    advice=advice,
+                )
+            except:
+                # The mapping remains usable if the kernel refuses a hint.
+                pass
 
     def __deinit__(deinit self):
         if self.length:
@@ -185,15 +193,28 @@ def resident(fd: Int32, offset: Int, end: Int = 0) -> Optional[Bool]:
         var start = offset - offset % page
         var count = 1
         if end > offset:
-            count = min(256, 1 + (end - 1 - start) // page)
+            count = min(RESIDENCY_PAGES, 1 + (end - 1 - start) // page)
         try:
             var probe = Region(fd, count * page, start)
-            var result = _resident[256](probe.address, probe.length, page)
+            var result = _resident[RESIDENCY_PAGES](
+                probe.address, probe.length, page
+            )
             _ = probe^
             return result
         except:
             pass
     return None
+
+
+def cache_visible(fd: Int32, size: Int, page: Int) -> Bool:
+    """Check that Linux reports cache misses for this bounded mapping."""
+    # Linux can hide cache state by reporting every page as resident.
+    # Query the first page beyond EOF without ever dereferencing it.
+    return (
+        page > 0
+        and 0 < size <= MAX_READ_BYTES
+        and not resident(fd, align_up(size, page)).or_else(True)
+    )
 
 
 def prepare_cached(data: MutSpan[Byte, _], *, var populate: Bool) -> Bool:

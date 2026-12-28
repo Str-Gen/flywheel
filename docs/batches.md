@@ -78,11 +78,16 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   for payload access.
 - `method=.auto` starts with synchronous positioned reads. Require a path
   with `.pread`, `.uring`, `.direct` or `.mmap`.
-  On Linux, auto checks the first requested page with `mincore` every
-  32 batches (128 on the compact mapped path), skipping small jobs.
-  Before switching from a queue or hinted reads to
-  an apparently cached shard, it checks up to 256 pages from this position to avoid
-  mistaking one overlapping read for a hot file. The probe reads no contents.
+  On Linux, auto normally checks the first requested page with `mincore`
+  every 32 batches, skipping small jobs. It checks up to 256 pages from
+  that position for compact shards and when leaving a queue or hinted reads.
+  Before mapping a compact shard it also checks the two extremes and the
+  middle request of a prefix of up to 64 samples. It skips promotion if
+  Linux hides residency. These probes read no file contents.
+  The next group gets a fresh check in case a header precedes scattered
+  reads. The interval can then grow to 128 batches. For a mapping opened
+  on several disjoint reads, auto asks Linux to suppress read-ahead on
+  page faults. Explicit `.mmap` keeps the kernel's usual read-ahead.
   Cold large requests favor direct I/O. The first cold indexed file can
   supply an alignment estimate through `DirectFile`. Page-sized alignment
   favors buffered I/O for unaligned ranges, adjacent runs and scattered

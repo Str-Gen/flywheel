@@ -8,8 +8,10 @@ from std.time import perf_counter_ns
 
 from ._posix import (
     MAX_READ_BYTES,
+    RESIDENCY_PAGES,
     CachedFile,
     Region,
+    cache_visible,
     file_size,
     pread_all,
     resident,
@@ -109,19 +111,22 @@ struct _Mapped(Movable):
     var start: Int
     var region: ArcPointer[Region]
 
-    def __init__(out self, entry: _Entry, offset: Int, limit: Int) raises:
+    def __init__(
+        out self, entry: _Entry, offset: Int, limit: Int, *, sparse: Bool
+    ) raises:
         var page = Int(external_call["getpagesize", Int32]())
         if page <= 0:
             raise Error("Could not determine mapping alignment")
         self.file = entry.file
         self.start = 0 if entry.size <= limit else offset - offset % page
-        self.region = ArcPointer(
-            Region(
-                entry.handle.fd(),
-                min(entry.size - self.start, limit + offset % page),
-                self.start,
-            )
+        var region = Region(
+            entry.handle.fd(),
+            min(entry.size - self.start, limit + offset % page),
+            self.start,
         )
+        if sparse:
+            region.avoid_readahead()
+        self.region = ArcPointer(region^)
 
     def contains(self, file: Int, offset: Int, count: Int) -> Bool:
         return (
@@ -533,19 +538,76 @@ struct _Engine(Movable):
                 return .uring
         return .direct if adjacent or n > 4096 else .uring
 
-    def _runs(self, requests: ImmSpan[Sample, _], size: Int) -> Int:
+    def _prefix(
+        self, requests: ImmSpan[Sample, _], size: Int
+    ) -> Tuple[Int, Int, Int]:
         # Count independent reads in a bounded prefix. Two distant
         # records can be followed by one long contiguous run.
         var end = -1
         var jobs = 0
+        var low = size
+        var high = 0
         for r in requests[: min(64, len(requests))]:
             var n = r.count.or_else(size)
             if r.file != 0 or r.offset < 0 or not 0 < n <= size - r.offset:
-                return 0
+                return 0, 0, 0
             if r.offset != end:
                 jobs += 1
             end = r.offset + n
-        return min(jobs, self.depth)
+            low = min(low, r.offset)
+            high = max(high, end)
+        return min(jobs, self.depth), low, high
+
+    def _hot_shard(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        fd: Int32,
+        size: Int,
+        n: Int,
+        overlap: Bool,
+    ) -> ReadMethod:
+        var runs, low, high = self._prefix(requests, size)
+        var compare = overlap and n > 16384
+        if (
+            compare
+            and runs > 32
+            and n <= 65536
+            and size > self.capacity
+            and self.cached.budget() >= 8
+        ):
+            # Enough independent work for lookahead from the first
+            # batch. Avoid building a mapping only to discard it.
+            return .uring
+        # A cached header or final page can satisfy the first probe even
+        # when every distant range still needs a disk read.
+        var page = Int(external_call["getpagesize", Int32]())
+        if not runs or page <= 0:
+            return .pread
+        var start = requests[0].offset
+        start -= start % page
+        var end = start + RESIDENCY_PAGES * page
+        var middle = requests[min(len(requests), 64) // 2].offset
+        if (
+            (self.method != .mmap and not cache_visible(fd, size, page))
+            or (low < start and not resident(fd, low).or_else(False))
+            or (high > end and not resident(fd, high - 1).or_else(False))
+            or (
+                not start <= middle < end
+                and not resident(fd, middle).or_else(False)
+            )
+        ):
+            return .uring if runs > 1 else .pread
+        if compare and runs >= 8 and self.stats.mapped_bytes >= size:
+            # For small groups and large records, initial faults
+            # can dominate a short synchronous trial.
+            return self.cached.choose(.mmap)
+        if self.method != .mmap:
+            # Recheck the next group. A short header often precedes a
+            # change in locality.
+            self.probe_in = 0
+        elif not compare:
+            self.probe_in = 127
+        return .mmap
 
     def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
         if not len(requests):
@@ -629,23 +691,9 @@ struct _Engine(Movable):
             self.confirm_hot = False
             return
         elif compact:
-            if not overlap or n <= 16384:
-                self.probe_in = 127
-            else:
-                var runs = self._runs(requests, entry.size)
-                if (
-                    runs > 32
-                    and n <= 65536
-                    and entry.size > self.capacity
-                    and self.cached.budget() >= 8
-                ):
-                    # Enough independent work for lookahead from the first
-                    # batch. Avoid building a mapping only to discard it.
-                    choice = .uring
-                elif runs >= 8 and self.stats.mapped_bytes >= entry.size:
-                    # For small groups and large records, initial faults
-                    # can dominate a short synchronous trial.
-                    choice = self.cached.choose(choice)
+            choice = self._hot_shard(
+                requests, entry.handle.fd(), entry.size, n, overlap
+            )
         elif (
             separate
             and self.depth >= 4
@@ -910,7 +958,12 @@ struct _Engine(Movable):
                 if not hit:
                     self.mapping = None
                     try:
-                        self.mapping = _Mapped(entry, offset, self.map_limit)
+                        self.mapping = _Mapped(
+                            entry,
+                            offset,
+                            self.map_limit,
+                            sparse=self.automatic and at < len(requests),
+                        )
                     except e:
                         self.retry = True
                         raise Error(

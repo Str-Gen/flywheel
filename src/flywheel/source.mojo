@@ -14,6 +14,7 @@ from ._posix import (
     DIRECT_ALIGN,
     MAX_READ_BYTES,
     Region,
+    cache_visible,
     pread_all,
     prepare_cached,
     resident,
@@ -965,9 +966,7 @@ struct FileWindows(Movable):
 def _prepare_scan(fd: Int32, mut region: Region) -> Bool:
     """Prepare a large hot mapping before replacing the current slots."""
     var page = Int(external_call["getpagesize", Int32]())
-    # Linux can hide cache state by reporting every page as resident.
-    # Query the first page beyond EOF without ever dereferencing it.
-    if page <= 0 or resident(fd, align_up(region.length, page)).or_else(True):
+    if not cache_visible(fd, region.length, page):
         return False
     comptime limit = 8
     var workers = max(1, min(limit, parallelism_level()))

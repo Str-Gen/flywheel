@@ -465,11 +465,11 @@ def cached_pipeline(path: String) raises:
     var runs = [Sample(0, (i + 63) % 64 * width, width) for i in range(48)]
     var jumps = [Sample(0, i * 7 % 64 * width, width) for i in range(48)]
     var wide = BatchReader([path.copy()], max_bytes=48 * width)
-    assert_equal(wide._io._runs(runs, 64 * width), 2)
-    assert_equal(wide._io._runs(jumps, 64 * width), 48)
+    assert_equal(wide._io._prefix(runs, 64 * width), (2, 0, 64 * width))
+    assert_equal(wide._io._prefix(jumps, 64 * width), (48, 0, 64 * width))
     var limited = BatchReader([path.copy()], depth=3)
-    assert_equal(limited._io._runs(jumps, 64 * width), 3)
-    assert_equal(wide._io._runs([Sample(0, Int.max, 1)], 64 * width), 0)
+    assert_equal(limited._io._prefix(jumps, 64 * width)[0], 3)
+    assert_equal(wide._io._prefix([Sample(0, Int.max, 1)], 64 * width)[0], 0)
     wide.submit(jumps)
     check(wide.finish(), jumps)
     wide.submit(runs)

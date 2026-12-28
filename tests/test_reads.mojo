@@ -2,9 +2,9 @@
 
 from std.memory import ArcPointer
 from std.tempfile import TemporaryDirectory
-from std.testing import assert_equal, assert_raises
+from std.testing import assert_equal, assert_raises, assert_true
 
-from flywheel import FileWindows
+from flywheel import BatchReader, FileWindows, ReadMethod, Sample
 from flywheel._posix import Region, resident
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
@@ -30,6 +30,34 @@ def check_residency(file: OpenFile) raises:
         assert_equal(resident(file.fd(), 0, file.size()).value(), False)
         assert_equal(resident(file.fd(), 0, 1).value(), True)
         assert_equal(resident(file.fd(), 1 << 20, file.size()).value(), True)
+
+
+def partial_shard(path: String) raises:
+    # A cached header followed by scattered requests to both cached ends
+    # and a cold middle. The first mapping must not suppress the next probe.
+    comptime size = 32 << 20
+    var block = List[Byte](length=1 << 20, fill=17)
+    with open(path, "w") as f:
+        f.write_all(block)
+        _ = f.seek(size - len(block))
+        f.write_all(block)
+    var reader = BatchReader([path.copy()])
+    var header = [Sample(0, i * 8192, 4096) for i in range(4)]
+    assert_equal(reader.read(header)[3][0], Byte(17))
+    var file = OpenFile(path)
+    var cold = not resident(file.fd(), size // 2).or_else(True)
+    _ = file^
+    var mixed = [
+        Sample(0, 0, 4096),
+        Sample(0, 8192, 4096),
+        Sample(0, size // 2, 4096),
+        Sample(0, size - 4096, 4096),
+    ]
+    var result = reader.read(mixed)
+    assert_equal(result[2][0], Byte(0))
+    assert_equal(result[3][0], Byte(17))
+    if cold:
+        assert_true(reader.method() != ReadMethod.mmap)
 
 
 def sparse_scan(path: String) raises:
@@ -92,6 +120,7 @@ def main() raises:
     var tmp = TemporaryDirectory()
     try:
         partial_cache(String(t"{tmp.name}/sparse"))
+        partial_shard(String(t"{tmp.name}/shard"))
         sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
         declined_lookahead(String(t"{tmp.name}/declined"))
