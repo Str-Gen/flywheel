@@ -51,6 +51,13 @@ would also need somewhere to put it. No such packing pass is required.
 
 ## Allocations and registration
 
+On Linux, Flywheel requests transparent huge pages for anonymous staging
+areas of at least 2 MiB in `FileWindows`, `HostWindow` and `BatchFeed`.
+This can reduce the cost of first touching or registering the pages.
+The kernel can ignore the hint. Slot capacity, payload length and file
+mappings are unchanged. CPU batches leave page size to the system so
+that a small read can touch only a small part of a large slot.
+
 Separate debugger runs counted calls to the Mojo runtime's aligned
 allocator and free function. They compared 10 and 20 repetitions after
 10 warmups. With 32 long paths, 4 KiB per file and room for 64 handles,

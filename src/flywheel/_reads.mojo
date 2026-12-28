@@ -1,7 +1,7 @@
 """An open file, and background reads into memory that Flywheel owns.
 
-Only this module imports io_uring, which exists only on Linux. Elsewhere the
-package still has to parse, but nothing in it is instantiated.
+Only this module uses io_uring queues. Outside Linux the dependency
+still has to parse, but nothing in it is instantiated.
 """
 
 from std.io import FileHandle, RawFileDescriptor

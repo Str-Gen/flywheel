@@ -55,6 +55,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
         if count <= 0 or count > Int.max // item:
             raise Error("Invalid host staging length")
         var memory = Region(-1, count * item)
+        memory.prefer_large_pages()
         var binding = Binding(ctx, memory.bytes(), share=False)
         if binding.registered():
             self._backing = .mapping(_Registered(binding^, memory^))

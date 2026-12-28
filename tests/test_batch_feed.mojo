@@ -176,7 +176,11 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
 def reuse_busy_slot(
     ctx: DeviceContext[], paths: List[String], share: Bool
 ) raises:
-    var reader = BatchReader(paths.copy(), max_open=4, depth=4, max_bytes=32768)
+    # Cross the large-page threshold with an unaligned slot. Only the
+    # requested bytes should reach the callback, including on reuse.
+    var reader = BatchReader(
+        paths.copy(), max_open=4, depth=4, max_bytes=(2 << 20) + 17
+    )
     reader._io._fallback(Error("ring denied"))
     reader._io.probe_in = 8
     var feed = BatchFeed(ctx, reader, slots=1, share=share)

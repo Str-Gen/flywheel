@@ -118,23 +118,25 @@ Medians ± sample SD for seven processes on Linux x86-64, RTX 5090,
 driver 620.85.02, Mojo 1.3.0 and MAX 26.8.0. The 4 KiB test uses
 1,024 copies per direction and the 16 MiB test uses 32. The registered
 trials all used the private mapping. Peak memory covers the whole
-process, including the runtime.
+process, including the runtime. These runs include the [large-page
+hint](batch-storage.md#allocations-and-registration) on the 16 MiB private
+mapping. The previous registered median was 4.90 ms on this host.
 
 | Size | Method | Allocation ms | Peak MiB | H2D GB/s | D2H GB/s |
 |---|---|---:|---:|---:|---:|
-| 4 KiB | Registered | 0.097 ± 0.005 | 206.62 ± 0.42 | 2.45 ± 0.04 | 2.51 ± 0.17 |
-| 4 KiB | MAX host buffer | 528.99 ± 4.61 | 1516.71 ± 0.46 | 2.48 ± 0.05 | 2.60 ± 0.02 |
-| 4 KiB | Pageable | 0.014 ± 0.001 | 206.54 ± 0.68 | 2.31 ± 0.05 | 0.75 ± 0.01 |
-| 16 MiB | Registered | 4.90 ± 0.30 | 222.22 ± 0.66 | 24.99 ± 0.73 | 28.57 ± 0.06 |
-| 16 MiB | MAX host buffer | 528.54 ± 6.19 | 1516.56 ± 0.65 | 26.04 ± 1.34 | 28.55 ± 0.06 |
-| 16 MiB | Pageable | 0.016 ± 0.001 | 222.46 ± 0.22 | 21.51 ± 0.23 | 13.73 ± 0.16 |
+| 4 KiB | Registered | 0.097 ± 0.002 | 206.80 ± 0.27 | 2.46 ± 0.05 | 2.56 ± 0.03 |
+| 4 KiB | MAX host buffer | 505.94 ± 1.57 | 1517.39 ± 0.49 | 2.47 ± 0.02 | 2.60 ± 0.02 |
+| 4 KiB | Pageable | 0.014 ± 0.005 | 207.07 ± 0.31 | 2.34 ± 0.01 | 0.76 ± 0.01 |
+| 16 MiB | Registered | 0.994 ± 0.025 | 222.70 ± 0.23 | 25.16 ± 1.25 | 28.641 ± 0.003 |
+| 16 MiB | MAX host buffer | 505.49 ± 9.90 | 1516.96 ± 0.44 | 24.17 ± 0.36 | 28.64 ± 0.07 |
+| 16 MiB | Pageable | 0.016 ± 0.002 | 222.59 ± 0.24 | 21.42 ± 0.27 | 13.81 ± 0.17 |
 
 These first-allocation costs depend on the allocator, backend and driver.
 Already warmed processes may reuse an existing pool. Budget for page
 rounding and any runtime allocation in addition to the logical payload.
 
-The same test on one H200 SXM, driver 580.178.04, with the same software
-and repetition counts gave the following results. All requested private
+An earlier run on one H200 SXM, driver 580.178.04, used the same compiler
+and repetition counts before the large-page hint. All requested private
 registrations succeeded.
 
 | Size | Method | Allocation ms | Peak MiB | H2D GB/s | D2H GB/s |

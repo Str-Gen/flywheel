@@ -262,6 +262,8 @@ struct FileWindows(Movable):
         var storage = Region(
             file.fd() if mapped else Int32(-1), size if mapped else reserve
         )
+        if not mapped:
+            storage.prefer_large_pages()
         if self._method == .direct:
             # btrfs reads through the page cache into untouched pages.
             var bytes = storage.bytes()
@@ -310,6 +312,7 @@ struct FileWindows(Movable):
     def _ensure_staging(mut self) raises:
         if self._method == .pread and self._size and not self._storage[].length:
             self._storage = ArcPointer(Region(-1, self._stride))
+            self._storage[].prefer_large_pages()
 
     def window_bytes(self) -> Int:
         """The configured window size, and the most stream delivers at once."""

@@ -26,6 +26,7 @@ struct _Stage(Movable):
         share: Bool,
     ) raises:
         self.host = _Slot(width)
+        self.host.storage[].prefer_large_pages()
         self.binding = Binding(up, self.host.storage[].bytes(), share=share)
         self.ready = up.create_event()
         self.busy = False

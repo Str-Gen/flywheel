@@ -5,6 +5,7 @@ from std.io import FileDescriptor, RawFileDescriptor
 from std.io.file import O_CLOEXEC, O_RDONLY
 from std.os import SEEK_END
 from std.sys.info import CompilationTarget
+from io_uring.mojix.mm import Advice, madvise
 
 
 # Offsets, lengths and addresses of direct reads are multiples of this.
@@ -66,6 +67,22 @@ struct Region(Movable):
             ),
             length=self.length,
         )
+
+    def prefer_large_pages(mut self):
+        """Reduce first-touch cost for slots we will fill or register."""
+        comptime if CompilationTarget.is_linux():
+            if self.length >= 2 << 20:
+                # SAFETY: this is a fresh, writable anonymous mapping.
+                # The hint borrows its address only for the system call.
+                try:
+                    madvise(
+                        unsafe_ptr=self.bytes().unsafe_ptr(),
+                        len=UInt(self.length),
+                        advice=Advice.HUGEPAGE,
+                    )
+                except:
+                    # Ordinary pages work on kernels without this advice.
+                    pass
 
     def __deinit__(deinit self):
         if self.length:
