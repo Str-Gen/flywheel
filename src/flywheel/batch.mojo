@@ -1,6 +1,7 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
 from std.bit import pop_count
+from std.collections import BitSet
 from std.ffi import external_call
 from std.math import ceildiv
 from std.memory import ArcPointer
@@ -386,6 +387,68 @@ struct _Scatter(Movable):
         return self.hinted > before
 
 
+struct _DirectReuse(Movable):
+    """Detect revisits that direct reads cannot reveal in the page cache."""
+
+    comptime BLOCK = 4096
+    var first: Sample
+    var buffered: Bool
+    var bits: List[BitSet[64]]
+
+    def __init__(out self):
+        self.first = Sample(-1)
+        self.buffered = False
+        self.bits = []
+
+    def track(mut self, first: Sample, count: Int) -> Bool:
+        if len(self.bits) or not 1 <= count <= 65536:
+            return False
+        self.first = first
+        self.bits = List[BitSet[64]](
+            length=ceildiv(count, 64), fill=BitSet[64]()
+        )
+        return True
+
+    def seen(self, request: Sample) -> Bool:
+        # Planning can precede validation. A miss or an unrelated layout
+        # leaves validation and diagnostics to the normal issue path.
+        if Bool(self.first.count) != Bool(request.count):
+            return False
+        if request.count and request.file != self.first.file:
+            return False
+        var key = (
+            request.offset // Self.BLOCK if request.count else request.file
+        )
+        if key < 0 or key // 64 >= len(self.bits):
+            return False
+        return self.bits[key // 64].test(key % 64)
+
+    def repeated(self, requests: ImmSpan[Sample, _]) -> Bool:
+        var count = min(len(requests), 32)
+        if count < 4 or not len(self.bits):
+            return False
+        var hits = 0
+        for r in requests[:count]:
+            hits += Int(self.seen(r))
+        return 4 * hits >= 3 * count
+
+    def mark(mut self, samples: ImmSpan[SampleInfo, _]):
+        if not len(self.bits):
+            return
+        for s in samples[: min(len(samples), 256)]:
+            if not s.count or (not self.first.count and s.offset):
+                continue
+            var key = s.offset // Self.BLOCK if self.first.count else s.file
+            if key // 64 < len(self.bits):
+                self.bits[key // 64].set(key % 64)
+
+    def start_buffering(mut self):
+        # From now on a bit means we have issued a buffered read here.
+        self.buffered = True
+        for ref word in self.bits:
+            word.clear_all()
+
+
 struct _Engine(Movable):
     """One thread owns the cache and queue, even with multiple consumers."""
 
@@ -416,6 +479,7 @@ struct _Engine(Movable):
     var order: List[Int]
     var cached: _CachedReads
     var scatter: Optional[_Scatter]
+    var reuse: Optional[_DirectReuse]
 
     def __init__(
         out self,
@@ -481,6 +545,7 @@ struct _Engine(Movable):
         self.order = []
         self.cached = _CachedReads()
         self.scatter = None
+        self.reuse = _DirectReuse() if self.automatic else None
         self.retry = False
         match method:
             case .auto:
@@ -730,6 +795,81 @@ struct _Engine(Movable):
             self.probe_in = 127
         return .mmap
 
+    def _revisit(mut self, requests: ImmSpan[Sample, _]) raises -> Bool:
+        guard case .some(ref history) = self.reuse else:
+            return False
+        if not history.repeated(requests):
+            return False
+        if self.method != .direct:
+            # Check even a short cycle for cache hits or eviction.
+            self.probe_in = 0
+            return False
+        # Check a page we actually read through the cache. Eviction or
+        # pressure can make a whole buffered pass unprofitable.
+        var first = history.first
+        history.start_buffering()
+        var kept = False
+        try:
+            var index = self._open(first.file)
+            if case .some(ref entry) = self.files[index]:
+                kept = resident(entry.handle.fd(), first.offset).or_else(False)
+        except:
+            pass
+        if not kept:
+            self.reuse = None
+            return False
+        self.cached.measuring = False
+        self.advise = True
+        self.probe_in = 31
+        self._switch(.pread)
+        return True
+
+    def _direct_method(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        index: Int,
+        n: Int,
+        *,
+        scattered_shard: Bool,
+    ) -> ReadMethod:
+        """Decide whether a cold direct candidate should use the cache."""
+        guard case .some(ref history) = self.reuse else:
+            return .direct
+        guard case .some(ref entry) = self.files[index] else:
+            return .direct
+        var first = requests[0]
+        if history.buffered:
+            if Bool(history.first.count) == Bool(first.count):
+                if not history.seen(first):
+                    self.advise = True
+                    return .pread
+                # The neighbourhood can be cold between sparse ranges.
+                if first.count and resident(
+                    entry.handle.fd(), first.offset
+                ).or_else(False):
+                    return .pread
+            # The layout changed or a buffered page was lost.
+            self.reuse = None
+            return .direct
+        # Buffering the first group of large loose files can cost
+        # several direct batches before we see any reuse.
+        if (
+            self.depth >= 4
+            and len(requests) >= 4
+            and 4096 <= n <= 131072
+            and (scattered_shard or (not first.count and self.max_open >= 4))
+        ):
+            var count = len(self.paths)
+            if first.count:
+                count = ceildiv(entry.size, _DirectReuse.BLOCK)
+            if history.track(first, count):
+                # Leave evidence of caching with one real group before
+                # bypassing the page cache.
+                self.probe_in = 0
+                self.advise = True
+                return .pread
+        return .direct
+
     def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
         if not len(requests):
             return
@@ -746,6 +886,9 @@ struct _Engine(Movable):
             self.probe_in = 0
             self._switch(.pread)
             return
+        if self.method == .direct or self.advise:
+            if self._revisit(requests):
+                return
         if self.probe_in:
             self.probe_in -= 1
             return
@@ -805,6 +948,10 @@ struct _Engine(Movable):
         var size = entry.size
         if not hot:
             choice = self._cold(requests, n)
+            if choice == .direct:
+                choice = self._direct_method(
+                    requests, index, n, scattered_shard=compact and separate
+                )
             self.confirm_hot = choice == .uring and not compact
         elif self.confirm_hot and not compact and self.method == .uring:
             # One hot range near the end of a cold pass can otherwise
@@ -842,6 +989,7 @@ struct _Engine(Movable):
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
         self.automatic = False
+        self.reuse = None
         self.advise = not self.cached.measuring
         self.cached.measuring = False
         self.fallback = String(reason)
@@ -984,6 +1132,12 @@ struct _Engine(Movable):
                 and len(requests) <= min(self.depth, self.max_open) - after
                 and self._needs_hints(requests)
             ):
+                if after:
+                    # The group in progress can itself complete a
+                    # repeat. Leave the next cache observation unbiased.
+                    if case .some(ref history) = self.reuse:
+                        if len(history.bits):
+                            return False
                 for r in requests:
                     if r.count:
                         return False
@@ -1136,6 +1290,9 @@ struct _Engine(Movable):
                         # interior. Give the ring time to fill those holes.
                         var left = history.size - history.hinted
                         self.probe_in = 0 if left <= _Scatter.BLOCK else 31
+        if self.method == .direct or self.advise:
+            if case .some(ref history) = self.reuse:
+                history.mark(slot.samples)
 
     def plan(
         mut self,

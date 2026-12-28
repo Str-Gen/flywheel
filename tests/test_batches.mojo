@@ -6,8 +6,8 @@ from std.ffi import external_call
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
-from flywheel.batch import _CachedReads, _Scatter
-from flywheel import Batch, BatchReader, ReadMethod, Sample
+from flywheel import Batch, BatchReader, ReadMethod, Sample, SampleInfo
+from flywheel.batch import _CachedReads, _DirectReuse, _Scatter
 
 
 def size(file: Int) -> Int:
@@ -452,6 +452,76 @@ def cold_shuffle(path: String) raises:
         assert_equal(reader.stats().hints, 0)
 
 
+def reuse_history() raises:
+    var history = _DirectReuse()
+    var first = Sample(0, 0, 4096)
+    assert_true(not history.track(first, 65537))
+    assert_equal(len(history.bits), 0)
+    assert_true(history.track(first, 65536))
+    assert_equal(len(history.bits), 1024)
+    var group = [Sample(0, i * 4096, 4096) for i in [0, 63, 64, 65535]]
+    var parts = [SampleInfo(0, r.offset, 0, 4096) for r in group]
+    assert_true(not history.repeated(group))
+    history.mark(parts)
+    assert_true(history.repeated(group))
+    assert_true(not history.seen(Sample(0)))
+    assert_true(not history.seen(Sample(1, 0, 4096)))
+    for offset in [Int.min, -1, 65536 * 4096, Int.max]:
+        assert_true(not history.seen(Sample(0, offset, 4096)))
+    group[0] = Sample(0, 9 * 4096, 4096)
+    assert_true(history.repeated(group))
+    group[1] = Sample(0, 7 * 4096, 4096)
+    assert_true(not history.repeated(group))
+    history.start_buffering()
+    assert_true(not history.seen(first))
+    assert_true(not history.track(first, 1))
+
+
+def direct_revisit(paths: List[String]) raises:
+    var group = [Sample(i) for i in range(1, 5)]
+    var explicit = BatchReader(paths.copy(), method=.direct)
+    for _ in range(3):
+        check(explicit.read(group), group)
+    assert_equal(explicit.method(), ReadMethod.direct)
+    assert_equal(explicit.stats().hints, 0)
+
+    # Supply the initial decisions even on a fixture cached by the writer.
+    var reader = BatchReader(paths.copy(), max_open=8)
+    var file = reader._io._open(1)
+    for n in [4095, 131073, 1 << 20]:
+        assert_equal(
+            reader._io._direct_method(group, file, n, scattered_shard=False),
+            ReadMethod.direct,
+        )
+    assert_true(not reader._io.advise)
+    assert_equal(
+        reader._io._direct_method(group, file, 8192, scattered_shard=False),
+        ReadMethod.pread,
+    )
+    assert_true(reader._io.advise)
+    reader._io.probe_in = 31
+    assert_true(not reader._io.hint_files(group, after=len(group)))
+    check(reader.read(group), group)
+    reader._io._switch(.direct)
+    reader._io.advise = False
+    var next = [Sample(i) for i in range(5, 9)]
+    check(reader.read(next), next)
+    assert_equal(reader.method(), ReadMethod.direct)
+    # The repeat can switch methods before discovering a bad last file.
+    with assert_raises(contains="sample 3"):
+        reader.submit([Sample(7), Sample(6), Sample(2), Sample(-1)])
+    check(reader.current(), next)
+    if reader._io.reuse:
+        assert_equal(reader.method(), ReadMethod.pread)
+    else:
+        # If the first page was evicted or the probe failed, keep direct.
+        assert_equal(reader.method(), ReadMethod.direct)
+    reader.submit(group)
+    reader.cancel()
+    check(reader.current(), next)
+    check(reader.read(group), group)
+
+
 def mapping(paths: List[String]) raises:
     # Even a tiny budget must cover a sample that straddles a page.
     var page = Int(external_call["getpagesize", Int32]())
@@ -614,6 +684,7 @@ def main() raises:
         cached_choice()
         fallback(paths)
         cold_ranges(paths)
+        reuse_history()
         mapping(paths)
         mapped_view(paths)
         cached_pipeline(String(t"{tmp.name}/pipeline"))
@@ -633,6 +704,8 @@ def main() raises:
         for mode in modes:
             if mode == .uring:
                 cold_shuffle(String(t"{tmp.name}/shuffle"))
+            if mode == .direct:
+                direct_revisit(paths)
             collisions(paths, mode)
             scoped(paths, mode)
             if mode != .direct:

@@ -116,6 +116,20 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   lengths, including repeated ranges. Neither counter says how many pages
   the kernel actually fetched. Explicit pread skips hints.
 
+  Direct reads bypass the cache, so the same shuffle could otherwise
+  read from disk on every pass. For groups of at least four samples
+  starting at 4–128 KiB and depth four or more, auto can read the first
+  group through the cache. This applies to whole files with room for at
+  least four open files in catalogues of at most 65,536 paths, and to
+  scattered groups of at least eight ranges in one mappable shard up to
+  256 MiB. A bitset of at most 8 KiB records file indices or starting
+  4 KiB blocks for up to 256 samples per group. If at least three
+  quarters of the first 32 requests (or the whole group if shorter)
+  revisit those locations, auto checks whether
+  the first cached page survived. If so it tries buffered reads again.
+  Observed eviction can end the trial. Sharing a start block only informs
+  the method choice. Each request still gets its own exact bytes.
+
   On Linux with 4 KiB pages and direct alignment, a cold buffered queue
   can also warm nearby ranges in one compact shard of 4–256 MiB. This
   needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
