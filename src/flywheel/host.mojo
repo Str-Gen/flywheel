@@ -4,7 +4,7 @@ from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from std.os import abort
 from std.sys import size_of
 
-from ._binding import Binding
+from ._binding import Binding, owns
 from ._posix import Region
 from .source import _WindowOrigin
 
@@ -39,10 +39,11 @@ struct HostWindow[dtype: DType](Movable, Sized):
     backend declines registration, allocate a normal MAX HostBuffer. The
     logical length excludes any page rounding or runtime pool overhead.
 
-    Copy with upload and download, which keep the window out of reach until
-    the copy is done. To run several copies from one window, enqueue them
-    with the span's pointer instead. The caller must then retain the window
-    and fence every participating stream before reusing or dropping it.
+    Use upload and download on the device buffer's own context. They keep
+    the window out of reach until the copy is done. To run several copies
+    from one window, enqueue them with the span's pointer instead. The
+    caller must retain the window and fence every participating stream
+    before reusing or dropping it.
     """
 
     var _backing: _Backing[Self.dtype]
@@ -119,8 +120,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
         The lengths must match, unless count selects the first elements of
         both. Any error destroys the window.
         """
-        var n = _copy_length(self._count, len(dst), count)
-        return HostCopy(ctx, self^, dst, n, upload=True)
+        return HostCopy(ctx, self^, dst, count, upload=True)
 
     def download(
         deinit self,
@@ -134,8 +134,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
         The lengths must match, unless count selects the first elements of
         both. Any error destroys the window.
         """
-        var n = _copy_length(self._count, len(src), count)
-        return HostCopy(ctx, self^, src, n, upload=False)
+        return HostCopy(ctx, self^, src, count, upload=False)
 
 
 def _copy_length(host: Int, device: Int, count: Optional[Int]) raises -> Int:
@@ -169,30 +168,39 @@ struct HostCopy[dtype: DType](
         ctx: DeviceContext[],
         var host: HostWindow[Self.dtype],
         device: DeviceBuffer[Self.dtype],
-        count: Int,
+        count: Optional[Int],
         *,
         upload: Bool,
     ) raises:
+        var n = _copy_length(len(host), len(device), count)
+        if not owns(ctx, device):
+            raise Error("Device buffer belongs to a different stream")
         try:
-            if count:
-                var part = device.create_sub_buffer[Self.dtype](0, count)
+            if n:
+                # The device allocation can be released on its own stream
+                # as soon as the caller's last use ends. Queue on that same
+                # stream and retain the host allocation through completion.
+                var part = device.create_sub_buffer[Self.dtype](0, n)
                 if upload:
-                    ctx.enqueue_copy(part, host.span().unsafe_ptr())
+                    ctx.enqueue_copy(part, host.span())
                 else:
-                    ctx.enqueue_copy(host.span().unsafe_ptr(), part)
+                    ctx.enqueue_copy(host.span(), part)
         except e:
             _drain(ctx, host^)
             raise e^
         self._ctx = ctx.copy()
         self._host = host^
 
-    def wait[
-        sync: def(DeviceContext[]) thin raises -> None = _synchronize
-    ](deinit self) raises -> HostWindow[Self.dtype]:
+    def wait(deinit self) raises -> HostWindow[Self.dtype]:
         """Finish all work queued on the context and return the window.
 
         An error destroys the window after one more attempt to drain.
         """
+        return self^._wait[_synchronize]()
+
+    def _wait[
+        sync: def(DeviceContext[]) thin raises -> None
+    ](deinit self) raises -> HostWindow[Self.dtype]:
         try:
             sync(self._ctx)
         except e:

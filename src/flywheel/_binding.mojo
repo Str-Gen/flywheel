@@ -8,6 +8,12 @@ comptime CAN_BIND = try_default_accelerator_succeeds()
 comptime Bytes = DeviceBuffer[DType.uint8]
 
 
+def owns[dt: DType](ctx: DeviceContext[], buf: DeviceBuffer[dt]) raises -> Bool:
+    """Compare the owning stream, including when two share a device."""
+    # DeviceBuffer erases the static target.
+    return buf.context_unknown() == ctx.copy().into_unknown_target()
+
+
 union Pages(Movable):
     """How the device reaches the registered host pages, if it can."""
 

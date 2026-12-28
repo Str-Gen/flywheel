@@ -1,6 +1,7 @@
 """Completed, typed transfers between a pair of exclusive MAX streams."""
 
 from max.gpu.host import DeviceContext, DeviceBuffer, DeviceEvent
+from ._binding import owns
 from .host import HostWindow
 from .method import LinkMethod
 from std.sys import size_of
@@ -26,14 +27,6 @@ def _peer(
     if method == .peer:
         raise Error("Bidirectional peer access unavailable")
     return False
-
-
-def _owns[
-    dt: DType
-](ctx: DeviceContext[], buf: DeviceBuffer[dt]) raises -> Bool:
-    # DeviceBuffer erases the static target. Compare the underlying stream
-    # identity rather than only the ordinal shared by unrelated contexts.
-    return buf.context_unknown() == ctx.copy().into_unknown_target()
 
 
 def _overlap[dt: DType](a: DeviceBuffer[dt], b: DeviceBuffer[dt]) -> Bool:
@@ -279,7 +272,7 @@ struct DeviceLink[dtype: DType](Movable):
             raise Error("Transfer buffers must have identical lengths")
         # Empty reverse slices share the backing handles. They contribute
         # no bytes, staging allocation or memory dependency of their own.
-        if _owns(self._a, src):
+        if owns(self._a, src):
             self.exchange(
                 src,
                 dst.create_sub_buffer[Self.dtype](0, 0),
@@ -342,10 +335,10 @@ struct DeviceLink[dtype: DType](Movable):
         """Send A to B and B to A. The two directions may have different lengths.
         """
         if (
-            not _owns(self._a, send_a)
-            or not _owns(self._a, receive_a)
-            or not _owns(self._b, send_b)
-            or not _owns(self._b, receive_b)
+            not owns(self._a, send_a)
+            or not owns(self._a, receive_a)
+            or not owns(self._b, send_b)
+            or not owns(self._b, receive_b)
         ):
             raise Error("A transfer buffer belongs to a different stream")
         if len(send_a) != len(receive_b) or len(send_b) != len(receive_a):

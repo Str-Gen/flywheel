@@ -3,7 +3,7 @@
 from std.sys import argv, size_of
 from std.testing import assert_true, assert_equal, assert_raises
 from max.gpu.host import DeviceContext, DeviceBuffer
-from flywheel import DeviceLink, HostWindow, LinkMethod
+from flywheel import DeviceLink, HostCopy, HostWindow, LinkMethod
 from flywheel.link import _join
 
 
@@ -287,6 +287,17 @@ def staging(ctx: DeviceContext[]) raises:
         _ = HostWindow[.uint64](ctx, Int.max)
     with assert_raises(contains="length"):
         _ = HostWindow[.uint8](ctx, -1)
+    var other = DeviceContext()
+    var gpu = ctx.enqueue_create_buffer[.uint32](64)
+    with assert_raises(contains="different stream"):
+        var window = HostWindow[.uint32](ctx, 64)
+        _ = window^.download(other, gpu).wait()
+    with assert_raises(contains="different stream"):
+        var window = HostWindow[.uint32](ctx, 64)
+        _ = window^.upload(other, gpu).wait()
+    with assert_raises(contains="count"):
+        var window = HostWindow[.uint32](ctx, 32)
+        _ = HostCopy(ctx, window^, gpu, 64, upload=False).wait()
     for count in [1, 257, 1024, 1025, 8191]:
         var window = HostWindow[.uint32](ctx, count)
         var gpu = ctx.enqueue_create_buffer[.uint32](count)
@@ -373,7 +384,7 @@ def failed_wait(ctx: DeviceContext[], var host: HostWindow[.uint32]) raises:
     except:
         queued = False
     with assert_raises(contains="Injected"):
-        _ = copy^.wait[_broken]()
+        _ = copy^._wait[_broken]()
     assert_true(queued)
     var last = witness.span()[_LARGE - 1]
     ctx.synchronize()

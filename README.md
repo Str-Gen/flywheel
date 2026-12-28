@@ -395,8 +395,9 @@ until `wait` gives it back. Using the window too early, or forgetting to
 after replacing the window. An earlier span is invalid even if you
 assign the result to the same variable.
 
-- The device buffer must have the same length as the window. To copy only the
-  first `n` elements of both, pass `count=n`.
+- Use the context that owns the device buffer, even if another context
+  targets the same GPU. The device buffer must have the same length as
+  the window. To copy only the first `n` elements of both, pass `count=n`.
 - `wait` finishes all work queued on that context, not only the copy.
 - Calls that can raise an error don't compile between the copy and `wait`,
   because an error would skip the `wait`. Handle it there with `try`, or call
