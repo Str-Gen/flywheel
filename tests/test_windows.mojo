@@ -520,6 +520,8 @@ def run(path: String) raises:
         else:
             raise Error("Expected --uring, --direct, --gpu or --share")
     write_file(path, 0)
+    with assert_raises(contains="NUL"):
+        _ = FileWindows(String(path, "\x00suffix"))
     for invalid in [0, -1, 257]:
         with assert_raises(contains="readers"):
             _ = FileWindows(path, readers=invalid)

@@ -372,6 +372,8 @@ def main() raises:
             write(path, i, size(i))
             paths.append(path^)
         paths.append(String(t"{tmp.name}/missing"))
+        with assert_raises(contains="file 1: path contains a NUL"):
+            _ = BatchReader([paths[0].copy(), String(paths[1], "\x00suffix")])
         # Also instantiate stdlib lseek beside the reader on a cross build.
         with open(paths[1], "r") as f:
             assert_equal(Int(f.seek(0, 2)), size(1))

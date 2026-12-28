@@ -156,6 +156,8 @@ struct FileWindows(Movable):
             lookahead: Extra bytes after each body for parsing across windows.
             readers: Parallel workers for large pread windows, from 1 to 256.
         """
+        if "\x00" in path:
+            raise Error("File path contains a NUL byte")
         if readers < 1 or readers > 256:
             raise Error(t"readers must be 1..256, got {readers}")
         if window_bytes < 1 or window_bytes > MAX_READ_BYTES:

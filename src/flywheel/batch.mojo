@@ -248,6 +248,11 @@ struct _Engine(Movable):
             raise Error("max_samples must be 1..1048576")
         if not 1 <= max_open <= 1 << 20 or not 1 <= depth <= 1024:
             raise Error("max_open must be 1..1048576 and depth 1..1024")
+        # A POSIX open would otherwise silently read the prefix. Validate
+        # once, before any synchronous or queued open of a catalogue path.
+        for i in range(len(paths)):
+            if "\x00" in paths[i]:
+                raise Error(t"file {i}: path contains a NUL byte")
         self.paths = paths^
         self.method = method
         self.capacity = capacity
