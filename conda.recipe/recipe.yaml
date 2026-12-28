@@ -15,11 +15,12 @@ source:
   filter:
     - src/**
     - tests/test_windows.mojo
+    - tests/test_batches.mojo
     - LICENSE
     - NOTICE
 
 build:
-  number: 1
+  number: 2
   # macOS is not supported yet, and mojo-io-uring is a Linux package.
   skip:
     - not linux
@@ -46,12 +47,14 @@ tests:
       # No source include path: imports must resolve to the installed packages.
       # --uring and --direct fail on a host that does not permit them.
       - mojo run -D ASSERT=all --target-accelerator=none tests/test_windows.mojo --uring --direct
+      - mojo run -D ASSERT=all --target-accelerator=none tests/test_batches.mojo uring direct
     requirements:
       run:
         - gcc_${{ target_platform }}
     files:
       source:
         - tests/test_windows.mojo
+        - tests/test_batches.mojo
 
 about:
   homepage: https://github.com/Str-Gen/flywheel
@@ -60,7 +63,7 @@ about:
   license_file:
     - LICENSE
     - NOTICE
-  summary: Process large files in Mojo one window at a time, on the CPU or a GPU
+  summary: Stream file windows and ordered batches to CPUs and GPUs in Mojo
 
 extra:
   project_name: mojo-flywheel

@@ -44,7 +44,12 @@ depends-on = ["deps"]
 
 [tasks.test-package]
 description = "Check precompiled consumers with and without an accelerator target"
-cmd = "mojo run --target-accelerator=none -I build tests/test_windows.mojo && mojo run -I build tests/test_windows.mojo"
+cmd = """
+mojo run --target-accelerator=none -I build tests/test_windows.mojo &&
+mojo run --target-accelerator=none -I build tests/test_batches.mojo &&
+mojo run -I build tests/test_batches.mojo &&
+mojo run -I build tests/test_windows.mojo
+"""
 depends-on = ["build"]
 
 [tasks.build-feed]
@@ -79,7 +84,11 @@ depends-on = ["deps"]
 
 [tasks.check-macos]
 description = "Compile the CPU tests for Apple silicon on any host, without running them"
-cmd = "mkdir -p build && mojo build --emit object --target-triple arm64-apple-macosx14.0.0 --target-cpu apple-m1 --target-accelerator=none -I src -I deps/io_uring tests/test_windows.mojo -o build/macos.o"
+cmd = """
+mkdir -p build &&
+mojo build --emit object --target-triple arm64-apple-macosx14.0.0 --target-cpu apple-m1 --target-accelerator=none -I src -I deps/io_uring tests/test_windows.mojo -o build/macos.o &&
+mojo build --emit object --target-triple arm64-apple-macosx14.0.0 --target-cpu apple-m1 --target-accelerator=none -I src -I deps/io_uring tests/test_batches.mojo -o build/macos-batches.o
+"""
 depends-on = ["deps"]
 
 [tasks.test-readme]
@@ -120,3 +129,8 @@ depends-on = ["deps"]
 description = "Check file batches, uploads and callback cancellation on a GPU"
 cmd = "mojo run -D ASSERT=all -I src -I deps/io_uring tests/test_batch_feed.mojo"
 depends-on = ["deps"]
+
+[tasks.test-batch-feed-package]
+description = "Verify uploads and cancellation with the precompiled packages"
+cmd = "mojo run -D ASSERT=all -I build tests/test_batch_feed.mojo"
+depends-on = ["build"]
