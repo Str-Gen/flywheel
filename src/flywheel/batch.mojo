@@ -2,11 +2,8 @@
 
 from std.ffi import external_call
 from std.memory import ArcPointer
-from std.sys.info import (
-    CompilationTarget,
-    num_performance_cores,
-    num_physical_cores,
-)
+from std.runtime import parallelism_level
+from std.sys.info import CompilationTarget, num_physical_cores
 from std.time import perf_counter_ns
 
 from ._posix import (
@@ -172,12 +169,12 @@ struct _CachedReads(Movable):
         self.workers = -1
 
     def choose(mut self, synchronous: ReadMethod) -> ReadMethod:
-        # A performance-core query can take milliseconds on a hybrid CPU.
-        # Do it once, only after the synchronous trial. Prefer synchronous
-        # copies when workers compete for a minority of fast cores.
         if self.queued and self.workers < 0:
-            var fast = num_performance_cores()
-            self.workers = fast if 2 * fast >= num_physical_cores() else 0
+            # Use the runtime's existing worker budget. Enumerating
+            # performance cores can migrate the reader during the trial.
+            var cores = num_physical_cores()
+            var available = min(cores, parallelism_level())
+            self.workers = available if 2 * available >= cores else 0
         if self.queued and self.workers < (3 if synchronous == .mmap else 2):
             self.measuring = False
             return synchronous

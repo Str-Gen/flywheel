@@ -122,9 +122,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 
   The comparison allows four batches for synchronous reads and twenty for
   the ring to settle before timing twenty batches each. After the synchronous
-  trial the reader checks available CPU cores once. It skips the queue trial
-  if performance cores are in the minority, or there are fewer than two
-  (three for a mapped shard). This restriction applies only to cached reads.
+  trial the reader checks the Mojo runtime's worker count once, capped at
+  the number of physical cores. It skips the queue trial if that budget is
+  less than half the physical cores or below two workers (three for a
+  mapped shard). This restriction applies only to cached reads.
   The timing includes the preceding callback in `for_each`, where workers
   can slow down the consumer. It excludes arbitrary delays between manual
   `submit` and `finish` calls. A losing first group gets a second check
