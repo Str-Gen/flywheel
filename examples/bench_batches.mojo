@@ -403,9 +403,11 @@ def main() raises:
     var order = String(args[7]) if argc > 7 else "seq"
     var temp = String(args[8]) if argc > 8 else "warm"
     var depth = Int(args[9]) if argc > 9 else 128
+    # Keep the inode budget small even when testing a million ranges.
+    var record_limit = 65536 if layout in ("loose", "images") else 1 << 20
     if (
         n < 4
-        or n > 65536
+        or n > record_limit
         or n & (n - 1)
         or width <= 0
         or width > (2 << 30) // n
@@ -414,8 +416,8 @@ def main() raises:
         or reps < 1
     ):
         raise Error(
-            "Use a power of two 4..65536, <=2 GiB total, <=4096 samples and <=8"
-            " MiB per batch"
+            t"Use a power of two 4..{record_limit}, at most 2 GiB total,"
+            t" 4096 samples and 8 MiB per batch"
         )
     if (
         layout
@@ -438,6 +440,7 @@ def main() raises:
         var data = Fixture(tmp.name, layout, n, width, order)
         data.verify(width, layout, group, .auto, depth, overlap)
         data.verify(width, layout, group, .pread, depth, overlap)
+        data.verify(width, layout, group, .mmap, depth, overlap)
         var ring = True
         try:
             _ = BatchReader([], method=.uring, depth=depth)
@@ -469,16 +472,7 @@ def main() raises:
             data.expected,
         )
         metadata(data.paths)
-        var modes: List[String] = ["auto", "pread", "sync"]
-        # A retained mapping can prevent DONTNEED from evicting later
-        # controls. Compare reuse on hot shards that fit a single mapping.
-        if (
-            temp == "warm"
-            and len(data.paths) == 1
-            and (n * width if layout == "sparse" else data.total) <= 256 << 20
-        ):
-            data.verify(width, layout, group, .mmap, depth, overlap)
-            modes.append("mmap")
+        var modes: List[String] = ["auto", "pread", "sync", "mmap"]
         if ring:
             modes.append("uring")
             if len(data.paths) == 1:

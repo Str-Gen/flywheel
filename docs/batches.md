@@ -135,6 +135,7 @@ build/batches build packed 1024 4096 32 7 seq warm
 build/batches build images 1024 65536 32 7 shuffle cold
 build/batches build vision 1024 65536 32 7 shuffle cold
 build/batches build tokens 8192 4096 64 7 shuffle warm
+build/batches build packed 1048576 128 256 7 shuffle warm
 build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
 build/batches build packed 4096 131072 64 7 seq cold --overlap
@@ -145,6 +146,11 @@ records per batch, passes, order, cache state and optional queue depth.
 Use `seq` for file order, `shuffle` for a seeded permutation and `stride`
 for a fixed odd stride. All four robot streams move together.
 The fixture is at most 2 GiB and uses a private temporary directory.
+Loose files are limited to 65,536. Indexed layouts accept up to
+1,048,576 records. The benchmark keeps a plan to replay the same
+permutation for every method. See `million_records` in
+[the batch tests](../tests/test_batches.mojo) for an incremental
+sampler retaining only 256 requests.
 Loose/packed use identical fixed lengths. Images/vision use the same
 variable lengths loose and packed. Tokens are indexed byte sequences.
 Robot interleaves three streams with overlapping records and a smaller
@@ -174,9 +180,10 @@ path. Controls keep the same schedule with either setting.
 
 `sync` uses standard file reads. `raw` uses PositionedReader for a single
 shard. `windows` and `mapped` pack FileWindows views into scratch for the
-same contiguous result. The separate `mmap` row reuses a BatchReader
-mapping on a small hot shard. Cold runs release any mapping at the end
-of each pass so eviction can work. Large shuffled trials omit the default window
+same contiguous result. The separate `mmap` row measures the
+bounded BatchReader mapping, including its replacement cost across
+files. Cold runs release any mapping at the end of each pass so
+eviction can work. Large shuffled trials omit the default window
 control when it would repeatedly reread whole windows. The separate
 open/size/close probe uses groups of up to 32 files.
 
