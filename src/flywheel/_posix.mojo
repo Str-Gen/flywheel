@@ -104,9 +104,11 @@ struct CachedFile(Movable):
 
 
 def file_size(fd: Int32) raises -> Int:
-    """Seek to EOF on a newly opened handle used only for positioned I/O."""
-    # Match the locked standard library's declaration of lseek.
-    var size = external_call["lseek", Int64](fd, Int64(0), Int(SEEK_END))
+    """Seek to EOF on a handle used only for positioned I/O."""
+    # SAFETY: fd is borrowed from an open file. Match FileHandle.seek's
+    # declaration of lseek, including the nominal descriptor type on arm64.
+    var raw = RawFileDescriptor(unsafe_unchecked_value=fd)
+    var size = external_call["lseek", Int64](raw, Int64(0), Int(SEEK_END))
     if size < 0:
         raise Error(t"lseek failed: {get_errno()}")
     return Int(size)
