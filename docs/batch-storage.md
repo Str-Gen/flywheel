@@ -168,3 +168,38 @@ The default direct queue can additionally require about 16 MiB of
 bounce capacity plus alignment. These are bounds from the configured
 sizes. Process high-water marks also include the runtime, fixtures,
 mappings, page rounding and any comparison readers.
+
+## What survives a failed wait
+
+We tested these exits separately from timing. The probes used the
+library from `0e3bea1`. We injected errors into individual test
+processes and checked which calls saw them.
+
+On all four Linux machines, we used `strace` to change the result of
+`io_uring_enter` while reading 8 MiB at offset 13. Interrupting a
+submission with `EINTR` still delivered every byte. Returning `EIO`
+or accepting zero entries made an explicit queue report an error.
+The next read succeeded. Auto recorded the range and retried with
+pread. We checked both `BatchReader` and `FileWindows.read_into`.
+
+With buffered io_uring, one failed wait recovered. We also failed two
+consecutive waits, checking for `IORING_ENTER_GETEVENTS` in the trace.
+The batch reader kept its previous result and refused new submissions.
+The `read_into` process stopped before returning a buffer that might
+still receive a kernel write.
+
+On each of the three GPU hosts we made the CUDA registration call
+return an error under a debugger. We tried refusing every call, every
+second call and every third call. Feeds with both pinned and pageable
+slots delivered the right bytes. Requiring shared pages failed when
+registration failed. Across eight traces per GPU we counted 153 refusals
+and 58 successful registrations, each followed by an unregister.
+
+For both scoped GPU loops, we checked one stream, a separate upload
+stream and shared pages. Each GPU ran six controls and 38 cases with a
+single injected error in a copy, event operation or stream wait. We
+checked every completed byte and reused the same reader and buffers
+twice. In six of those cases the callback had already raised and its
+error reached the caller. Eight more processes per GPU failed both
+attempts to drain a stream. Each stopped at the
+[borrowed-storage check](file-windows.md#terminal-failures).

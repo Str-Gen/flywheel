@@ -307,8 +307,20 @@ consistently faster than four under these conditions.
 
 We precompiled both packages on A, transferred the same files to the
 other machines, checked their hashes and compiled each consumer there.
-A separate local test built and installed both conda packages in an
-empty consumer project without source imports.
+We also tested the other direction. We built both conda packages on
+Ryzen and installed them in fresh consumer projects on all four hosts.
+The installed `.mojoc` files matched the extracted payloads byte for byte,
+including after a second clean build. We traced the compiler while
+building the large-offset test and, on each GPU host, the JEPA
+replica program. It opened both installed packages. Attempts to open
+the libraries' source files returned `ENOENT`.
+
+All four installations passed the CPU checks, including 18 expected
+compile failures and a sparse file crossing 4 GiB. Each GPU host ran
+all ten README examples and 98 timed JEPA comparisons across 27
+configurations with the installed libraries. Every printed final loss
+matched the corresponding run using the readers precompiled on A.
+The replica comparisons here used two contexts on one GPU.
 
 ```sh
 mkdir -p build/portable
