@@ -2,6 +2,7 @@
 
 from std.ffi import external_call
 from std.io import FileHandle, RawFileDescriptor
+from std.math import gcd
 from std.os import listdir
 from std.random import seed, shuffle
 from std.sys import argv
@@ -71,6 +72,8 @@ struct Fixture(Movable):
             layout == "images" or layout == "vision" or layout == "tokens"
         )
         var robot = layout == "robot"
+        if robot and n % 4:
+            raise Error("Robot needs a multiple of four records")
         var sparse = layout == "sparse"
         var files = n if loose else (4 if robot else 1)
         self.paths = []
@@ -106,8 +109,7 @@ struct Fixture(Movable):
                     sizes[i] = take
                     offset += count
             self.paths.append(path^)
-        # Keep synchronized robot streams together. An odd stride is a
-        # permutation too, but hides file-cache conflicts on power-of-two sets.
+        # Keep synchronized robot streams together.
         var streams = 4 if robot else 1
         var units = n // streams
         var sequence = List[Int](length=units, fill_with=lambda i: i)
@@ -115,8 +117,12 @@ struct Fixture(Movable):
             seed(718)
             shuffle(sequence)
         elif order == "stride":
+            # Keep the original stride where it visits every record.
+            var step = 40503
+            while gcd(step, units) != 1:
+                step -= 2
             for i in range(units):
-                sequence[i] = (i * 40503 + 13) % units
+                sequence[i] = (i * step + 13) % units
         for j in range(records):
             var k = j % period
             var i = sequence[k // streams] * streams + k % streams
@@ -417,9 +423,8 @@ def main() raises:
     # Keep the inode budget small even when testing a million ranges.
     var record_limit = 65536 if layout in ("loose", "images") else 1 << 20
     if (
-        n < 4
+        n < 1
         or n > record_limit
-        or n & (n - 1)
         or width <= 0
         or width > (2 << 30) // n
         or group <= 0
@@ -427,7 +432,7 @@ def main() raises:
         or reps < 1
     ):
         raise Error(
-            t"Use a power of two 4..{record_limit}, at most 2 GiB total,"
+            t"Use 1..{record_limit} records, at most 2 GiB total,"
             t" 4096 samples and 8 MiB per batch"
         )
     if (

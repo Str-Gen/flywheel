@@ -238,15 +238,19 @@ build/batches build tokens 8192 4096 64 7 shuffle warm
 build/batches build packed 1048576 128 256 7 shuffle warm
 build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
+build/batches build images 1536 36864 24 1 stride warm --overlap
 build/batches build packed 4096 131072 64 7 seq cold --overlap
 build/batches build packed 4096 4096 64 7 shuffle cold --take=64
 build/batches build tokens 16384 8192 64 7 stride cold --take=2048 --cycle=256
 ```
 
-Arguments give layout, record count (power of two), maximum record bytes,
+Arguments give layout, record count, maximum record bytes,
 records per batch, passes, order, cache state and optional queue depth.
 Use `seq` for file order, `shuffle` for a seeded permutation and `stride`
-for a fixed odd stride. All four robot streams move together.
+for an odd stride coprime to the number of records. The benchmark starts
+at 40,503 and subtracts two until the stride visits every record.
+For `robot`, specify a multiple of four records. The stride and shuffle
+apply to groups of four so the streams move together.
 To measure a short job on the same files, use `--take` to stop after
 a given number of records. Add `--cycle` to repeat the first part of the
 order within a pass. The last example reads the first 256 records of
