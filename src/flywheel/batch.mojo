@@ -1014,6 +1014,10 @@ struct _Engine(Movable):
             try:
                 index = self._open(file)
             except e:
+                # Eviction can force an earlier completion. Keep its file
+                # identity and retry decision, even on a buffered queue.
+                if self.retry or self.poisoned:
+                    raise e^
                 self.retry = self.method == .direct
                 raise Error(
                     t"sample {i}, file {file} ({self.paths[file]}): {e}"

@@ -231,6 +231,52 @@ def quarantine_batch(path: String) raises:
         assert_equal(storage.count(), 1)
 
 
+def eviction_failure(path: String) raises:
+    with open(path, "w") as f:
+        f.write("abc")
+    for automatic in [True, False]:
+        for slots, depth in [(1, 2), (2, 1), (2, 2)]:
+            var reader = BatchReader(
+                [path.copy(), path.copy()],
+                method=.uring,
+                max_open=slots,
+                depth=depth,
+            )
+            assert_equal(reader.read([Sample(0)])[0][0], Byte(97))
+            # Inject a real kernel read failure on just the cached handle.
+            # Reopening the original path still yields the right bytes.
+            guard case .some(ref entry) = reader._io.files[0] else:
+                raise Error("Missing file")
+            entry.handle = .queued(OpenFile("."))
+            reader._io.automatic = automatic
+            reader._io.probe_in = 8
+            var requests = [Sample(0, 1, 1), Sample(1, 2, 1)]
+            var reason = String()
+            if automatic:
+                reader.submit(requests)
+                assert_equal(reader.current()[0][0], Byte(97))
+                var batch = reader.finish()
+                assert_equal(batch[0][0], Byte(98))
+                assert_equal(batch[1][0], Byte(99))
+                assert_equal(reader.method(), ReadMethod.pread)
+                guard case .some(var failure) = reader.fallback_reason() else:
+                    raise Error("Missing fallback reason")
+                reason = failure^
+            else:
+                try:
+                    reader.submit(requests)
+                    _ = reader.finish()
+                except e:
+                    reason = String(e)
+                assert_equal(reader.current()[0][0], Byte(97))
+                assert_equal(reader.method(), ReadMethod.uring)
+            # The failure can surface at eviction, depth or finish. It
+            # always belongs to file zero, never the incoming file.
+            assert_true(reason.startswith("file 0: read at offset 1, length 1"))
+            assert_equal(reader._slots[1].storage.count(), 1)
+            assert_equal(reader.read([Sample(1)])[0][2], Byte(99))
+
+
 def declined_lookahead(path: String) raises:
     with open(path, "w") as f:
         f.write("abc")
@@ -261,6 +307,7 @@ def main() raises:
         sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
         quarantine_batch(String(t"{tmp.name}/batch"))
+        eviction_failure(String(t"{tmp.name}/evict"))
         declined_lookahead(String(t"{tmp.name}/declined"))
     finally:
         tmp.__exit__()
