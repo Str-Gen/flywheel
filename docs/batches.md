@@ -153,7 +153,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   can also warm nearby ranges in one compact shard of 4–256 MiB. This
   needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
   tracks distinct start pages for ranges from 256 bytes to 12 KiB in
-  the first 256 samples of each group. For sub-page records it can
+  the first 256 samples of each group. For records up to 4 KiB it can
   start with hints for just the requested ranges, stopping when few
   new pages appear. With 4 KiB direct alignment and an open shard, two
   runtime workers can split a sorted group of at least 32 such hints.
@@ -169,6 +169,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
     third of its pages (a quarter for records averaging at most 1 KiB
     per new start page). Below both thresholds, a dense region within
     a larger shard needs at least 48 of its own 128 start pages.
+    The same local threshold applies for the first 16 groups if
+    requests average at most 4 KiB per new start page and cover at
+    most a quarter of the pages.
   - With finer direct alignment, the first range must be 256 bytes to
     1 KiB. Initial per-record hints need at least four jumps of a quarter
     of the shard or more in the first 16 gaps. Larger hints wait for

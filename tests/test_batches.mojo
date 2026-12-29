@@ -509,6 +509,25 @@ def exact_hints(path: String, size: Int) raises:
     assert_equal(refused.hint_bytes, reader.stats().hint_bytes)
 
 
+def short_shuffle() raises:
+    comptime page = _Scatter.PAGE
+    var history = _Scatter(4096 * page)
+    for group in range(17):
+        # Disperse pairs of neighbouring starts across the file.
+        # Every group visits 64 new pages. Sixteen groups reach 25%.
+        var samples = List[SampleInfo]()
+        for i in range(64):
+            var pair = ((group * 32 + i // 2) * 1031) % 2048
+            var offset = (pair * 2 + i % 2) * page
+            samples.append(SampleInfo(0, offset, i * page, page))
+        var limit, pages = history._budget(samples)
+        if group < 8:
+            assert_equal(limit, 0)
+        else:
+            assert_true(limit > 0)
+            assert_equal(pages, 48 if group < 16 else 2)
+
+
 def localized_shuffle(path: String, size: Int) raises:
     comptime page = _Scatter.PAGE
     var reader = BatchReader([path.copy()], method=.uring)
@@ -853,6 +872,7 @@ def main() raises:
         with open(paths[1], "r") as f:
             assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
+        short_shuffle()
         fallback(paths)
         cold_ranges(paths)
         reuse_history()

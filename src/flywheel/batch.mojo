@@ -413,6 +413,16 @@ struct _Scatter(Movable):
             if short and self.seen * 4 >= pages * 3:
                 return limit, 2
             return 0, 0
+        # Exact hints can cover a short shuffle cheaply. For the first
+        # sixteen groups require local density before widening them,
+        # unless coverage already exceeds a quarter of the pages or the
+        # average request spans more than one page.
+        if (
+            self.groups <= 16
+            and self.seen * 4 <= pages
+            and self.demand <= self.seen * Self.PAGE
+        ):
+            return limit, 48
         if self.seen * 3 >= pages or (short and self.seen * 4 >= pages):
             return limit, 2
         if self.demand * 8 <= self.size:
@@ -1184,7 +1194,7 @@ struct _Engine(Movable):
             self.scatter = _Scatter(
                 size, subpage=self.alignment < _Scatter.PAGE
             )
-            self.advise = self.advise or n < _Scatter.PAGE
+            self.advise = self.advise or n <= _Scatter.PAGE
 
     def _fallback(mut self, reason: Error) raises:
         self._switch(.pread)
