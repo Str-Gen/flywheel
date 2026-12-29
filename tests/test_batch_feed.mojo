@@ -253,9 +253,9 @@ def following_files(
         paths.copy(), max_samples=2, max_bytes=32768, depth=4, max_open=4
     )
     reader._io._fallback(Error("ring denied"))
-    reader._io.probe_in = 8
+    reader._io.policy.probe_in = 8
     # A previous feed warmed the reader's last cache probe.
-    reader._io.advise = False
+    reader._io.policy.advise = False
     var a = [Sample(1), Sample(2)]
     var b = [Sample(3), Sample(4)]
     var feed = BatchFeed(ctx, reader, slots=1, share=share)
@@ -303,7 +303,7 @@ def reuse_busy_slot(
         paths.copy(), max_open=4, depth=4, max_bytes=(2 << 20) + 17
     )
     reader._io._fallback(Error("ring denied"))
-    reader._io.probe_in = 8
+    reader._io.policy.probe_in = 8
     var feed = BatchFeed(ctx, reader, slots=1, share=share)
     var result = List[Byte](length=2 * (size(1) + size(2)), fill=0)
     var pos = 0

@@ -1,25 +1,23 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
 from std.ffi import external_call
-from std.math import ceildiv
 from std.memory import ArcPointer
 from std.runtime import parallelism_level
 from std.sys.info import CompilationTarget
 from std.time import perf_counter_ns
 
-from ._batch_policy import _CachedReads, _DirectReuse, _Scatter
+from ._batch_history import _Scatter
+from ._batch_policy import _Policy, _Shard
 from ._posix import (
     MAX_READ_BYTES,
-    RESIDENCY_PAGES,
     CachedFile,
     Region,
-    cache_visible,
     file_size,
     hint_pages,
     pread_all,
     resident,
 )
-from ._reads import OpenFile, Reads, direct_alignment
+from ._reads import OpenFile, Reads
 from .method import ReadMethod
 from .sample import Batch, BatchStats, Sample, SampleInfo
 from .source import _WindowOrigin
@@ -122,19 +120,9 @@ struct _Engine(Movable):
     var map_limit: Int
     var stats: BatchStats
     var poisoned: Bool
-    var automatic: Bool
-    var probe_in: Int
-    var next_file: Int
-    var next_offset: Int
-    var confirm_hot: Bool
-    var advise: Bool
-    var alignment: Int
-    var fallback: Optional[String]
     var retry: Bool
     var order: List[Int]
-    var cached: _CachedReads
-    var scatter: Optional[_Scatter]
-    var reuse: Optional[_DirectReuse]
+    var policy: _Policy
 
     def __init__(
         out self,
@@ -187,21 +175,18 @@ struct _Engine(Movable):
         # Match the cacheable scan horizon of FileWindows. This mapping
         # covers file pages, not an additional anonymous staging area.
         self.map_limit = max(capacity, min(32 * capacity, 256 << 20))
-        self.stats = BatchStats(0, 0, 0, 0, 0, 0, 0, 0)
+        self.stats = BatchStats()
         self.poisoned = False
-        self.automatic = method == .auto and CompilationTarget.is_linux()
-        self.probe_in = 0
-        self.next_file = -1
-        self.next_offset = 0
-        self.confirm_hot = False
-        self.advise = False
-        self.alignment = 0
-        self.fallback = None
-        self.order = []
-        self.cached = _CachedReads()
-        self.scatter = None
-        self.reuse = _DirectReuse() if self.automatic else None
         self.retry = False
+        self.order = []
+        self.policy = _Policy(
+            method,
+            files=len(self.paths),
+            capacity=capacity,
+            max_open=self.max_open,
+            depth=depth,
+            map_limit=self.map_limit,
+        )
         match method:
             case .auto:
                 self.method = .pread
@@ -288,7 +273,7 @@ struct _Engine(Movable):
         if self.method == method:
             return
         self.mapping = None
-        self.scatter = None
+        self.policy.scatter = None
         if not self.queue and (method == .pread or method == .mmap):
             self.method = method
             return
@@ -303,513 +288,75 @@ struct _Engine(Movable):
             self.queue = Reads(direct=method == .direct, depth=self.depth)
         self.method = method
 
-    def _cold(
-        mut self,
-        requests: ImmSpan[Sample, _],
-        n: Int,
-        *,
-        allow_scatter: Bool = False,
-    ) raises -> ReadMethod:
-        var first = requests[0]
-        if not first.count:
-            if n <= 4096:
-                # Avoid one shared file allocation per small file.
-                self.advise = True
-                return .pread
-            return .direct
-        if len(requests) < 2:
-            return .direct if n > 4096 else .uring
-        var second = requests[1]
-        var same = second.file == first.file
-        var adjacent = same and second.offset == first.offset + n
-        if adjacent:
-            # Estimate the first merged read, up to one direct piece.
-            # Short sequential runs benefit from buffered readahead.
-            var merged = n
-            for r in requests[1:]:
-                if merged >= 512 << 10:
-                    break
-                if (
-                    r.file != first.file
-                    or r.offset < first.offset
-                    or r.offset - first.offset != merged
-                ):
-                    break
-                guard case .some(count) = r.count else:
-                    break
-                if count < 0 or count > self.capacity - merged:
-                    break
-                merged += count
-            if merged < 512 << 10:
-                return .pread
-        # Sample the first cold shard once. The dependency still enforces
-        # each file's actual constraints on every direct read.
-        if not self.alignment:
-            self.alignment = direct_alignment(self.paths[first.file])
-            self.stats.opens += 1
-        if (
-            n >= 4096
-            and same
-            and second.count.or_else(0) == n
-            and second.offset >= 0
-            and abs(second.offset - first.offset) > 2 * n
-        ):
-            if (
-                self.alignment >= _Scatter.PAGE
-                and not (first.offset | second.offset) % self.alignment
-            ):
-                if n == _Scatter.PAGE:
-                    return .uring
-                if (
-                    allow_scatter
-                    and self.alignment == _Scatter.PAGE
-                    and n == 2 * _Scatter.PAGE
-                    and self.depth >= 32
-                ):
-                    self.advise = True
-                    return .uring
-            # Sparse fixed records can waste many pages of readahead.
-            return .direct
-        if same and not adjacent and n <= 12288:
-            # Hints can overlap dispersed reads, but their cost dominates
-            # for many sub-KiB records sharing the same pages.
-            self.advise = (self.alignment < 4096 and n > 1024) or (
-                n > 4096 and len(requests) < self.depth
-            )
-            return .uring
-        if self.alignment >= 4096:
-            # Short metadata ranges can misalign every following output
-            # even when the first two files contain aligned frames.
-            var combined = 0
-            for r in requests[: min(8, len(requests))]:
-                combined |= r.offset | r.count.or_else(0)
-            if combined % self.alignment:
-                # Page-sized padding and bounce copies can cost more than
-                # the page cache. Merged runs need only a single pread.
-                return .pread if adjacent else .uring
-            if adjacent:
-                # Prefer buffered readahead to a single direct request
-                # when the filesystem works in page-sized blocks.
-                return .uring
-        return .direct if adjacent or n > 4096 else .uring
-
-    def _prefix(
-        self, requests: ImmSpan[Sample, _], size: Int
-    ) -> Tuple[Int, Int, Int]:
-        # Count independent reads in a bounded prefix. Two distant
-        # records can be followed by one long contiguous run.
-        var end = -1
-        var jobs = 0
-        var low = size
-        var high = 0
-        for r in requests[: min(64, len(requests))]:
-            var n = r.count.or_else(size)
-            if r.file != 0 or r.offset < 0 or not 0 < n <= size - r.offset:
-                return 0, 0, 0
-            if r.offset != end:
-                jobs += 1
-            end = r.offset + n
-            low = min(low, r.offset)
-            high = max(high, end)
-        return min(jobs, self.depth), low, high
-
-    def _shuffle_hints(
-        self, requests: ImmSpan[Sample, _], n: Int, size: Int
-    ) -> Bool:
-        # A cold shard can fit in one slot yet take many small groups.
-        # Avoid opening a queue just for those groups. Also check for a
-        # misleading adjacent pair at the start of a larger shuffle.
-        var short = (
-            8 <= len(requests) <= min(32, self.depth)
-            and n >= 16384
-            and size <= min(self.capacity, 8 << 20)
-            # Aligned records already get a bounded buffered trial
-            # before direct I/O. Preserve its early switch.
-            and (requests[0].offset | n) % _DirectReuse.BLOCK != 0
-        )
-        if not short and requests[1].offset != requests[0].offset + n:
-            return False
-        var jobs, low, high = self._prefix(requests, size)
-        var count = min(64, len(requests))
-        if jobs < 3 or 2 * jobs < count:
-            return False
-        # Leave local swaps and short strides to kernel readahead.
-        # A compact shard has n <= 128 KiB.
-        return (n >= _Scatter.PAGE and high - low > 2 * count * n) or (
-            _Scatter.dispersed(requests, size)
-        )
-
-    def _cached_pages(self, fd: Int32, offset: Int, end: Int) -> Optional[Bool]:
+    def _shard(self, entry: _Entry) -> _Shard:
+        """Describe an open file to the policy."""
         # Auto maps only a single shard that fits in one window.
         if case .some(ref mapped) = self.mapping:
             if len(self.paths) == 1 and mapped.start == 0:
-                return resident(mapped.region[], offset, end)
-        return resident(fd, offset, end)
+                return _Shard(
+                    entry.handle.fd(), entry.size, mapped.region.copy()
+                )
+        return _Shard(entry.handle.fd(), entry.size)
 
-    def _hot_subset(
-        self, fd: Int32, size: Int, requests: ImmSpan[Sample, _]
-    ) -> Bool:
-        # A sampler can repeatedly visit the same subset without ever
-        # reading the pages between records. Probe up to eight intervals.
-        var count = min(64, len(requests))
-        if count < 8:
-            return False
-        for i in range(8):
-            var r = requests[i * (count - 1) // 7]
-            var n = r.count.or_else(0)
-            if r.file != 0 or r.offset < 0 or not 0 < n <= size - r.offset:
-                return False
-            var pages = self._cached_pages(fd, r.offset, r.offset + n)
-            if not pages.or_else(False):
-                return False
-        return True
-
-    def _hot_shard(
-        mut self,
-        requests: ImmSpan[Sample, _],
-        fd: Int32,
-        size: Int,
-        n: Int,
-        overlap: Bool,
-        *,
-        subset: Bool,
-    ) -> ReadMethod:
-        var runs, low, high = self._prefix(requests, size)
-        var compare = overlap and n > 16384
-        if (
-            compare
-            and runs > 32
-            and n <= 65536
-            and size > self.capacity
-            and self.cached.budget() >= 8
-        ):
-            # Enough independent work for lookahead from the first
-            # batch. Avoid building a mapping only to discard it.
-            return .uring
-        # A cached header or final page can satisfy the first probe even
-        # when every distant range still needs a disk read.
-        var page = Int(external_call["getpagesize", Int32]())
-        if not runs or page <= 0:
-            return .pread
-        var start = requests[0].offset
-        start -= start % page
-        var end = start + (page if subset else RESIDENCY_PAGES * page)
-        var middle = requests[min(len(requests), 64) // 2].offset
-        var until = 0
-        var last = high - 1
-        if case .some(ref history) = self.scatter:
-            # A few hinted areas can satisfy every single-page probe
-            # while leaving expensive faults between them. Sample the
-            # neighbourhoods inside the requested range as well.
-            if (
-                not subset
-                and 0 < history.hinted < size - _Scatter.BLOCK
-                and not self._hot_subset(fd, size, requests)
-            ):
-                until = high
-                last = max(low, high - RESIDENCY_PAGES * page)
-        if (
-            (self.method != .mmap and not cache_visible(fd, size, page))
-            or (
-                low < start
-                and not self._cached_pages(fd, low, until).or_else(False)
-            )
-            or (
-                high > end
-                and not self._cached_pages(fd, last, until).or_else(False)
-            )
-            or (
-                not start <= middle < end
-                and not self._cached_pages(fd, middle, until).or_else(False)
-            )
-        ):
-            return .uring if runs > 1 else .pread
-        if compare and runs >= 8 and self.stats.mapped_bytes >= size:
-            # For small groups and large records, initial faults
-            # can dominate a short synchronous trial.
-            return self.cached.choose(.mmap)
-        if self.method != .mmap:
-            # Recheck the next group. A short header often precedes a
-            # change in locality.
-            self.probe_in = 0
-        elif not compare:
-            self.probe_in = 127
-        return .mmap
-
-    def _revisit(mut self, requests: ImmSpan[Sample, _]) raises -> Bool:
-        guard case .some(ref history) = self.reuse else:
-            return False
-        if not history.repeated(requests):
-            return False
-        if self.method != .direct:
-            # Check even a short cycle for cache hits or eviction.
-            self.probe_in = 0
-            return False
-        # Check a page we actually read through the cache. Eviction or
-        # pressure can make a whole buffered pass unprofitable.
-        var first = history.first
-        history.start_buffering()
-        var kept = False
+    def _kept(mut self, sample: Sample) -> Bool:
+        """Check whether a page we once read is still in the cache."""
         try:
-            var index = self._open(first.file)
+            var index = self._open(sample.file)
             if case .some(ref entry) = self.files[index]:
-                kept = resident(entry.handle.fd(), first.offset).or_else(False)
+                return resident(entry.handle.fd(), sample.offset).or_else(False)
         except:
             pass
-        if not kept:
-            self.reuse = None
-            return False
-        self.cached.measuring = False
-        self.advise = True
-        self.probe_in = 31
-        self._switch(.pread)
-        return True
-
-    def _direct_method(
-        mut self,
-        requests: ImmSpan[Sample, _],
-        index: Int,
-        n: Int,
-        *,
-        scattered_shard: Bool,
-    ) -> ReadMethod:
-        """Decide whether a cold direct candidate should use the cache."""
-        guard case .some(ref history) = self.reuse else:
-            return .direct
-        guard case .some(ref entry) = self.files[index] else:
-            return .direct
-        var first = requests[0]
-        if history.buffered:
-            if Bool(history.first.count) == Bool(first.count):
-                if not history.seen(first):
-                    self.advise = True
-                    return .pread
-                # The neighbourhood can be cold between sparse ranges.
-                if first.count and resident(
-                    entry.handle.fd(), first.offset
-                ).or_else(False):
-                    return .pread
-            # The layout changed or a buffered page was lost.
-            self.reuse = None
-            return .direct
-        # Buffering the first group of large loose files can cost
-        # several direct batches before we see any reuse.
-        if (
-            self.depth >= 4
-            and len(requests) >= 4
-            and 4096 <= n <= 131072
-            and (scattered_shard or (not first.count and self.max_open >= 4))
-        ):
-            var count = len(self.paths)
-            if first.count:
-                count = ceildiv(entry.size, _DirectReuse.BLOCK)
-            if history.track(first, count):
-                # Keep the first group in cache so a revisit can check
-                # for eviction. A short shuffle within one shard can loop
-                # before direct I/O pays for opening a second handle.
-                self.probe_in = 0
-                # With a partial page, buffering can read more bytes
-                # than a sector-aligned direct request.
-                if (
-                    scattered_shard
-                    and not (first.offset | n) % _DirectReuse.BLOCK
-                ):
-                    # Estimate from the first range. Limit the cost of
-                    # synchronous hints by both bytes and request count.
-                    var slot = min(self.capacity, 8 << 20)
-                    var budget = slot // 2
-                    if self.alignment >= _DirectReuse.BLOCK:
-                        budget = 2 * slot
-                    var samples = min(256, budget // n)
-                    var groups = min(8, samples // len(requests))
-                    self.probe_in = max(0, groups - 1)
-                self.advise = True
-                return .pread
-        return .direct
+        return False
 
     def _choose(mut self, requests: ImmSpan[Sample, _], overlap: Bool) raises:
+        """Show the policy the first file and carry out its choice."""
         if not len(requests):
             return
-        # A sampler may hand us a sequential scan one record at a time.
-        # Let buffered readahead combine the short reads across calls.
-        if (
-            len(requests) == 1
-            and self.next_file == requests[0].file
-            and self.next_offset == requests[0].offset
-            and 0 < requests[0].count.or_else(0) < 256 << 10
-        ):
-            self.cached.measuring = False
-            self.advise = False
-            self.probe_in = 0
+        if self.policy.continues(requests):
             self._switch(.pread)
             return
-        if self.method == .direct or self.advise:
-            if self._revisit(requests):
+        if case .some(page) = self.policy.revisited(requests, self.method):
+            var kept = self._kept(page)
+            if self.policy.buffer(kept):
+                self._switch(.pread)
                 return
-        if self.probe_in:
-            self.probe_in -= 1
+        if not self.policy.due():
             return
-        self.cached.measuring = False
-        var first = requests[0]
-        if first.file < 0 or first.file >= len(self.paths):
+        var file = requests[0].file
+        if file < 0 or file >= len(self.paths):
             return
         var index: Int
         try:
-            index = self._open(first.file)
+            index = self._open(file)
         except:
             # Report input errors with sample identity in _issue.
             return
         guard case .some(ref entry) = self.files[index] else:
             return
-        var n = first.count.or_else(entry.size)
-        if (
-            first.offset < 0
-            or first.offset >= entry.size
-            or n <= 0
-            or n > entry.size - first.offset
-            or n > self.capacity
-        ):
-            return
-        self.probe_in = 31
-        if len(requests) < 4 and n < (65536 if len(requests) == 1 else 32768):
-            return
-        var separate = len(requests) >= 8
-        if separate:
-            if first.count:
-                var second = requests[1]
-                separate = second.file != first.file or (
-                    second.offset != first.offset + n
-                )
-            else:
-                separate = len(self.paths) > self.max_open
-        var compact = (
-            len(requests) >= 4
-            and first.count
-            and len(self.paths) == 1
-            and n <= 131072
-            and entry.size <= self.map_limit
+        var decision = self.policy.choose(
+            requests,
+            self._shard(entry),
+            self.method,
+            self.paths[file],
+            self.stats,
+            overlap=overlap,
         )
-        # A previous buffered range may have pulled just this page in.
-        # Check its neighbourhood before treating the shard as cached.
-        var check_more = self.method != .pread or self.advise or compact
-        var end = entry.size if check_more and first.count else 0
-        guard case .some(hot) = self._cached_pages(
-            entry.handle.fd(), first.offset, end
-        ) else:
-            return
-        var size = entry.size
-        var shuffle = (
-            not hot and compact and self._shuffle_hints(requests, n, size)
-        )
-        var subset = (
-            not hot
-            and self.automatic
-            and compact
-            and (separate or shuffle)
-            and self._hot_subset(entry.handle.fd(), size, requests)
-        )
-        var cached = hot or subset
-        if self.fallback:
-            self.advise = not cached
-            if cached and compact and self.automatic:
-                # The ring is unavailable. Reuse the normal file and
-                # range checks without starting another queue trial.
-                var method = self._hot_shard(
-                    requests,
-                    entry.handle.fd(),
-                    size,
-                    n,
-                    overlap=False,
-                    subset=subset,
-                )
-                if method == .mmap:
-                    self._switch(.mmap)
-                    return
-                # A warm header can hide scattered cold pages.
-                self.advise = method == .uring
-            self._switch(.pread)
-            return
-        self.advise = False
-        var choice = ReadMethod.mmap if compact else ReadMethod.pread
-        var scatter = (
-            not hot
-            and compact
-            and separate
-            and self.depth >= 16
-            and len(requests) >= 32
-            and 256 <= n <= 3 * _Scatter.PAGE
-            and self.capacity >= _Scatter.BLOCK
-            and 4 << 20 <= size <= 256 << 20
-            and external_call["getpagesize", Int32]() == _Scatter.PAGE
-        )
-        if not cached and shuffle:
-            # Reuse the direct-read history to check even a short
-            # loop for cached requests before the next periodic probe.
-            if len(requests) >= 8:
-                if case .some(ref history) = self.reuse:
-                    _ = history.track(first, ceildiv(size, _DirectReuse.BLOCK))
-            self.advise = True
-            choice = .pread
-        elif not cached:
-            choice = self._cold(requests, n, allow_scatter=scatter)
-            if choice == .direct:
-                choice = self._direct_method(
-                    requests, index, n, scattered_shard=compact and separate
-                )
-            self.confirm_hot = choice == .uring and not compact
-        elif self.confirm_hot and not compact and self.method == .uring:
-            # One hot range near the end of a cold pass can otherwise
-            # switch the next pass to synchronous reads. A buffered ring
-            # benefits from the cache too. Wait for a second observation.
-            self.confirm_hot = False
-            return
-        elif compact:
-            choice = self._hot_shard(
-                requests, entry.handle.fd(), size, n, overlap, subset=subset
-            )
-        elif (
-            separate
-            and self.depth >= 4
-            and n >= (1024 if first.count else 16384)
-        ):
-            choice = self.cached.choose(choice)
-        self._switch(choice)
-        if (
-            scatter
-            and choice == .uring
-            and not self.scatter
-            and (
-                self.alignment == _Scatter.PAGE
-                or (
-                    0 < self.alignment < _Scatter.PAGE
-                    and n <= 1024
-                    and _Scatter.dispersed(requests, size)
-                )
-            )
-        ):
-            self.scatter = _Scatter(
-                size, subpage=self.alignment < _Scatter.PAGE
-            )
-            self.advise = self.advise or n <= _Scatter.PAGE
+        if case .some(var choice) = decision^:
+            self._switch(choice.method)
+            if choice.scatter:
+                self.policy.scatter = choice.scatter.take()
 
     def _fallback(mut self, reason: Error) raises:
-        # A failed queue rules out queued methods for this reader. Keep
-        # mapping eligible until a mapping itself fails.
-        self.automatic = self.automatic and self.method != .mmap
+        self.policy.fall_back(reason, mapped=self.method == .mmap)
         self._switch(.pread)
-        self.probe_in = 0
-        self.reuse = None
-        self.advise = not self.cached.measuring
-        self.cached.measuring = False
-        self.fallback = String(reason)
         self.retry = False
 
     def finish(mut self, mut slot: _Slot) raises:
-        var t = perf_counter_ns() if self.cached.measuring else 0
+        var t = perf_counter_ns() if self.policy.cached.measuring else 0
         try:
             self.drain()
         except e:
-            if not self.automatic or self.poisoned or not self.retry:
+            if not self.policy.automatic or self.poisoned or not self.retry:
                 raise e^
             self._fallback(e)
             # An individual completion may have written a partial range.
@@ -820,41 +367,7 @@ struct _Engine(Movable):
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, again)
-        self.next_file = -1
-        if self.automatic and len(slot.samples) == 1 and slot.used:
-            ref sample = slot.samples[0]
-            self.next_file = sample.file
-            self.next_offset = sample.offset + sample.count
-        if self.cached.measuring:
-            # Exclude arbitrary delays between manual submit and finish.
-            var ns = self.cached.submit_ns + perf_counter_ns() - t
-            if self.cached.observe(slot.used, ns):
-                self.probe_in = 0
-
-    def _needs_hints(self, requests: ImmSpan[Sample, _]) -> Bool:
-        if not self.advise or self.depth < 2 or len(requests) < 2:
-            return False
-        if not self.fallback:
-            return True
-        # Without a ring, let the kernel grow its own readahead window
-        # for a scan. Check up to two returns to the first file. A single
-        # close pair can occur by chance in a shuffle.
-        var first = requests[0]
-        guard case .some(n) = first.count else:
-            return True
-        if not 0 < n <= self.capacity or first.offset < 0:
-            return False
-        var previous = first.offset
-        var nearby = False
-        for r in requests[1 : min(self.depth, len(requests))]:
-            if r.file == first.file:
-                if r.offset < previous or r.offset - previous > 2 * n:
-                    return True
-                if nearby:
-                    return False
-                nearby = True
-                previous = r.offset
-        return not nearby
+        self.policy.finished(slot.samples, slot.used, t)
 
     def _group(
         mut self, mut slot: _Slot, requests: ImmSpan[Sample, _], hints: Bool
@@ -908,8 +421,8 @@ struct _Engine(Movable):
             return limit
         if (
             grouped
-            and self.scatter
-            and self.alignment == _Scatter.PAGE
+            and self.policy.scatter
+            and self.policy.alignment == _Scatter.PAGE
             and limit - start >= 32
             and parallelism_level() >= 2
         ):
@@ -962,14 +475,6 @@ struct _Engine(Movable):
         _ = self._advise(requests, 0, 0, False, skip=skip)
         return True
 
-    def _may_hint_next(self) -> Bool:
-        # A repeat in the group in progress can itself trigger a cache
-        # probe. Leave that observation unbiased too.
-        if case .some(ref history) = self.reuse:
-            if len(history.bits):
-                return False
-        return self.probe_in > 0
-
     def hint_files(
         mut self,
         requests: ImmSpan[Sample, _],
@@ -986,8 +491,8 @@ struct _Engine(Movable):
         comptime if CompilationTarget.is_linux():
             if (
                 self.method == .pread
-                and (not after or self._may_hint_next())
-                and self._needs_hints(requests)
+                and (not after or self.policy.may_hint_next())
+                and self.policy.needs_hints(requests)
             ):
                 return self._hint_whole(requests, after, skip=skip)
         return False
@@ -1002,7 +507,7 @@ struct _Engine(Movable):
         var n = len(requests)
         if hinted < n and not self.hint_files(requests, skip=hinted):
             return False, 0, 0
-        if not 2 <= len(following) <= n or not self._may_hint_next():
+        if not 2 <= len(following) <= n or not self.policy.may_hint_next():
             return True, 0, 0
         # A mixed group will use its own hint order. Don't advise a
         # leading run of whole files twice.
@@ -1032,7 +537,7 @@ struct _Engine(Movable):
             # Only on permanent fallback. An interleaved feed can observe
             # a hit from its own earlier hints while the other feed is
             # still cold. The caller knows which group it will need next.
-            if self.fallback and self.method == .pread:
+            if self.policy.fallback and self.method == .pread:
                 _ = self._hint_whole(requests, 0)
 
     def _open_sample(mut self, sample: Int, file: Int) raises -> Int:
@@ -1105,7 +610,7 @@ struct _Engine(Movable):
         *,
         hinted: Bool = False,
     ) raises:
-        var hints = not hinted and self._needs_hints(requests)
+        var hints = not hinted and self.policy.needs_hints(requests)
         var grouped = self._group(slot, requests, hints)
         var at = 0
         # A run of requests on the same shard shares an open file.
@@ -1174,7 +679,7 @@ struct _Engine(Movable):
                             entry,
                             offset,
                             self.map_limit,
-                            sparse=self.automatic and at < len(requests),
+                            sparse=self.policy.automatic and at < len(requests),
                         )
                     except e:
                         self.retry = True
@@ -1207,27 +712,13 @@ struct _Engine(Movable):
             queue.submit()
 
     def _warm_shard(mut self, samples: ImmSpan[SampleInfo, _], remaining: Int):
-        """Check for a dense shuffle while the queue reads this group."""
-        guard case .some(ref history) = self.scatter else:
+        if not self.policy.scatter:
             return
-        guard case .some(ref f) = self.files[0] else:
-            return
-        var groups = history.groups
-        if history.hint(
-            f.handle.fd(), f.size, samples, self.capacity, self.stats, remaining
-        ):
-            # Even one unhinted full area can leave many random faults
-            # after a switch to mapping. A short tail may never qualify.
-            var left = history.size - history.hinted
-            self.probe_in = 2 if left < _Scatter.BLOCK else 31
-        if history.groups == groups:
-            # The first repeat can mean a small working set. Check once
-            # when we stop issuing exact hints, before widening any.
-            if self.advise and 0 < groups <= _Scatter.EARLY_GROUPS:
-                self.probe_in = 0
-            self.advise = False
-        elif history.subpage and history.hinted:
-            self.advise = False
+        # A scatter history exists only for a reader of a single shard.
+        if case .some(ref f) = self.files[0]:
+            self.policy.warm(
+                f.handle.fd(), f.size, samples, self.stats, remaining
+            )
 
     def plan(
         mut self,
@@ -1243,7 +734,7 @@ struct _Engine(Movable):
                 t"{len(requests)} requests exceed max_samples={self.limit}"
             )
         self.retry = False
-        if self.automatic or self.fallback:
+        if self.policy.active():
             try:
                 self._choose(requests, overlap)
             except e:
@@ -1261,25 +752,23 @@ struct _Engine(Movable):
         slot.samples.clear()
         slot.used = 0
         slot.start = 0
-        var t = perf_counter_ns() if self.cached.measuring else 0
+        var t = perf_counter_ns() if self.policy.cached.measuring else 0
         try:
             self._issue(slot, requests, hinted=hinted)
         except e:
             if self.poisoned:
                 raise e^
             self.drain()
-            if not self.automatic or not self.retry:
+            if not self.policy.automatic or not self.retry:
                 raise e^
             self._fallback(e)
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, requests)
         self._warm_shard(slot.samples, remaining)
-        if self.method == .direct or self.advise:
-            if case .some(ref history) = self.reuse:
-                history.mark(slot.samples)
-        if self.cached.measuring:
-            self.cached.submit_ns = perf_counter_ns() - t
+        self.policy.issued(slot.samples, self.method)
+        if self.policy.cached.measuring:
+            self.policy.cached.submit_ns = perf_counter_ns() - t
 
 
 struct BatchReader(Movable):
@@ -1354,7 +843,7 @@ struct BatchReader(Movable):
         Returns:
             A copy of the failure message, or `None` without a failure.
         """
-        return self._io.fallback.copy()
+        return self._io.policy.fallback.copy()
 
     def stats(self) -> BatchStats:
         """Takes a snapshot without resetting the counters.
@@ -1398,7 +887,7 @@ struct BatchReader(Movable):
         var advised = False
         var early = 0
         var ahead = 0
-        if self._io.advise and (hinted or len(following)):
+        if self._io.policy.advise and (hinted or len(following)):
             advised, early, ahead = self._io.hint_prefix(
                 requests, following, hinted
             )
@@ -1560,11 +1049,11 @@ struct BatchReader(Movable):
                     following=requests[end:limit] if i else requests[:0],
                     hinted=hinted,
                 )
-            if self._io.cached.measuring:
+            if self._io.policy.cached.measuring:
                 # The previous callback is on the path to this result. A
                 # worker competing for the same cores can make the callback
                 # slower even when little time remains in finish().
-                self._io.cached.submit_ns += consumer_ns
+                self._io.policy.cached.submit_ns += consumer_ns
             _ = self.finish()
             if self._io.queue and end < limit:
                 try:
@@ -1578,7 +1067,9 @@ struct BatchReader(Movable):
                     # Preserve the same completed prefix as synchronous I/O.
                     body(self.current())
                     raise e^
-            var started = perf_counter_ns() if self._io.cached.measuring else 0
+            var started = (
+                perf_counter_ns() if self._io.policy.cached.measuring else 0
+            )
             try:
                 body(self.current())
             except e:

@@ -6,6 +6,7 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
 from flywheel import BatchReader, FileWindows, ReadMethod, Sample
+from flywheel._batch_policy import _Shard
 from flywheel._posix import Region, cache_visible, hint_pages, resident
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
@@ -80,12 +81,12 @@ def small_shuffle(path: String) raises:
     comptime size = 64 * width
     var reader = BatchReader([path.copy()])
     var runs = [Sample(0, i * width, width) for i in range(8)]
-    assert_true(not reader._io._shuffle_hints(runs, width, size))
+    assert_true(not reader._io.policy._shuffle_hints(runs, width, size))
     for i in range(1, 8, 2):
         runs[i].offset -= width
         runs[i - 1].offset += width
     # Local swaps fit in the original sequential extent.
-    assert_true(not reader._io._shuffle_hints(runs, width, size))
+    assert_true(not reader._io.policy._shuffle_hints(runs, width, size))
     for second in [1, 37]:
         # A first adjacent pair can hide a shuffle. Leave the first
         # page unwritten so mincore can observe a real cold group.
@@ -99,10 +100,10 @@ def small_shuffle(path: String) raises:
         var fresh = BatchReader([path.copy()])
         var first = width
         if second != 1:
-            assert_true(not fresh._io._shuffle_hints(group, first, size))
+            assert_true(not fresh._io.policy._shuffle_hints(group, first, size))
             first -= 17
             group[0].count = first
-        assert_true(fresh._io._shuffle_hints(group, first, size))
+        assert_true(fresh._io.policy._shuffle_hints(group, first, size))
         var file = OpenFile(path)
         var cold = not resident(file.fd(), 0).or_else(True)
         var batch = fresh.read(group)
@@ -110,11 +111,11 @@ def small_shuffle(path: String) raises:
         assert_equal(batch[7][width - 1], Byte(122))
         if cold:
             assert_equal(fresh.method(), ReadMethod.pread)
-            assert_true(fresh._io.advise)
-            assert_true(not fresh._io._revisit(group))
-            assert_equal(fresh._io.probe_in, 0)
+            assert_true(fresh._io.policy.advise)
+            assert_true(not fresh._io.policy.revisited(group, fresh.method()))
+            assert_equal(fresh._io.policy.probe_in, 0)
         group[3].offset = Int.max
-        assert_true(not fresh._io._shuffle_hints(group, first, size))
+        assert_true(not fresh._io.policy._shuffle_hints(group, first, size))
         with assert_raises(contains="sample 3"):
             _ = fresh.read(group)
 
@@ -139,17 +140,18 @@ def sparse_subset(path: String, *, blocked: Bool) raises:
     var page = Int(external_call["getpagesize", Int32]())
     var visible = cache_visible(fd, size, page)
     var cold = not resident(fd, gap).or_else(True)
-    var cached = reader._io._hot_subset(fd, size, group)
+    var shard = _Shard(fd, size)
+    var cached = reader._io.policy._hot_subset(shard, group)
     var result = reader.read(group)
     for i in range(16):
         assert_equal(result[i][0], Byte(61))
     if visible and cached:
         assert_equal(reader.method(), ReadMethod.mmap)
     group[6] = Sample(0, Int.max, 4096)
-    assert_true(not reader._io._hot_subset(fd, size, group))
+    assert_true(not reader._io.policy._hot_subset(shard, group))
     group[6] = Sample(0, gap, 4096)
     if cold:
-        assert_true(not reader._io._hot_subset(fd, size, group))
+        assert_true(not reader._io.policy._hot_subset(shard, group))
     assert_equal(reader.read(group)[6][0], Byte(0))
     if cold:
         assert_true(reader.method() != ReadMethod.mmap)
@@ -206,8 +208,8 @@ def quarantine_batch(path: String) raises:
         assert_equal(reader.read([Sample(0)])[0][1], Byte(98))
         # Model auto after selecting the queue. A lost wait must never
         # trigger a replay into a destination the kernel can still write.
-        reader._io.automatic = True
-        reader._io.probe_in = 1
+        reader._io.policy.automatic = True
+        reader._io.policy.probe_in = 1
         reader.submit([Sample(0, 2, 1), Sample(0, 0, 1)])
         var storage = reader._slots[1].storage.copy()
         guard case .some(ref queue) = reader._io.queue else:
@@ -248,8 +250,8 @@ def eviction_failure(path: String) raises:
             guard case .some(ref entry) = reader._io.files[0] else:
                 raise Error("Missing file")
             entry.handle = .queued(OpenFile("."))
-            reader._io.automatic = automatic
-            reader._io.probe_in = 8
+            reader._io.policy.automatic = automatic
+            reader._io.policy.probe_in = 8
             var requests = [Sample(0, 1, 1), Sample(1, 2, 1)]
             var reason = String()
             if automatic:

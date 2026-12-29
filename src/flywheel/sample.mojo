@@ -91,7 +91,6 @@ struct Batch[origin: ImmOrigin](Copyable, Sized):
         return self.bytes[part.start : part.start + part.count]
 
 
-@fieldwise_init
 struct BatchStats(ImplicitlyCopyable, Writable):
     """Cumulative reader counters, including failed and discarded work.
 
@@ -115,6 +114,17 @@ struct BatchStats(ImplicitlyCopyable, Writable):
     """Bytes delivered directly from a file mapping to a CPU batch."""
     var hint_bytes: Int
     """Total length of accepted hints, including repeated ranges."""
+
+    def __init__(out self):
+        """Starts every counter at zero."""
+        self.opens = 0
+        self.reads = 0
+        self.bytes = 0
+        self.peak_pending = 0
+        self.hints = 0
+        self.mapped_bytes = 0
+        self.borrowed_bytes = 0
+        self.hint_bytes = 0
 
     def _record_hint(mut self, count: Int, *, calls: Int = 1):
         self.hints += calls

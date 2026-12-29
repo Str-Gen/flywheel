@@ -8,7 +8,8 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
 from flywheel import Batch, BatchReader, ReadMethod, Sample, SampleInfo
-from flywheel._batch_policy import _CachedReads, _DirectReuse, _Scatter
+from flywheel._batch_history import _CachedReads, _DirectReuse, _Scatter
+from flywheel._batch_policy import _Shard
 
 
 def size(file: Int) -> Int:
@@ -23,6 +24,14 @@ def write(path: String, file: Int, count: Int) raises:
     var data = List[Byte](length=count, fill_with=lambda i: byte_at(file, i))
     with open(path, "w") as f:
         f.write_all(Span(data))
+
+
+def opened(mut reader: BatchReader, file: Int) raises -> _Shard:
+    """Open a file and describe it as the reader does for its policy."""
+    var index = reader._io._open(file)
+    guard case .some(ref entry) = reader._io.files[index] else:
+        raise Error("Missing file cache entry")
+    return reader._io._shard(entry)
 
 
 def check(batch: Batch[_], requests: ImmSpan[Sample, _]) raises:
@@ -266,7 +275,7 @@ def callback_hints(paths: List[String]) raises:
     ]:
         var reader = BatchReader(paths.copy(), max_open=files, depth=depth)
         reader._io._fallback(Error("ring denied"))
-        reader._io.probe_in = probe
+        reader._io.policy.probe_in = probe
         var seen = 0
 
         def consume(batch: Batch[_]) raises {imm requests, imm stop, mut seen}:
@@ -292,7 +301,7 @@ def callback_hints(paths: List[String]) raises:
     for files, depth, spare in [(4, 8, 0), (6, 8, 2), (8, 6, 2), (8, 8, 4)]:
         var partial = BatchReader(paths.copy(), max_open=files, depth=depth)
         partial._io._fallback(Error("ring denied"))
-        partial._io.probe_in = 1
+        partial._io.policy.probe_in = 1
         assert_true(partial._io.hint_files(Span(requests)[:2]))
         var covered, first, total = partial._io.hint_prefix(
             Span(requests)[:4], Span(requests)[4:8], 2
@@ -306,7 +315,7 @@ def callback_hints(paths: List[String]) raises:
     # only whole files would fit the early prefix.
     var reader = BatchReader(paths.copy(), max_open=8, depth=8)
     reader._io._fallback(Error("ring denied"))
-    reader._io.probe_in = 8
+    reader._io.policy.probe_in = 8
     requests[7] = Sample(8, 0, 3)
     var group = Span(requests)[:4]
     var current, early, ahead = reader._io.hint_prefix(
@@ -338,7 +347,7 @@ def hint_eviction(paths: List[String]) raises:
     # can now occupy the cache slot used for the previous two reads.
     var reader = BatchReader(paths.copy(), max_open=2, depth=2)
     reader._io._fallback(Error("ring denied"))
-    reader._io.probe_in = 8
+    reader._io.policy.probe_in = 8
     var prime = [Sample(1), Sample(3)]
     check(reader.read(prime), prime)
     var requests = [
@@ -355,7 +364,7 @@ def fallback(paths: List[String]) raises:
     # Exercise the restricted-container path even on machines with rings.
     var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
     reader._io._fallback(Error("ring denied"))
-    reader._io.probe_in = 8
+    reader._io.policy.probe_in = 8
     var loose = [Sample(1), Sample(0), Sample(2), Sample(3)]
     # An early hint must fit in one group and leave indexed requests to
     # their usual scheduling path. It never writes a payload.
@@ -387,7 +396,7 @@ def fallback(paths: List[String]) raises:
     var tiny = BatchReader(paths.copy(), max_open=2, depth=4)
     tiny._io._fallback(Error("ring denied"))
     assert_true(not tiny._io.hint_files(Span(loose)[:3]))
-    tiny._io.probe_in = 1
+    tiny._io.policy.probe_in = 1
     assert_true(not tiny._io.hint_files(Span(loose)[:2], after=2))
     assert_equal(tiny.stats().opens, 0)
     var bounded = BatchReader(paths.copy(), max_samples=2)
@@ -408,7 +417,7 @@ def fallback(paths: List[String]) raises:
         upcoming._io._fallback(Error("ring denied"))
         var next = Span(loose)[:2]
         assert_true(not upcoming._io.hint_files(next, after=2))
-        upcoming._io.probe_in = 1
+        upcoming._io.policy.probe_in = 1
         assert_true(upcoming._io.hint_files(next, after=2))
         assert_equal(upcoming.stats().reads, 0)
         # File zero is empty. A refused hint contributes no bytes.
@@ -423,7 +432,7 @@ def fallback(paths: List[String]) raises:
     # readahead build up. A dispersed group still benefits from hints.
     var scans = BatchReader(paths.copy(), depth=8)
     scans._io._fallback(Error("ring denied"))
-    scans._io.probe_in = 8
+    scans._io.policy.probe_in = 8
     var stream = [
         Sample(1, 0, 512),
         Sample(2, 0, 512),
@@ -433,18 +442,18 @@ def fallback(paths: List[String]) raises:
     ]
     for pos in [448, 512, 1024]:
         stream[2].offset = pos
-        assert_true(not scans._io._needs_hints(stream))
+        assert_true(not scans._io.policy.needs_hints(stream))
         check(scans.read(stream), stream)
     assert_equal(scans.stats().hints, 0)
     assert_equal(scans.stats().hint_bytes, 0)
     stream[4].offset = 7168
-    assert_true(scans._io._needs_hints(stream))
+    assert_true(scans._io.policy.needs_hints(stream))
     stream[2].offset = 4096
-    assert_true(scans._io._needs_hints(stream))
+    assert_true(scans._io.policy.needs_hints(stream))
     check(scans.read(stream), stream)
     assert_equal(scans.stats().hint_bytes, 512 * scans.stats().hints)
     stream[0].offset = 6144
-    assert_true(scans._io._needs_hints(stream))
+    assert_true(scans._io.policy.needs_hints(stream))
     check(scans.read(stream), stream)
     stream[0].offset = Int.min
     with assert_raises(contains="sample 0"):
@@ -465,10 +474,13 @@ def scattered(paths: List[String], mode: ReadMethod) raises:
         Sample(1, 0, 4096),
         Sample(1, 8192, 0),
     ]
-    reader._io.alignment = 512
-    assert_equal(reader._io._cold(group, 5120), ReadMethod.uring)
-    assert_true(reader._io.advise)
-    reader._io.probe_in = 8
+    var stats = reader.stats()
+    reader._io.policy.alignment = 512
+    assert_equal(
+        reader._io.policy._cold(group, 5120, paths[1], stats), ReadMethod.uring
+    )
+    assert_true(reader._io.policy.advise)
+    reader._io.policy.probe_in = 8
     reader.submit(group)
     reader.cancel()
     check(reader.read(group), group)
@@ -530,45 +542,48 @@ def scoped(paths: List[String], mode: ReadMethod) raises:
 
 def cold_ranges(paths: List[String]) raises:
     var reader = BatchReader(paths.copy())
-    ref engine = reader._io
+    ref policy = reader._io.policy
+    var stats = reader.stats()
     var pages = [Sample(1, 0, 4096), Sample(1, 65536, 4096)]
     var run = [Sample(1, 0, 32768), Sample(1, 32768, 32768)]
     var large = [Sample(1, i * 4096, 4096) for i in range(128)]
-    engine.alignment = 512
-    assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
-    assert_equal(engine._cold(run, 32768), ReadMethod.pread)
-    assert_equal(engine._cold(large, 4096), ReadMethod.direct)
+    policy.alignment = 512
+    assert_equal(policy._cold(pages, 4096, paths[1], stats), ReadMethod.direct)
+    assert_equal(policy._cold(run, 32768, paths[1], stats), ReadMethod.pread)
+    assert_equal(policy._cold(large, 4096, paths[1], stats), ReadMethod.direct)
     large[3].offset = Int.min
-    assert_equal(engine._cold(large, 4096), ReadMethod.pread)
+    assert_equal(policy._cold(large, 4096, paths[1], stats), ReadMethod.pread)
     large[3].offset = 3 * 4096
     var tiny = [Sample(1, 4, 777), Sample(1, 2048, 808)]
-    assert_equal(engine._cold(tiny, 777), ReadMethod.uring)
-    assert_true(not engine.advise)
-    engine.alignment = 4096
-    assert_equal(engine._cold(pages, 4096), ReadMethod.uring)
-    assert_equal(engine._cold(run, 32768), ReadMethod.pread)
-    assert_equal(engine._cold(large, 4096), ReadMethod.uring)
+    assert_equal(policy._cold(tiny, 777, paths[1], stats), ReadMethod.uring)
+    assert_true(not policy.advise)
+    policy.alignment = 4096
+    assert_equal(policy._cold(pages, 4096, paths[1], stats), ReadMethod.uring)
+    assert_equal(policy._cold(run, 32768, paths[1], stats), ReadMethod.pread)
+    assert_equal(policy._cold(large, 4096, paths[1], stats), ReadMethod.uring)
     pages[0].offset = 1
-    assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
+    assert_equal(policy._cold(pages, 4096, paths[1], stats), ReadMethod.direct)
     var pairs = [Sample(1, (i * 331 % 512) * 8192, 8192) for i in range(32)]
-    assert_equal(engine._cold(pairs, 8192), ReadMethod.direct)
+    assert_equal(policy._cold(pairs, 8192, paths[1], stats), ReadMethod.direct)
     assert_equal(
-        engine._cold(pairs, 8192, allow_scatter=True), ReadMethod.uring
+        policy._cold(pairs, 8192, paths[1], stats, allow_scatter=True),
+        ReadMethod.uring,
     )
-    assert_true(engine.advise)
-    engine.advise = False
+    assert_true(policy.advise)
+    policy.advise = False
     for alignment, depth, offset in [
         (512, 32, 0),
         (4096, 16, 0),
         (4096, 32, 3),
     ]:
-        engine.alignment = alignment
-        engine.depth = depth
+        policy.alignment = alignment
+        policy.depth = depth
         pairs[0].offset = offset
         assert_equal(
-            engine._cold(pairs, 8192, allow_scatter=True), ReadMethod.direct
+            policy._cold(pairs, 8192, paths[1], stats, allow_scatter=True),
+            ReadMethod.direct,
         )
-        assert_true(not engine.advise)
+        assert_true(not policy.advise)
 
 
 def cold_shuffle(path: String) raises:
@@ -605,42 +620,44 @@ def indexed_revisit(path: String) raises:
         (512, 65536, 128, 1),
     ]:
         var reader = BatchReader([path.copy()])
-        var index = reader._io._open(0)
-        reader._io.alignment = alignment
+        var shard = opened(reader, 0)
+        reader._io.policy.alignment = alignment
         var group = [
             Sample(0, (i * 13 % 64) * width, width) for i in range(count)
         ]
         assert_equal(
-            reader._io._direct_method(
-                group, index, width, scattered_shard=True
+            reader._io.policy._direct_method(
+                group, shard, width, scattered_shard=True
             ),
             ReadMethod.pread,
         )
-        assert_equal(reader._io.probe_in, groups - 1)
-        assert_true(reader._io.advise)
+        assert_equal(reader._io.policy.probe_in, groups - 1)
+        assert_true(reader._io.policy.advise)
     var reader = BatchReader([path.copy()])
-    var index = reader._io._open(0)
+    var shard = opened(reader, 0)
     var requests = [Sample(0, (i * 5 % 256) * 8192, 8192) for i in range(256)]
     var first = Span(requests)[:64]
-    _ = reader._io._direct_method(first, index, 8192, scattered_shard=True)
+    _ = reader._io.policy._direct_method(
+        first, shard, 8192, scattered_shard=True
+    )
     # read() also plans the first group. Count it in the injected decision.
-    reader._io.probe_in += 1
+    reader._io.policy.probe_in += 1
     for i in range(0, 192, 64):
         var group = Span(requests)[i : i + 64]
         check(reader.read(group), group)
         assert_equal(reader.method(), ReadMethod.pread)
-    assert_equal(reader._io.probe_in, 1)
-    assert_true(not reader._io._revisit(first))
-    assert_equal(reader._io.probe_in, 0)
+    assert_equal(reader._io.policy.probe_in, 1)
+    assert_true(not reader._io.policy.revisited(first, reader.method()))
+    assert_equal(reader._io.policy.probe_in, 0)
     check(reader.read(first), first)
 
 
 def exact_hints(path: String, size: Int) raises:
     # Force the page-aligned policy even with smaller direct sectors.
     var reader = BatchReader([path.copy()], method=.uring)
-    reader._io.scatter = _Scatter(size)
-    reader._io.alignment = _Scatter.PAGE
-    reader._io.advise = True
+    reader._io.policy.scatter = _Scatter(size)
+    reader._io.policy.alignment = _Scatter.PAGE
+    reader._io.policy.advise = True
     for group in range(2):
         var requests = [
             Sample(0, (i * 2 + group) * _Scatter.PAGE, 513)
@@ -653,13 +670,13 @@ def exact_hints(path: String, size: Int) raises:
         assert_equal(stats.hint_bytes, stats.hints * 513)
         if group == 1:
             # A short loop gets an early cache check just once.
-            reader._io.probe_in = 29
+            reader._io.policy.probe_in = 29
             check(reader.read(requests), requests)
-            assert_equal(reader._io.probe_in, 0)
-            assert_true(not reader._io.advise)
-            reader._io.probe_in = 7
+            assert_equal(reader._io.policy.probe_in, 0)
+            assert_true(not reader._io.policy.advise)
+            reader._io.policy.probe_in = 7
             check(reader.read(requests), requests)
-            assert_equal(reader._io.probe_in, 7)
+            assert_equal(reader._io.policy.probe_in, 7)
     var ranges = [Sample(0, 0, 17), Sample(0, 73, 1)]
     var order = [0, 1]
     var refused = reader.stats()
@@ -697,7 +714,7 @@ def quarter_pass(path: String) raises -> Tuple[BatchReader, List[Sample]]:
     comptime length = 4096 * page
     write(path, 0, length)
     var reader = BatchReader([path.copy()], method=.uring, max_bytes=512 << 10)
-    reader._io.scatter = _Scatter(length)
+    reader._io.policy.scatter = _Scatter(length)
     var requests = List[Sample](capacity=1024)
     for i in range(1024):
         var pair = (i // 2 * 1031) % 2048
@@ -739,7 +756,7 @@ def partial_pass(path: String) raises:
 def localized_shuffle(path: String, size: Int) raises:
     comptime page = _Scatter.PAGE
     var reader = BatchReader([path.copy()], method=.uring)
-    reader._io.scatter = _Scatter(size)
+    reader._io.policy.scatter = _Scatter(size)
     for group in range(8):
         var requests = [
             Sample(0, (group * 128 + i) * page, 1280) for i in range(32)
@@ -753,7 +770,7 @@ def localized_shuffle(path: String, size: Int) raises:
         next.append(Sample(0, (164 + i) * page, 1280))
     next.append(Sample(0, 291 * page, 1280))
     check(reader.read(next), next)
-    guard case .some(ref history) = reader._io.scatter else:
+    guard case .some(ref history) = reader._io.policy.scatter else:
         raise Error("Lost the localized history")
     assert_true(not history.areas[1].hinted and not history.areas[2].hinted)
     assert_equal(reader.stats().hints, Int(history.areas[0].hinted))
@@ -764,13 +781,13 @@ def localized_shuffle(path: String, size: Int) raises:
         _ = reader._io._advise(next, 0, 0, False)
         assert_equal(reader.stats().hints, 0)
 
-    reader._io.scatter = _Scatter(size)
-    reader._io.advise = True
+    reader._io.policy.scatter = _Scatter(size)
+    reader._io.policy.advise = True
     var shorts = [Sample(0, i * page, 256) for i in range(32)]
     check(reader.read(shorts), shorts)
-    assert_true(reader._io.advise)
+    assert_true(reader._io.policy.advise)
     check(reader.read(shorts), shorts)
-    assert_true(not reader._io.advise)
+    assert_true(not reader._io.policy.advise)
     var hints = reader.stats().hints
     check(reader.read(shorts), shorts)
     assert_equal(reader.stats().hints, hints)
@@ -795,14 +812,14 @@ def check_shuffle(
         assert_true(not denied.areas[i].hinted)
     assert_equal(stats.hint_bytes, 0)
     assert_equal(stats.hints, 0)
-    reader._io.scatter = _Scatter(size, subpage=subpage)
+    reader._io.policy.scatter = _Scatter(size, subpage=subpage)
     for group in range(17):
         var sparse = [
             Sample(0, (group * 32 + j) * 2 * page, width) for j in range(32)
         ]
         check(reader.read(sparse), sparse)
     assert_equal(reader.stats().hint_bytes, 0)
-    reader._io.scatter = _Scatter(size, subpage=subpage)
+    reader._io.policy.scatter = _Scatter(size, subpage=subpage)
     for group in range(17):
         # Permute adjacent pairs, including the final short page.
         var requests: List[Sample] = [Sample(0, size, 0)]
@@ -815,7 +832,7 @@ def check_shuffle(
         assert_true(after - before <= capacity)
         if after > before:
             var early = size - after < _Scatter.BLOCK
-            assert_equal(reader._io.probe_in, 2 if early else 31)
+            assert_equal(reader._io.policy.probe_in, 2 if early else 31)
         # Sub-page histories need starts on three quarters of the pages.
         if group < (12 if subpage else 8):
             assert_equal(after, 0)
@@ -834,7 +851,7 @@ def check_shuffle(
                 reader.submit(requests)
             check(reader.current(), sparse)
             assert_equal(reader.stats().hint_bytes, after)
-    guard case .some(ref history) = reader._io.scatter else:
+    guard case .some(ref history) = reader._io.policy.scatter else:
         raise Error("Lost the cold history")
     var bytes = 0
     var hints = 0
@@ -888,23 +905,27 @@ def direct_revisit(paths: List[String]) raises:
 
     # Supply the initial decisions even on a fixture cached by the writer.
     var reader = BatchReader(paths.copy(), max_open=8)
-    var file = reader._io._open(1)
+    var shard = opened(reader, 1)
     for n in [4095, 131073, 1 << 20]:
         assert_equal(
-            reader._io._direct_method(group, file, n, scattered_shard=False),
+            reader._io.policy._direct_method(
+                group, shard, n, scattered_shard=False
+            ),
             ReadMethod.direct,
         )
-    assert_true(not reader._io.advise)
+    assert_true(not reader._io.policy.advise)
     assert_equal(
-        reader._io._direct_method(group, file, 8192, scattered_shard=False),
+        reader._io.policy._direct_method(
+            group, shard, 8192, scattered_shard=False
+        ),
         ReadMethod.pread,
     )
-    assert_true(reader._io.advise)
-    reader._io.probe_in = 31
+    assert_true(reader._io.policy.advise)
+    reader._io.policy.probe_in = 31
     assert_true(not reader._io.hint_files(group, after=len(group)))
     check(reader.read(group), group)
     reader._io._switch(.direct)
-    reader._io.advise = False
+    reader._io.policy.advise = False
     var next = [Sample(i) for i in range(5, 9)]
     check(reader.read(next), next)
     assert_equal(reader.method(), ReadMethod.direct)
@@ -912,7 +933,7 @@ def direct_revisit(paths: List[String]) raises:
     with assert_raises(contains="sample 3"):
         reader.submit([Sample(7), Sample(6), Sample(2), Sample(-1)])
     check(reader.current(), next)
-    if reader._io.reuse:
+    if reader._io.policy.reuse:
         assert_equal(reader.method(), ReadMethod.pread)
     else:
         # If the first page was evicted or the probe failed, keep direct.
@@ -998,11 +1019,15 @@ def cached_pipeline(path: String) raises:
     var runs = [Sample(0, (i + 63) % 64 * width, width) for i in range(48)]
     var jumps = [Sample(0, i * 7 % 64 * width, width) for i in range(48)]
     var wide = BatchReader([path.copy()], max_bytes=48 * width)
-    assert_equal(wide._io._prefix(runs, 64 * width), (2, 0, 64 * width))
-    assert_equal(wide._io._prefix(jumps, 64 * width), (48, 0, 64 * width))
+    assert_equal(wide._io.policy._prefix(runs, 64 * width), (2, 0, 64 * width))
+    assert_equal(
+        wide._io.policy._prefix(jumps, 64 * width), (48, 0, 64 * width)
+    )
     var limited = BatchReader([path.copy()], depth=3)
-    assert_equal(limited._io._prefix(jumps, 64 * width)[0], 3)
-    assert_equal(wide._io._prefix([Sample(0, Int.max, 1)], 64 * width)[0], 0)
+    assert_equal(limited._io.policy._prefix(jumps, 64 * width)[0], 3)
+    assert_equal(
+        wide._io.policy._prefix([Sample(0, Int.max, 1)], 64 * width)[0], 0
+    )
     wide.submit(jumps)
     check(wide.finish(), jumps)
     wide.submit(runs)
@@ -1025,7 +1050,7 @@ def cached_pipeline(path: String) raises:
     # A refused ring still leaves both synchronous methods available.
     # Retry neither the ring nor a mapping that has itself failed.
     var blocked = BatchReader([path.copy()], max_bytes=48 * width)
-    blocked._io.probe_in = 31
+    blocked._io.policy.probe_in = 31
     blocked._io._fallback(Error("ring denied"))
     blocked.submit(jumps)
     check(blocked.finish(), jumps)
