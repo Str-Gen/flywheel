@@ -1031,9 +1031,25 @@ struct _Engine(Movable):
             if first.count:
                 count = ceildiv(entry.size, _DirectReuse.BLOCK)
             if history.track(first, count):
-                # Leave evidence of caching with one real group before
-                # bypassing the page cache.
+                # Keep the first group in cache so a revisit can check
+                # for eviction. A short shuffle within one shard can loop
+                # before direct I/O pays for opening a second handle.
                 self.probe_in = 0
+                # With a partial page, buffering can read more bytes
+                # than a sector-aligned direct request.
+                if (
+                    scattered_shard
+                    and not (first.offset | n) % _DirectReuse.BLOCK
+                ):
+                    # Estimate from the first range. Limit the cost of
+                    # synchronous hints by both bytes and request count.
+                    var slot = min(self.capacity, 8 << 20)
+                    var budget = slot // 2
+                    if self.alignment >= _DirectReuse.BLOCK:
+                        budget = 2 * slot
+                    var samples = min(256, budget // n)
+                    var groups = min(8, samples // len(requests))
+                    self.probe_in = max(0, groups - 1)
                 self.advise = True
                 return .pread
         return .direct

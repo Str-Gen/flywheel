@@ -438,7 +438,51 @@ def cold_shuffle(path: String) raises:
         check_shuffle(path, size, blocks * _Scatter.BLOCK)
         check_shuffle(path, size, blocks * _Scatter.BLOCK, subpage=True)
     exact_hints(path, size)
+    indexed_revisit(path)
     localized_shuffle(path, size)
+
+
+def indexed_revisit(path: String) raises:
+    # Isolate the initial decision from page residency on a warm fixture.
+    for alignment, width, count, groups in [
+        (512, 65536, 64, 1),
+        (512, 32768, 64, 2),
+        (512, 7168, 64, 1),
+        (4096, 65536, 64, 4),
+        (4096, 8192, 128, 2),
+        (512, 8192, 32, 8),
+        (512, 8192, 8, 8),
+        (512, 65536, 128, 1),
+    ]:
+        var reader = BatchReader([path.copy()])
+        var index = reader._io._open(0)
+        reader._io.alignment = alignment
+        var group = [
+            Sample(0, (i * 13 % 64) * width, width) for i in range(count)
+        ]
+        assert_equal(
+            reader._io._direct_method(
+                group, index, width, scattered_shard=True
+            ),
+            ReadMethod.pread,
+        )
+        assert_equal(reader._io.probe_in, groups - 1)
+        assert_true(reader._io.advise)
+    var reader = BatchReader([path.copy()])
+    var index = reader._io._open(0)
+    var requests = [Sample(0, (i * 5 % 256) * 8192, 8192) for i in range(256)]
+    var first = Span(requests)[:64]
+    _ = reader._io._direct_method(first, index, 8192, scattered_shard=True)
+    # read() also plans the first group. Count it in the injected decision.
+    reader._io.probe_in += 1
+    for i in range(0, 192, 64):
+        var group = Span(requests)[i : i + 64]
+        check(reader.read(group), group)
+        assert_equal(reader.method(), ReadMethod.pread)
+    assert_equal(reader._io.probe_in, 1)
+    assert_true(not reader._io._revisit(first))
+    assert_equal(reader._io.probe_in, 0)
+    check(reader.read(first), first)
 
 
 def exact_hints(path: String, size: Int) raises:

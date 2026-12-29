@@ -129,7 +129,19 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   group through the cache. This applies to whole files with room for at
   least four open files in catalogues of at most 65,536 paths, and to
   scattered groups of at least eight ranges in one mappable shard up to
-  256 MiB. A bitset of at most 8 KiB records file indices or starting
+  256 MiB.
+
+  On one such shard, a short loop can revisit several groups before
+  bypassing the cache pays off. If the first range starts and ends on
+  4 KiB boundaries, auto can keep up to eight groups on the buffered
+  path. It estimates the number of groups from the first range and
+  group size, allowing for up to 256 samples and half a slot. With
+  direct alignment of at least 4 KiB the estimate allows two slots'
+  worth of bytes. The estimate uses at most 8 MiB per slot and always
+  permits the first group. It doesn't allocate more slots or issue
+  requests for later groups.
+
+  A bitset of at most 8 KiB records file indices or starting
   4 KiB blocks for up to 256 samples per group. If at least three
   quarters of the first 32 requests (or the whole group if shorter)
   revisit those locations, auto checks whether
