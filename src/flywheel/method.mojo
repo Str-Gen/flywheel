@@ -2,17 +2,32 @@
 
 
 enum ReadMethod(Equatable, ImplicitlyCopyable, Writable):
-    """How FileWindows reads a file. An open source never reports auto."""
+    """The read policy for `FileWindows` or `BatchReader`."""
 
     case auto
+    """Selects a method at runtime and allows fallback."""
     case mmap
+    """Reads through a private file mapping. Keep the file stable."""
     case pread
+    """Uses synchronous positioned reads through the page cache."""
     case uring
+    """Requires buffered reads through a Linux io_uring queue."""
     case direct
+    """Requires Linux io_uring and a file opened with `O_DIRECT`."""
 
     @staticmethod
     def parse(name: StringSpan) raises -> Self:
-        """Convert text, such as a command-line argument."""
+        """Parses a read method by name.
+
+        Args:
+            name: One of `auto`, `mmap`, `pread`, `uring` or `direct`.
+
+        Returns:
+            The requested policy, without testing platform support.
+
+        Raises:
+            Error: If the name does not match a method.
+        """
         match name:
             case "auto":
                 return .auto
@@ -31,7 +46,11 @@ enum ReadMethod(Equatable, ImplicitlyCopyable, Writable):
                 )
 
     def write_to(self, mut writer: Some[Writer]):
-        """Write the name that parse accepts."""
+        """Writes the lowercase name accepted by `ReadMethod.parse`.
+
+        Args:
+            writer: The destination for the name.
+        """
         match self:
             case .auto:
                 writer.write("auto")
@@ -46,15 +65,28 @@ enum ReadMethod(Equatable, ImplicitlyCopyable, Writable):
 
 
 enum LinkMethod(Equatable, ImplicitlyCopyable, Writable):
-    """How DeviceLink moves data between two devices."""
+    """The transport policy for `DeviceLink`."""
 
     case auto
+    """Prefers bidirectional peer access when both devices support it."""
     case peer
+    """Requires bidirectional peer access."""
     case staged
+    """Routes transfers through bounded host storage."""
 
     @staticmethod
     def parse(name: StringSpan) raises -> Self:
-        """Convert text, such as a command-line argument."""
+        """Parses a transport policy by name.
+
+        Args:
+            name: One of `auto`, `peer` or `staged`.
+
+        Returns:
+            The requested policy, without testing the device pair.
+
+        Raises:
+            Error: If the name does not match a transport.
+        """
         match name:
             case "auto":
                 return .auto
@@ -68,7 +100,11 @@ enum LinkMethod(Equatable, ImplicitlyCopyable, Writable):
                 )
 
     def write_to(self, mut writer: Some[Writer]):
-        """Write the name that parse accepts."""
+        """Writes the lowercase name accepted by `LinkMethod.parse`.
+
+        Args:
+            writer: The destination for the name.
+        """
         match self:
             case .auto:
                 writer.write("auto")
@@ -82,12 +118,20 @@ enum TransferKind(Equatable, ImplicitlyCopyable, Writable):
     """How window bytes reach the attached device."""
 
     case host
+    """No device is attached."""
     case shared
+    """The device reads the host pages in place."""
     case pinned
+    """The device receives a copy from registered host pages."""
     case pageable
+    """The device receives a copy from unregistered host pages."""
 
     def write_to(self, mut writer: Some[Writer]):
-        """Write the plain name, such as pinned."""
+        """Writes the lowercase name of the active transfer path.
+
+        Args:
+            writer: The destination for the name.
+        """
         match self:
             case .host:
                 writer.write("host")

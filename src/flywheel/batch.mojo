@@ -1204,10 +1204,19 @@ struct _Engine(Movable):
 
 
 struct BatchReader(Movable):
-    """Pack whole files and indexed ranges into a reused contiguous buffer.
+    """Delivers ordered batches of whole files and indexed ranges.
 
-    File indices refer to the supplied path order. Keep the files stable.
-    Use from one thread at a time. A mutating call ends all prior borrows.
+    Use `read` for a single group or `for_each` for a sequence. Use
+    `submit` and `finish` to overlap a read with work on `current()`.
+    Any mutating call invalidates earlier borrows, including metadata.
+
+    Preconditions:
+        Keep the files and path identities stable for the reader's
+        lifetime. Drive the reader from one thread.
+
+    Safety:
+        Truncating a file while a mapping is live can cause a process
+        fault. Automatic selection can use mappings on Linux.
     """
 
     var _io: _Engine
@@ -1225,7 +1234,25 @@ struct BatchReader(Movable):
         max_open: Int = 64,
         depth: Int = 128,
     ) raises:
-        """Move in the path table. Open files and allocate staging on demand."""
+        """Takes ownership of the path list and opens files on demand.
+
+        Args:
+            paths: Regular files in sample index order. Pass `paths^` to
+                transfer an existing list.
+            method: Read policy. Defaults to `.auto`. An explicit method
+                requires the corresponding platform and file support.
+            max_bytes: Packed byte limit per slot, from 1 to 1 GiB.
+                Defaults to 8 MiB. Overlap can use two slots.
+            max_samples: Request limit per batch, from 1 to 1,048,576.
+                Defaults to 4,096.
+            max_open: Cached file limit, from 1 to 1,048,576. Defaults to
+                64. Linux also caps it at half the soft descriptor limit.
+            depth: Queue depth from 1 to 1,024. Defaults to 128.
+
+        Raises:
+            Error: If a limit is invalid, a path contains a null byte or
+                a required queue cannot be opened.
+        """
         self._io = _Engine(
             paths^, method, max_bytes, max_samples, max_open, depth
         )
@@ -1234,19 +1261,36 @@ struct BatchReader(Movable):
         self._pending = False
 
     def method(self) -> ReadMethod:
-        """Return the active method."""
+        """Reports the current read method.
+
+        Returns:
+            The active method. Automatic selection can change it between
+            batches.
+        """
         return self._io.method
 
     def fallback_reason(self) -> Optional[String]:
-        """Report a failed automatic selection, if any."""
+        """Reports the most recent automatic fallback.
+
+        Returns:
+            A copy of the failure message, or `None` without a failure.
+        """
         return self._io.fallback.copy()
 
     def stats(self) -> BatchStats:
-        """Return the cumulative counters without resetting them."""
+        """Takes a snapshot without resetting the counters.
+
+        Returns:
+            The cumulative counts for this reader and its feeds.
+        """
         return self._io.stats
 
     def max_bytes(self) -> Int:
-        """Maximum packed payload of one batch."""
+        """Reports the payload budget.
+
+        Returns:
+            The maximum number of bytes in one packed batch.
+        """
         return self._io.capacity
 
     def _idle(self) raises:
@@ -1276,11 +1320,30 @@ struct BatchReader(Movable):
         self._pending = True
 
     def submit(mut self, requests: ImmSpan[Sample, _]) raises:
-        """Start the next batch. Borrow current() again to work during I/O."""
+        """Starts one batch while preserving the previous result.
+
+        Borrow `current()` again after submitting. A synchronous method
+        reads the bytes before returning. A queue can still require
+        progress here when the group exceeds its depth or file budget.
+
+        Args:
+            requests: Ordered samples for the next batch. The reader
+                does not retain the span.
+
+        Raises:
+            Error: If another group is pending, a request exceeds the
+                limits or the read cannot start.
+        """
         self._start(requests, keep=True, overlap=True)
 
     def cancel(mut self) raises:
-        """Drain and discard the submitted batch. A read error still raises."""
+        """Drains and discards a pending batch, preserving `current()`.
+
+        Does nothing when there is no pending batch.
+
+        Raises:
+            Error: If a read or a completion wait fails.
+        """
         if self._pending:
             self._pending = False
             var index = self._next_slot()
@@ -1293,7 +1356,14 @@ struct BatchReader(Movable):
             self._current = -1
 
     def current(self) raises -> Batch[_WindowOrigin[origin_of(self)]]:
-        """Borrow the most recently completed batch."""
+        """Borrows the most recently published batch.
+
+        Returns:
+            The bytes and sample boundaries until the next mutation.
+
+        Raises:
+            Error: If the reader holds no completed batch.
+        """
         if self._current < 0:
             raise Error("No completed batch")
         ref slot = self._slots[self._current]
@@ -1316,7 +1386,15 @@ struct BatchReader(Movable):
     def finish(
         mut self,
     ) raises -> Batch[_WindowOrigin[ImmOrigin(origin_of(self))]]:
-        """Wait for the submitted batch. Never publish an incomplete result."""
+        """Waits for the submitted batch and publishes it on success.
+
+        Returns:
+            The completed batch, borrowed until the next mutation.
+
+        Raises:
+            Error: If no batch is pending or the read fails. Reopen the
+                reader after a terminal wait failure.
+        """
         if not self._pending:
             raise Error("Call submit() first")
         self._pending = False
@@ -1329,7 +1407,20 @@ struct BatchReader(Movable):
     def read(
         mut self, requests: ImmSpan[Sample, _]
     ) raises -> Batch[_WindowOrigin[ImmOrigin(origin_of(self))]]:
-        """Read one bounded batch, reusing a single slot."""
+        """Replaces the current batch using one reusable slot.
+
+        Args:
+            requests: Ordered samples. Repeated and overlapping ranges
+                each produce their own result.
+
+        Returns:
+            The packed batch, borrowed until the next mutation.
+
+        Raises:
+            Error: If a batch is pending, a request is invalid, the group
+                exceeds a limit or a read fails. No partial result is
+                published.
+        """
         self._start(requests)
         return self.finish()
 
@@ -1339,11 +1430,21 @@ struct BatchReader(Movable):
         batch_size: Int,
         body: Some[def[o: ImmOrigin](Batch[o]) raises -> None],
     ) raises:
-        """Visit ordered groups, reading one ahead when a queue is active.
+        """Visits ordered groups, reading one ahead when a queue is active.
 
         A final group may be short. Each batch is borrowed for one call.
         Earlier complete groups are delivered even if the next one fails.
-        Raising in body discards any prefetched group and ends the loop.
+        Raising in `body` discards any prefetched group and ends the loop.
+
+        Args:
+            requests: Samples in delivery order.
+            batch_size: Positive number of samples per group, at most
+                `max_samples`. Each group must also fit `max_bytes`.
+            body: Callback that consumes one borrowed batch.
+
+        Raises:
+            Error: If a batch is pending, the group size is invalid, a
+                read fails or the callback raises.
         """
         self._idle()
         if not 1 <= batch_size <= self._io.limit:
