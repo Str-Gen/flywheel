@@ -6,7 +6,7 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
 from flywheel import BatchReader, FileWindows, ReadMethod, Sample
-from flywheel._posix import Region, cache_visible, resident
+from flywheel._posix import Region, cache_visible, hint_pages, resident
 from flywheel._reads import OpenFile, Reads, _Loan
 from io_uring import Finished, ReadQueue
 
@@ -26,6 +26,8 @@ def partial_cache(path: String) raises:
 
 def check_residency(file: OpenFile) raises:
     var size = file.size()
+    assert_true(not hint_pages(file.fd(), 0, 0))
+    assert_true(not hint_pages(file.fd(), 0, -1))
     var region = Region(file.fd(), size)
     assert_true(not resident(region, -1))
     assert_true(not resident(region, size))

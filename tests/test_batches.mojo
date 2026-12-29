@@ -1,14 +1,14 @@
 """A byte oracle independent of both Flywheel and io_uring."""
 
-from std.sys import argv
-from std.sys.info import CompilationTarget
 from std.ffi import external_call
 from std.math import ceildiv
+from std.sys import argv
+from std.sys.info import CompilationTarget
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 
 from flywheel import Batch, BatchReader, ReadMethod, Sample, SampleInfo
-from flywheel.batch import _CachedReads, _DirectReuse, _Scatter
+from flywheel._batch_policy import _CachedReads, _DirectReuse, _Scatter
 
 
 def size(file: Int) -> Int:

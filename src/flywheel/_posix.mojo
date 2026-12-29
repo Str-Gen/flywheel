@@ -167,6 +167,20 @@ def pread_all(
     return 0
 
 
+def hint_pages(fd: Int32, offset: Int, count: Int) -> Bool:
+    """Request page-cache read-ahead for a nonempty interval in this file."""
+    comptime if CompilationTarget.is_linux():
+        # A zero length would request the rest of the file, through EOF.
+        if count <= 0:
+            return False
+        comptime POSIX_FADV_WILLNEED = Int32(3)
+        return not external_call["posix_fadvise", Int32](
+            fd, offset, count, POSIX_FADV_WILLNEED
+        )
+    else:
+        return False
+
+
 def _resident[
     limit: Int
 ](address: Int, length: Int, page: Int) -> Optional[Bool]:
