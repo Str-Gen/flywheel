@@ -894,6 +894,32 @@ struct _Engine(Movable):
             high = max(high, end)
         return min(jobs, self.depth), low, high
 
+    def _shuffle_hints(
+        self, requests: ImmSpan[Sample, _], n: Int, size: Int
+    ) -> Bool:
+        # A cold shard can fit in one slot yet take many small groups.
+        # Avoid opening a queue just for those groups. Also check for a
+        # misleading adjacent pair at the start of a larger shuffle.
+        var short = (
+            8 <= len(requests) <= min(32, self.depth)
+            and n >= 16384
+            and size <= min(self.capacity, 8 << 20)
+            # Aligned records already get a bounded buffered trial
+            # before direct I/O. Preserve its early switch.
+            and (requests[0].offset | n) % _DirectReuse.BLOCK != 0
+        )
+        if not short and requests[1].offset != requests[0].offset + n:
+            return False
+        var jobs, low, high = self._prefix(requests, size)
+        var count = min(64, len(requests))
+        if jobs < 3 or 2 * jobs < count:
+            return False
+        # Leave local swaps and short strides to kernel readahead.
+        # A compact shard has n <= 128 KiB.
+        return (n >= _Scatter.PAGE and high - low > 2 * count * n) or (
+            _Scatter.dispersed(requests, size)
+        )
+
     def _cached_pages(self, fd: Int32, offset: Int, end: Int) -> Optional[Bool]:
         # Auto maps only a single shard that fits in one window.
         if case .some(ref mapped) = self.mapping:
@@ -1153,11 +1179,14 @@ struct _Engine(Movable):
         ) else:
             return
         var size = entry.size
+        var shuffle = (
+            not hot and compact and self._shuffle_hints(requests, n, size)
+        )
         var subset = (
             not hot
             and self.automatic
             and compact
-            and separate
+            and (separate or shuffle)
             and self._hot_subset(entry.handle.fd(), size, requests)
         )
         var cached = hot or subset
@@ -1194,7 +1223,15 @@ struct _Engine(Movable):
             and 4 << 20 <= size <= 256 << 20
             and external_call["getpagesize", Int32]() == _Scatter.PAGE
         )
-        if not cached:
+        if not cached and shuffle:
+            # Reuse the direct-read history to check even a short
+            # loop for cached requests before the next periodic probe.
+            if len(requests) >= 8:
+                if case .some(ref history) = self.reuse:
+                    _ = history.track(first, ceildiv(size, _DirectReuse.BLOCK))
+            self.advise = True
+            choice = .pread
+        elif not cached:
             choice = self._cold(requests, n, allow_scatter=scatter)
             if choice == .direct:
                 choice = self._direct_method(

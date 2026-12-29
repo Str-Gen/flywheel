@@ -126,6 +126,20 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   lengths, including repeated ranges. Neither counter says how many pages
   the kernel actually fetched. Explicit pread skips hints.
 
+  A cold shuffle in one shard can finish before a queue pays off. If
+  the file fits in one slot and at most 8 MiB, auto can use pread with
+  exact range hints for groups of 8–32 within the depth limit when the
+  first record is at least 16 KiB and starts or ends off a 4 KiB
+  boundary. It also checks for two adjacent records at the start of
+  a shuffle in any mappable shard. In both cases at least
+  half the first 64 requests (or the group if shorter) must start
+  independent runs, with at least three runs. The requests must span
+  more than twice their estimated length at the first record's size
+  (at least 4 KiB), or make four jumps of at least a quarter of the
+  file in the first 16 gaps. This leaves local swaps to kernel
+  read-ahead. For groups of eight or more, the reuse history below
+  can trigger an early cache check.
+
   Direct reads bypass the cache, so the same shuffle could otherwise
   read from disk on every pass. For groups of at least four samples
   starting at 4–128 KiB and depth four or more, auto can read the first

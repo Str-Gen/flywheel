@@ -73,6 +73,50 @@ def partial_shard(path: String, *, blocked: Bool) raises:
         assert_true(not reader._io.queue)
 
 
+def small_shuffle(path: String) raises:
+    comptime width = 32 << 10
+    comptime size = 64 * width
+    var reader = BatchReader([path.copy()])
+    var runs = [Sample(0, i * width, width) for i in range(8)]
+    assert_true(not reader._io._shuffle_hints(runs, width, size))
+    for i in range(1, 8, 2):
+        runs[i].offset -= width
+        runs[i - 1].offset += width
+    # Local swaps fit in the original sequential extent.
+    assert_true(not reader._io._shuffle_hints(runs, width, size))
+    for second in [1, 37]:
+        # A first adjacent pair can hide a shuffle. Leave the first
+        # page unwritten so mincore can observe a real cold group.
+        with open(path, "w") as f:
+            _ = f.seek(size - 1)
+            f.write("z")
+        var group = [
+            Sample(0, i * width, width)
+            for i in [0, second, 60, 2, 45, 3, 32, 63]
+        ]
+        var fresh = BatchReader([path.copy()])
+        var first = width
+        if second != 1:
+            assert_true(not fresh._io._shuffle_hints(group, first, size))
+            first -= 17
+            group[0].count = first
+        assert_true(fresh._io._shuffle_hints(group, first, size))
+        var file = OpenFile(path)
+        var cold = not resident(file.fd(), 0).or_else(True)
+        var batch = fresh.read(group)
+        assert_equal(batch[0][0], Byte(0))
+        assert_equal(batch[7][width - 1], Byte(122))
+        if cold:
+            assert_equal(fresh.method(), ReadMethod.pread)
+            assert_true(fresh._io.advise)
+            assert_true(not fresh._io._revisit(group))
+            assert_equal(fresh._io.probe_in, 0)
+        group[3].offset = Int.max
+        assert_true(not fresh._io._shuffle_hints(group, first, size))
+        with assert_raises(contains="sample 3"):
+            _ = fresh.read(group)
+
+
 def sparse_subset(path: String, *, blocked: Bool) raises:
     # A hot page every MiB with holes in between. The second group adds
     # a request in a hole, away from either extreme and the middle sample.
@@ -209,6 +253,7 @@ def main() raises:
         partial_cache(String(t"{tmp.name}/sparse"))
         partial_shard(String(t"{tmp.name}/shard"), blocked=False)
         partial_shard(String(t"{tmp.name}/blocked"), blocked=True)
+        small_shuffle(String(t"{tmp.name}/short"))
         sparse_subset(String(t"{tmp.name}/subset"), blocked=False)
         sparse_subset(String(t"{tmp.name}/subset-blocked"), blocked=True)
         sparse_scan(String(t"{tmp.name}/mixed"))
