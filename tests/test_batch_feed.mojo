@@ -62,16 +62,15 @@ def exercise(
             data.context_unknown() == device.copy().into_unknown_target()
         )
         if used:
-            # SAFETY: disjoint checked batches. Output stays live through drain.
-            device.enqueue_copy(
-                output.unsafe_ptr().unsafe_offset(1 + pos), data
-            )
+            device.enqueue_copy(Span(output)[1 + pos : 1 + pos + used], data)
             pos += used
             if cancel:
                 raise Error("stop after copy")
 
     with assert_raises(contains="stop after copy"):
         feed.for_each(reader, requests, 4, consume)
+    assert_true(not feed._pending)
+    assert_true(not feed._failed)
     assert_true(pos > 0)
     for i in range(pos):
         assert_equal(output[i + 1], expected[i])
@@ -103,8 +102,8 @@ def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
         parts: List[SampleInfo],
         data: DeviceBuffer[.uint8],
     ) raises {mut output}:
-        # SAFETY: the consuming helper drops the feed before returning.
-        device.enqueue_copy(output.unsafe_ptr(), data)
+        # The consuming helper drops the feed before returning.
+        device.enqueue_copy(Span(output), data)
 
     def finish(var feed: BatchFeed) raises {mut reader, imm receive}:
         feed.send(reader, [Sample(1, 0, 128)], receive)
@@ -190,9 +189,9 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
         ) raises {mut a, mut b, imm}:
             assert_equal(first[0].file, 1)
             assert_equal(second[0].file, 2)
-            # SAFETY: disjoint destinations, kept through both drains.
-            ca.enqueue_copy(a.unsafe_ptr(), x)
-            cb.enqueue_copy(b.unsafe_ptr(), y)
+            # Keep both destinations through both drains.
+            ca.enqueue_copy(Span(a), x)
+            cb.enqueue_copy(Span(b), y)
             if stop:
                 raise Error("nested stop")
 
@@ -236,8 +235,7 @@ def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
         data: DeviceBuffer[.uint8],
     ) raises {mut result}:
         assert_equal(len(data), len(result))
-        # SAFETY: the feed drains before result is read or released.
-        device.enqueue_copy(result.unsafe_ptr(), data)
+        device.enqueue_copy(Span(result), data)
 
     feed.for_each(reader, [Sample(2, 13, 64), Sample(2, 77, 64)], 2, collect)
     for i in range(len(result)):
@@ -318,8 +316,7 @@ def reuse_busy_slot(
         assert_equal(len(parts), 2)
         assert_equal(len(data), size(1) + size(2))
         assert_true(len(data) <= len(result) - pos)
-        # SAFETY: disjoint destinations kept alive through the drain.
-        device.enqueue_copy(result.unsafe_ptr().unsafe_offset(pos), data)
+        device.enqueue_copy(Span(result)[pos : pos + len(data)], data)
         pos += len(data)
 
     var groups = [
@@ -334,6 +331,7 @@ def reuse_busy_slot(
     # group. The failure must drain both earlier copies.
     with assert_raises(contains="sample 1"):
         feed.for_each(reader, groups, 2, collect)
+    assert_true(not feed._pending)
     assert_true(reader.stats().hints <= 5)
     assert_true(reader.stats().hint_bytes <= 3 * size(1) + 2 * size(2))
     assert_equal(pos, len(result))

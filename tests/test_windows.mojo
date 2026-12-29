@@ -126,7 +126,7 @@ struct Collect(DeviceConsumer):
     ) raises:
         assert_equal(offset, self.received)
         assert_equal(len(data), min(_WIDTH, len(self.bytes) - offset))
-        ctx.enqueue_copy(self.bytes.unsafe_ptr().unsafe_offset(offset), data)
+        ctx.enqueue_copy(Span(self.bytes)[offset : offset + len(data)], data)
         self.received += len(data)
         if self.stop and offset:
             raise Error("Consumer stopped")
@@ -160,7 +160,7 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
         ctx.enqueue_function[invert](
             buf, dst, UInt32(n), grid_dim=ceildiv(n, threads), block_dim=threads
         )
-        ctx.enqueue_copy(host.unsafe_ptr().unsafe_offset(i), dst)
+        ctx.enqueue_copy(Span(host)[i : i + n], dst)
         src.prepare_next()
         i += n
     src.synchronize()
@@ -182,7 +182,7 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
     src.use_mapping()
     src.select(_WIDTH + 7)
     var part = src.enqueue(_WIDTH + 7, 793)
-    ctx.enqueue_copy(host.unsafe_ptr(), part)
+    ctx.enqueue_copy(Span(host)[: len(part)], part)
     src.synchronize()
     check(Span(host)[:793], _WIDTH + 7)
     # Drop a fresh source with the device copy and disk read still queued.
@@ -217,7 +217,7 @@ def closures(path: String, mode: ReadMethod, share: Bool) raises:
     ) raises {mut bytes, mut received, imm stop}:
         assert_equal(offset, received)
         assert_true(len(data) <= _WIDTH)
-        ctx.enqueue_copy(bytes.unsafe_ptr().unsafe_offset(offset), data)
+        ctx.enqueue_copy(Span(bytes)[offset : offset + len(data)], data)
         received += len(data)
         if stop and offset:
             raise Error("Body stopped")
@@ -261,7 +261,7 @@ def cached_stream(path: String, mode: ReadMethod) raises:
     ) raises {mut bytes, imm stop}:
         assert_equal(offset, 0)
         assert_equal(len(data), _SIZE)
-        ctx.enqueue_copy(bytes.unsafe_ptr(), data)
+        ctx.enqueue_copy(Span(bytes), data)
         if stop:
             raise Error("Stop after upload")
 
@@ -277,7 +277,7 @@ def cached_stream(path: String, mode: ReadMethod) raises:
         if src.transfer_kind() != .shared:
             assert_true(Bool(src._device.value().cache))
     var slice = List[Byte](length=201, fill=0)
-    ctx.enqueue_copy(slice.unsafe_ptr(), src.enqueue(73, len(slice)))
+    ctx.enqueue_copy(Span(slice), src.enqueue(73, len(slice)))
     src.synchronize()
     check(Span(slice), 73)
     # Reattaching replaces the binding and its cached allocation.
@@ -309,7 +309,7 @@ def parallel_stream(path: String, width: Int) raises:
         ) raises {mut bytes, mut pos}:
             assert_equal(offset, pos)
             assert_true(len(data) <= _SIZE - pos)
-            ctx.enqueue_copy(bytes.unsafe_ptr().unsafe_offset(pos), data)
+            ctx.enqueue_copy(Span(bytes)[pos : pos + len(data)], data)
             pos += len(data)
 
         for _ in range(2):
@@ -340,9 +340,8 @@ def backpressure(path: String, mode: ReadMethod, share: Bool = False) raises:
             check(host.span()[start : start + width], start)
         if offset == len(host):
             raise Error("Stop after 128 windows")
-        # SAFETY: disjoint destinations live through the last callback.
         # The reader waits for the earlier use before we check its bytes.
-        ctx.enqueue_copy(host.span().unsafe_ptr().unsafe_offset(offset), data)
+        ctx.enqueue_copy(host.span()[offset : offset + len(data)], data)
 
     with assert_raises(contains="Stop after 128 windows"):
         src.for_each(ctx, collect)

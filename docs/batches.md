@@ -440,8 +440,11 @@ output. All four feeds share one descriptor budget and one queue.
 Keep the stream exclusive. Queue all uses on the supplied context before
 returning. Do not retain, modify or send the device buffer to other streams.
 MAX does not check this lifetime. The callback's metadata is a borrow.
-Queueing a copy into a host pointer requires the caller to keep that
-destination alive through the drain, including exceptional exits.
+When copying to a host span, keep its storage alive and untouched through
+the drain, including exceptional exits. `for_each` drains before returning
+and retries a failed wait. See [terminal failures](file-windows.md#terminal-failures).
+With `send` or `consume`, wait for a successful `synchronize` or drop the
+feed before reusing that storage.
 
 `transfer_kind(slot)` reports the actual registration. A pinned or pageable
 slot copies the packed bytes once to the device. Its upload event releases

@@ -264,7 +264,7 @@ def main() raises:
             data, output, UInt32(n), grid_dim=ceildiv(n, BLOCK), block_dim=BLOCK
         )
         ctx.enqueue_copy(
-            result.unsafe_ptr().unsafe_offset(offset),
+            Span(result)[offset : offset + n],
             output.create_sub_buffer[.uint8](0, n),
         )
 

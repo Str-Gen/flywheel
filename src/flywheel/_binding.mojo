@@ -55,7 +55,8 @@ def join_pair(
         else:
             a.synchronize()
 
-    join_streams(complete, 2, failure^, borrowed=borrowed)
+    # A single-stream feed uses its consumer context for uploads too.
+    join_streams(complete, 1 if a == b else 2, failure^, borrowed=borrowed)
 
 
 struct Upload(Movable):

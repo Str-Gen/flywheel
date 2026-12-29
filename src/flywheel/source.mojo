@@ -9,7 +9,7 @@ from std.runtime import parallelism_level
 from std.sys.info import CompilationTarget, num_physical_cores
 from std.time import perf_counter_ns
 
-from ._binding import CAN_BIND, Binding, Bytes, Upload, join_pair
+from ._binding import CAN_BIND, Binding, Bytes, Upload, join_pair, join_streams
 from ._posix import (
     DIRECT_ALIGN,
     MAX_READ_BYTES,
@@ -1044,7 +1044,9 @@ struct FileWindows(Movable):
 
         Safety:
             Queue every use on `ctx` before returning from `body`. Never
-            retain the input buffer or a view of it.
+            retain the input buffer or a view of it. Keep host destinations
+            alive through this call. The final drain aborts if a wait still
+            fails after a retry.
         """
         comptime if CAN_BIND:
             if case .some(ref device) = self._device:
@@ -1138,16 +1140,13 @@ struct FileWindows(Movable):
         if case .some(ref pair) = uploads:
             # Even a failed event submission can leave a copy in flight.
             join_pair(ctx, pair.up, failure^)
-        elif failure:
-            # Preserve the read or consumer error. A failed fence leaves
-            # the binding pending for the next selection or destruction.
-            try:
-                self.synchronize()
-            except:
-                pass
-            raise failure.take()
         else:
-            self.synchronize()
+            # A callback can borrow host destinations until this call
+            # ends. Apply the same final wait policy on one stream.
+            def fence(i: Int) raises {mut self}:
+                self.synchronize()
+
+            join_streams(fence, 1, failure^)
 
     def __deinit__(deinit self):
         """Drains reads and device transfers before releasing storage."""

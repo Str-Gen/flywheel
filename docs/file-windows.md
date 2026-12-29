@@ -229,6 +229,16 @@ loans and file handles permanently to protect outstanding writes.
 
 A kernel write into arbitrary caller storage in `read_into` cannot be
 quarantined. Flywheel aborts if it cannot confirm completion after retrying
-the wait. It also aborts if a final device drain fails before registered
-pages or a pending host copy would be freed. Ordinary I/O errors, callback
-errors and cancellation do not require this.
+the wait.
+
+A device callback can enqueue a copy into a host span. Keep that
+destination live and untouched until `stream` or `for_each` returns,
+including on an error path. These calls drain the callback's stream
+before returning, even when a read or a callback fails. This applies to
+`BatchFeed.for_each` as well. If a final wait fails, Flywheel retries
+it once. A successful retry preserves the earlier error. If it cannot
+confirm completion, it aborts before the caller can reuse live memory.
+
+Flywheel also aborts if a final device drain fails before registered
+pages or a pending host copy would be freed. Ordinary I/O errors,
+callback errors and cancellation do not require this.

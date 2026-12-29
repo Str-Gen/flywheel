@@ -3,7 +3,7 @@
 from std.os import abort
 from max.gpu.host import DeviceContext, DeviceEvent
 
-from ._binding import Binding, Bytes, Upload
+from ._binding import Binding, Bytes, Upload, join_pair
 from .batch import BatchReader, Sample, SampleInfo, _Slot
 from .method import TransferKind
 
@@ -174,15 +174,19 @@ struct BatchFeed(Movable):
             Error: If a stream wait fails. The feed must drain
                 successfully before it can reuse the slots.
         """
-        if self._pending:
-            self._failed = True
-            self._ctx.synchronize()
-            if self._up != self._ctx:
-                self._up.synchronize()
-            self._failed = False
-            self._pending = False
-            for i in range(len(self._slots)):
-                self._slots[i].busy = False
+        self._join(None, borrowed=False)
+
+    def _join(mut self, var failure: Optional[Error], *, borrowed: Bool) raises:
+        if not self._pending:
+            if failure:
+                raise failure.take()
+            return
+        self._failed = True
+        join_pair(self._ctx, self._up, failure^, borrowed=borrowed)
+        self._failed = False
+        self._pending = False
+        for i in range(len(self._slots)):
+            self._slots[i].busy = False
 
     def send(
         mut self,
@@ -340,6 +344,9 @@ struct BatchFeed(Movable):
 
         The last group may be short. The feed can hint one following
         group before the callback, even if the callback raises.
+        Keep host destinations of queued copies alive through this call.
+        The final drain retries a failed wait and aborts if it cannot
+        safely return that storage.
 
         Args:
             reader: An idle reader whose maximum batch fits each slot.
@@ -357,19 +364,25 @@ struct BatchFeed(Movable):
         if batch_size <= 0 or batch_size > reader._io.limit:
             self.synchronize()
             raise Error("batch_size must be positive and within max_samples")
-        var hinted = False
-        for i in range(0, len(requests), batch_size):
-            var end = i + min(len(requests) - i, batch_size)
-            var limit = end + min(len(requests) - end, batch_size)
-            hinted = self._prepare(
-                reader,
-                requests[i:end],
-                requests[end:limit],
-                hinted=hinted,
-                remaining=len(requests) - end,
-            )
-            self.consume(body)
-        self.synchronize()
+        var failure: Optional[Error] = None
+        try:
+            var hinted = False
+            for i in range(0, len(requests), batch_size):
+                var end = i + min(len(requests) - i, batch_size)
+                var limit = end + min(len(requests) - end, batch_size)
+                hinted = self._prepare(
+                    reader,
+                    requests[i:end],
+                    requests[end:limit],
+                    hinted=hinted,
+                    remaining=len(requests) - end,
+                )
+                self.consume(body)
+        except e:
+            failure = e^
+        # A callback may have enqueued writes into the caller's memory.
+        # Deferring a failed drain until feed reuse is unsafe here.
+        self._join(failure^, borrowed=True)
 
     def __deinit__(deinit self):
         """Drains outstanding work before releasing registered storage.

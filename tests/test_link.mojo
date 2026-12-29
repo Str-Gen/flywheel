@@ -10,7 +10,7 @@ from std.testing import _assert_aborts, assert_equal, assert_raises, assert_true
 def check_join() raises:
     # Exercise every nonempty subset of failed completions and the clean
     # path. A preceding enqueue error always wins over a later fence error.
-    for count in [2, 4]:
+    for count in [1, 2, 4]:
         for mask in range(1 << count):
             for enqueue in [False, True]:
                 var visits = List[Int](length=count, fill=0)
