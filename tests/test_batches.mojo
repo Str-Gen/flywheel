@@ -605,6 +605,9 @@ def check_shuffle(
         check(reader.read(requests), requests)
         var after = reader.stats().hint_bytes
         assert_true(after - before <= capacity)
+        if after > before:
+            var early = size - after < _Scatter.BLOCK
+            assert_equal(reader._io.probe_in, 2 if early else 31)
         # Sub-page histories need starts on three quarters of the pages.
         if group < (12 if subpage else 8):
             assert_equal(after, 0)

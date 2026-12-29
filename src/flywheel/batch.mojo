@@ -1516,10 +1516,11 @@ struct _Engine(Movable):
                 if case .some(ref f) = self.files[0]:
                     var groups = history.groups
                     if history.hint(f, slot.samples, self.capacity, self.stats):
-                        # Sampling the just-hinted pages can hide a cold
-                        # interior. Give the ring time to fill those holes.
+                        # Even one unhinted full area can leave many
+                        # random faults after a switch to mapping. A
+                        # short tail may never receive enough requests.
                         var left = history.size - history.hinted
-                        self.probe_in = 2 if left <= _Scatter.BLOCK else 31
+                        self.probe_in = 2 if left < _Scatter.BLOCK else 31
                     if history.groups == groups or (
                         history.subpage and history.hinted
                     ):

@@ -188,8 +188,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   caller. Only the reader thread submits to the queue. While more than
   one area remains after a hint, cache probes include neighbouring pages
   inside the requested range unless the eight sample ranges are warm.
-  Once at most one area remains, auto gives
-  the reads two more groups to finish before checking for a cached shard.
+  Once every full area has an accepted hint, auto gives the reads two
+  more groups to finish before checking for a cached shard. Even one
+  missing full area keeps the usual 31-group interval. A shorter tail
+  may never get enough requests to qualify.
   The history uses at most 512 entries (12 KiB on x86-64). It borrows
   no payload and disappears when the reader changes methods.
 
