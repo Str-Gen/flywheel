@@ -998,19 +998,22 @@ struct FileWindows(Movable):
         if case .some(ref device) = self._device:
             device.fence()
 
-    def stream(mut self, mut consumer: Some[DeviceConsumer]) raises:
-        """Delivers the entire file in order on the attached context.
-
-        Starts at zero, leaves the sequential cursor unchanged and waits
-        for device work before returning. Windows exclude lookahead and
-        padding. Call `attach` before streaming.
+    def stream(
+        mut self, ctx: DeviceContext[], mut consumer: Some[DeviceConsumer]
+    ) raises:
+        """Scans the whole file like `for_each`, with a stateful consumer.
 
         Args:
+            ctx: The attached context. If there is no attachment, this
+                call attaches `ctx` with the default policy.
             consumer: Receives read-only windows up to `window_bytes()`.
 
         Raises:
-            Error: If there is no attachment, a read or transfer fails,
-                the consumer raises or a wait fails.
+            Error: If a different context is attached, attachment fails,
+                a read, transfer or wait fails, or the consumer raises.
+
+        Safety:
+            Follow the rules of `for_each` in `consume`.
         """
 
         def deliver(
@@ -1018,7 +1021,7 @@ struct FileWindows(Movable):
         ) raises {mut consumer}:
             consumer.consume(ctx, offset, data)
 
-        self._deliver(deliver)
+        self.for_each(ctx, deliver)
 
     def for_each(
         mut self,

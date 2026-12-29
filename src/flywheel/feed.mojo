@@ -1,14 +1,78 @@
 """Device delivery for one or more consumers of the same BatchReader."""
 
 from std.os import abort
-from max.gpu.host import DeviceContext, DeviceEvent
+from max.gpu.host import DeviceBuffer, DeviceContext, DeviceEvent
 
 from ._binding import Binding, Bytes, Upload, join_pair
-from .batch import BatchReader, Sample, SampleInfo, _Slot
+from .batch import BatchReader, _Slot
 from .method import TransferKind
+from .sample import Sample, SampleInfo
 
 
-comptime _Body = def(DeviceContext[], List[SampleInfo], Bytes) raises -> None
+struct DeviceBatch[origin: ImmOrigin](Copyable, Sized):
+    """Packed device bytes and their boundaries in request order.
+
+    This is the device counterpart of `Batch`. The compiler ends the
+    borrow of `samples` when the callback returns. It cannot do so for
+    the device buffer.
+
+    Parameters:
+        origin: The lifetime of the sample boundaries.
+
+    Safety:
+        Queue every use of `bytes` and its slices on the callback's
+        context before returning. Never write to or retain them.
+    """
+
+    var bytes: DeviceBuffer[.uint8]
+    """The packed payload, with no gaps between consecutive samples."""
+    var samples: ImmSpan[SampleInfo, Self.origin]
+    """One entry per request, including duplicates and empty ranges."""
+
+    def __init__(
+        out self,
+        bytes: DeviceBuffer[.uint8],
+        samples: ImmSpan[SampleInfo, Self.origin],
+    ):
+        """Describes a packed device buffer.
+
+        Args:
+            bytes: The payload of every sample in order.
+            samples: Boundaries that lie within `bytes`.
+        """
+        self.bytes = bytes
+        self.samples = samples
+
+    def __len__(self) -> Int:
+        """Counts logical samples.
+
+        Returns:
+            The number of requests in this batch.
+        """
+        return len(self.samples)
+
+    def __getitem__(self, i: Int) raises -> DeviceBuffer[.uint8]:
+        """Slices one sample out of the packed buffer without a copy.
+
+        Args:
+            i: The zero-based position in request order.
+
+        Returns:
+            A possibly empty view on the same device stream.
+
+        Raises:
+            Error: If the runtime cannot create the view.
+
+        Preconditions:
+            The index satisfies `0 <= i < len(self)`.
+        """
+        var part = self.samples[i]
+        return self.bytes.create_sub_buffer[.uint8](part.start, part.count)
+
+
+comptime _Body = def[o: ImmOrigin](
+    DeviceContext[], DeviceBatch[o]
+) raises -> None
 
 
 struct _Stage(Movable):
@@ -44,10 +108,11 @@ struct _Stage(Movable):
         mut self, ctx: DeviceContext[], up: DeviceContext[], body: Some[_Body]
     ) raises:
         var n = self.host.used
+        var samples = Span(self.host.samples).as_imm()
         if case .some(ref upload) = self.device:
 
             def consume(dst: Bytes) raises {imm}:
-                body(ctx, self.host.samples, dst)
+                body(ctx, DeviceBatch(dst, samples))
 
             upload.send(
                 ctx, up, self.host.storage[].bytes()[:n], self.ready, consume
@@ -56,13 +121,10 @@ struct _Stage(Movable):
             guard case .shared(ref pages) = self.binding.pages else:
                 raise Error("Missing shared registration")
             if n == len(pages):
-                body(ctx, self.host.samples, pages)
+                body(ctx, DeviceBatch(pages, samples))
             else:
-                body(
-                    ctx,
-                    self.host.samples,
-                    pages.create_sub_buffer[.uint8](0, n),
-                )
+                var part = pages.create_sub_buffer[.uint8](0, n)
+                body(ctx, DeviceBatch(part, samples))
             # Shared storage must outlive the last consumer kernel too.
             ctx.stream().record_event(self.ready)
         self.busy = True
@@ -202,8 +264,7 @@ struct BatchFeed(Movable):
         Args:
             reader: An idle reader whose maximum batch fits each slot.
             requests: Samples in delivery order.
-            body: Callback receiving the context, borrowed boundaries
-                and read-only device bytes for this batch.
+            body: Callback receiving the context and this `DeviceBatch`.
 
         Raises:
             Error: If preparation, submission or the callback fails.
@@ -296,9 +357,8 @@ struct BatchFeed(Movable):
         """Enqueues the prepared batch and calls its consumer once.
 
         Args:
-            body: Callback receiving the context, borrowed boundaries
-                and read-only device bytes. Enqueue all uses on that
-                context before returning.
+            body: Callback receiving the context and a `DeviceBatch`.
+                Enqueue all uses on that context before returning.
 
         Raises:
             Error: If no batch is prepared, submission fails or the
@@ -353,8 +413,8 @@ struct BatchFeed(Movable):
             requests: Samples in delivery order.
             batch_size: Positive number of samples per group, up to the
                 reader's sample limit.
-            body: Callback receiving the context, borrowed boundaries
-                and read-only device bytes for each group.
+            body: Callback receiving the context and a `DeviceBatch` for
+                each group.
 
         Raises:
             Error: If the group size is invalid, delivery fails, the

@@ -64,7 +64,7 @@ def measure[
         else:
             ref device = rebind[DeviceContext[]](ctx)
             var sink = Checksum(device)
-            src.stream(sink)
+            src.stream(device, sink)
             total = sink.read(device)
         var elapsed = perf_counter_ns() - start
         var cpu_us = external_call["clock", Int]() - cpu_start

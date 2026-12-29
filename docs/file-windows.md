@@ -167,7 +167,7 @@ If `enqueue` itself is the last use of `src`, Mojo can destroy it before
 the next kernel is queued. A call to `ctx.synchronize()` alone does not
 keep `src` alive.
 
-`for_each(ctx, body)` and `stream(consumer)` do all of this for a whole file,
+`for_each(ctx, body)` and `stream(ctx, consumer)` do all of this for a whole file,
 at most `window_bytes()` at a time, even with `mmap`.
 When a file fits in one window and is at most 8 MiB, the first
 scan keeps its upload for repeat scans. This retains one file's worth

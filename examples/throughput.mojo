@@ -114,7 +114,7 @@ def measure[
         else:
             ref ctx = rebind[DeviceContext[]](context)
             var sink = Checksum(ctx)
-            file.stream(sink)
+            file.stream(ctx, sink)
             value = sink.read(ctx)
         var elapsed = perf_counter() - t
         if i and value != first:

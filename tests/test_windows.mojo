@@ -140,14 +140,22 @@ def gpu(path: String, mode: ReadMethod, share: Bool) raises:
         assert_true(src.transfer_kind() == .shared)
     var sink = Collect(src.size())
     with assert_raises(contains="Consumer stopped"):
-        src.stream(sink)
+        src.stream(ctx, sink)
     assert_equal(sink.received, 2 * _WIDTH)
     check(Span(sink.bytes)[: sink.received], 0)
     sink.received = 0
     sink.stop = False
-    src.stream(sink)
+    src.stream(ctx, sink)
     assert_equal(sink.received, src.size())
     check(Span(sink.bytes), 0)
+    # Both whole-file scans attach a new source and reject another stream.
+    var fresh = FileWindows(path, method=mode, window_bytes=_WIDTH)
+    sink.received = 0
+    fresh.stream(ctx, sink)
+    assert_equal(sink.received, fresh.size())
+    check(Span(sink.bytes), 0)
+    with assert_raises(contains="different device context"):
+        fresh.stream(DeviceContext(), sink)
     var host = List[UInt8](length=src.size(), fill=0)
     var i = 3
     while i < src.size():

@@ -4,15 +4,15 @@ from std.sys import argv
 from std.sys.info import CompilationTarget
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceContext
 
 from flywheel import (
     BatchFeed,
     BatchReader,
+    DeviceBatch,
     HostWindow,
     ReadMethod,
     Sample,
-    SampleInfo,
     TransferKind,
 )
 from test_batches import byte_at, check, quarter_pass, size, write
@@ -46,23 +46,26 @@ def exercise(
 
     def consume(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut output, mut pos, mut seen, imm}:
         var used = 0
-        for part in parts:
+        for i in range(len(batch)):
+            var part = batch.samples[i]
+            assert_equal(len(batch[i]), part.count)
             assert_equal(part.file, requests[seen].file)
             assert_equal(part.offset, requests[seen].offset)
             assert_equal(part.start, used)
             assert_equal(part.count, requests[seen].count.or_else(-1))
             used += part.count
             seen += 1
-        assert_equal(used, len(data))
+        assert_equal(used, len(batch.bytes))
         assert_true(
-            data.context_unknown() == device.copy().into_unknown_target()
+            batch.bytes.context_unknown() == device.copy().into_unknown_target()
         )
         if used:
-            device.enqueue_copy(Span(output)[1 + pos : 1 + pos + used], data)
+            device.enqueue_copy(
+                Span(output)[1 + pos : 1 + pos + used], batch.bytes
+            )
             pos += used
             if cancel:
                 raise Error("stop after copy")
@@ -93,17 +96,38 @@ def exercise(
     print("feed", mode, feed.transfer_kind(), slots, pos)
 
 
+def slices(ctx: DeviceContext[], paths: List[String]) raises:
+    # Reverse the samples to prove each slice starts at its own boundary.
+    var reader = BatchReader(paths.copy(), max_bytes=128)
+    var feed = BatchFeed(ctx, reader)
+    var output = List[Byte](length=96, fill=0)
+
+    def reverse(
+        device: DeviceContext[], batch: DeviceBatch[_]
+    ) raises {mut output}:
+        assert_equal(len(batch), 3)
+        assert_equal(len(batch[1]), 0)
+        device.enqueue_copy(Span(output)[:64], batch[2])
+        device.enqueue_copy(Span(output)[64:], batch[0])
+
+    var requests = [Sample(1, 5, 32), Sample(2, 9, 0), Sample(3, 7, 64)]
+    feed.for_each(reader, requests, 3, reverse)
+    for i in range(64):
+        assert_equal(output[i], byte_at(3, 7 + i))
+    for i in range(32):
+        assert_equal(output[64 + i], byte_at(1, 5 + i))
+
+
 def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
     var reader = BatchReader(paths.copy(), max_bytes=128)
     var output = List[Byte](length=128, fill=0)
 
     def receive(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut output}:
         # The consuming helper drops the feed before returning.
-        device.enqueue_copy(Span(output), data)
+        device.enqueue_copy(Span(output), batch.bytes)
 
     def finish(var feed: BatchFeed) raises {mut reader, imm receive}:
         feed.send(reader, [Sample(1, 0, 128)], receive)
@@ -131,11 +155,10 @@ def lost_wait(
 
     def receive(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {imm output}:
         # The caller owns output through the final drain of this feed.
-        device.enqueue_copy(output, data)
+        device.enqueue_copy(output, batch.bytes)
 
     def interrupt(var other: BatchReader) raises {mut feed, mut reader}:
         # Start a real pair of reads in the second slot, then inject the
@@ -179,19 +202,17 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
 
     def outer(
         ca: DeviceContext[],
-        first: List[SampleInfo],
-        x: DeviceBuffer[.uint8],
+        first: DeviceBatch[_],
     ) raises {mut a, mut b, mut right, imm}:
         def inner(
             cb: DeviceContext[],
-            second: List[SampleInfo],
-            y: DeviceBuffer[.uint8],
+            second: DeviceBatch[_],
         ) raises {mut a, mut b, imm}:
-            assert_equal(first[0].file, 1)
-            assert_equal(second[0].file, 2)
+            assert_equal(first.samples[0].file, 1)
+            assert_equal(second.samples[0].file, 2)
             # Keep both destinations through both drains.
-            ca.enqueue_copy(Span(a), x)
-            cb.enqueue_copy(Span(b), y)
+            ca.enqueue_copy(Span(a), first.bytes)
+            cb.enqueue_copy(Span(b), second.bytes)
             if stop:
                 raise Error("nested stop")
 
@@ -231,11 +252,10 @@ def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
 
     def collect(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut result}:
-        assert_equal(len(data), len(result))
-        device.enqueue_copy(Span(result), data)
+        assert_equal(len(batch.bytes), len(result))
+        device.enqueue_copy(Span(result), batch.bytes)
 
     feed.for_each(reader, [Sample(2, 13, 64), Sample(2, 77, 64)], 2, collect)
     for i in range(len(result)):
@@ -263,14 +283,13 @@ def following_files(
 
     def collect(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut result}:
-        assert_equal(len(data), len(result))
-        assert_equal(parts[0].file, 1)
-        assert_equal(parts[1].file, 2)
+        assert_equal(len(batch.bytes), len(result))
+        assert_equal(batch.samples[0].file, 1)
+        assert_equal(batch.samples[1].file, 2)
         # SAFETY: cancel drains this copy before inspecting the result.
-        device.enqueue_copy(Span(result), data)
+        device.enqueue_copy(Span(result), batch.bytes)
 
     feed.prepare(reader, a, following=b)
     assert_equal(reader.stats().reads, 2)
@@ -310,14 +329,15 @@ def reuse_busy_slot(
 
     def collect(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut result, mut pos}:
-        assert_equal(len(parts), 2)
-        assert_equal(len(data), size(1) + size(2))
-        assert_true(len(data) <= len(result) - pos)
-        device.enqueue_copy(Span(result)[pos : pos + len(data)], data)
-        pos += len(data)
+        assert_equal(len(batch), 2)
+        assert_equal(len(batch.bytes), size(1) + size(2))
+        assert_true(len(batch.bytes) <= len(result) - pos)
+        device.enqueue_copy(
+            Span(result)[pos : pos + len(batch.bytes)], batch.bytes
+        )
+        pos += len(batch.bytes)
 
     var groups = [
         Sample(1),
@@ -351,16 +371,15 @@ def partial_pass(ctx: DeviceContext[], path: String) raises:
 
     def consume(
         device: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
+        batch: DeviceBatch[_],
     ) raises {mut output, mut seen, imm requests}:
-        assert_equal(len(data), 32 * 4096)
+        assert_equal(len(batch.bytes), 32 * 4096)
         var start = seen * 4096
-        for part in parts:
+        for part in batch.samples:
             assert_equal(part.offset, requests[seen].offset)
             seen += 1
         # The disjoint destinations stay live through the final drain.
-        device.enqueue_copy(Span(output)[start : seen * 4096], data)
+        device.enqueue_copy(Span(output)[start : seen * 4096], batch.bytes)
 
     feed.for_each(reader, requests, 32, consume)
     assert_equal(seen, len(requests))
@@ -380,6 +399,7 @@ def main() raises:
             var path = String(t"{tmp.name}/{i}")
             write(path, i, size(i))
             paths.append(path^)
+        slices(ctx, paths)
         drop_pending(ctx, paths)
         nested(ctx, paths)
         mapped_input(ctx, paths, False)

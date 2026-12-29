@@ -105,8 +105,8 @@ requests. This callback keeps a device copy of the first eight bytes.
 Replace the copy with kernels on the supplied context in a training loop.
 
 ```mojo
-from flywheel import BatchFeed, BatchReader, Sample, SampleInfo
-from max.gpu.host import DeviceBuffer, DeviceContext
+from flywheel import BatchFeed, BatchReader, DeviceBatch, Sample
+from max.gpu.host import DeviceContext
 
 def main() raises:
     var ctx = DeviceContext()
@@ -115,17 +115,17 @@ def main() raises:
     var result = ctx.enqueue_create_buffer[.uint8](8)
 
     def consume(
-        device: DeviceContext[], samples: List[SampleInfo], data: DeviceBuffer[.uint8]
+        device: DeviceContext[], batch: DeviceBatch[_]
     ) raises {imm result}:
-        device.enqueue_copy(result, data)
+        device.enqueue_copy(result, batch.bytes)
 
     feed.for_each(reader, [Sample(0, 0, 4), Sample(0, 4, 4)], 2, consume)
     with result.map_to_host() as values:
         print("first GPU byte:", Int(values[0]))
 ```
 
-The samples share a single packed buffer. Use it only on that stream
-inside the callback. `for_each` waits once at the end. See
+`batch.bytes` is a single packed buffer, and `batch[i]` is the slice for
+request i. Use them only on that stream inside the callback. `for_each` waits once at the end. See
 [device delivery](docs/batches.md#device-delivery) for incremental batches.
 
 ## Read a file on the CPU
@@ -297,8 +297,8 @@ upload the next window while the GPU processes this one. Call
 
 If the work has its own reusable state, put it in a struct that implements
 `DeviceConsumer`. It has one method, `consume(mut self, ctx, offset, data)`,
-with the same argument types as `convert`. Then call `src.attach(ctx)` and
-`src.stream(consumer)`. [The checksum example](examples/throughput.mojo) does
+with the same argument types as `convert`. Then call
+`src.stream(ctx, consumer)`, which attaches the GPU like `for_each`. [The checksum example](examples/throughput.mojo) does
 this.
 
 Neither call includes lookahead. If records can cross windows, use `select`,
@@ -467,8 +467,9 @@ original `file` and `offset`, the packed `start` and the byte `count`.
 
 **`BatchFeed(ctx, reader, *, slots=2, share=False, overlap=True)`**
 
-The callback receives `(ctx, samples, data)`. Its arguments are
-`DeviceContext[]`, `List[SampleInfo]` and `DeviceBuffer[.uint8]`.
+The callback receives `(ctx, batch)`. Declare them as `DeviceContext[]` and
+`DeviceBatch[_]`. Like a `Batch`, a `DeviceBatch` has `bytes`, `samples`,
+`len()` and `batch[i]`, but its bytes are a `DeviceBuffer[.uint8]`.
 
 | Member | What it does |
 | --- | --- |
@@ -496,7 +497,7 @@ The callback receives `(ctx, samples, data)`. Its arguments are
 | `use_mapping()` | Switch to `mmap` for sparse access |
 | `for_each(ctx, body)` | Call `body(ctx, offset, data)` for every window |
 | `attach(ctx, *, share=False, overlap=True)` | Connect a GPU |
-| `stream(consumer)` | Send the whole file through a `DeviceConsumer` |
+| `stream(ctx, consumer)` | Do the same with a `DeviceConsumer` struct |
 | `prefetch(pos)` | Select a window and start uploading it when it is pinned |
 | `enqueue(pos, count)` | Get part of the current window as a device buffer |
 | `prepare_next()` | Read the next window now, for `pread` |

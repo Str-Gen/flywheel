@@ -79,6 +79,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
         else:
             self = Self(_unregistered=ctx, count=count)
 
+    @doc_hidden
     def __init__(
         out self, *, _unregistered: DeviceContext[], count: Int
     ) raises:

@@ -1,18 +1,14 @@
-# expect: identical(origin_of(parts["element"]), origin_of(storage["element"]))
-from max.gpu.host import DeviceBuffer, DeviceContext
-from flywheel import BatchFeed, BatchReader, Sample, SampleInfo
+# expect: identical(origin_of(batch.origin), origin_of(storage["element"]))
+from max.gpu.host import DeviceContext
+from flywheel import BatchFeed, BatchReader, DeviceBatch, Sample, SampleInfo
 
 
 def main() raises:
     var storage = List[SampleInfo]()
     var saved = ImmSpan(storage)
 
-    def hold(
-        ctx: DeviceContext[],
-        parts: List[SampleInfo],
-        data: DeviceBuffer[.uint8],
-    ) raises {mut saved}:
-        saved = Span(parts)
+    def hold(ctx: DeviceContext[], batch: DeviceBatch[_]) raises {mut saved}:
+        saved = batch.samples
 
     var reader = BatchReader(["input.bin"])
     var feed = BatchFeed(DeviceContext(), reader)

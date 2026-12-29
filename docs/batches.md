@@ -128,7 +128,9 @@ no CPU result slots.
 
 `feed.for_each(reader, requests, batch_size, body)` calls the body on
 consecutive groups including a final short group, then waits for queued
-work. Empty samples still appear. For an unbounded sampler, use
+work. Define `body(ctx: DeviceContext[], batch: DeviceBatch[_]) raises`.
+Use `batch.bytes` for the whole packed buffer or `batch[i]` for one
+sample. Empty samples still appear. For an unbounded sampler, use
 `feed.send(reader, requests, body)` once per batch. Call
 `feed.synchronize()` before inspecting results or releasing resources
 used by queued work. Dropping the feed drains outstanding work. Do not

@@ -210,6 +210,7 @@ struct DeviceLink[dtype: DType](Movable):
         self._from_a = None
         self._from_b = None
 
+    @doc_hidden
     def __init__(out self, *, _like: Self):
         """Reuses a link's contexts and policy with empty staging pools.
 
