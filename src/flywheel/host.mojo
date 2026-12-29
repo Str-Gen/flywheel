@@ -49,12 +49,16 @@ struct HostWindow[dtype: DType](Movable, Sized):
     var _backing: _Backing[Self.dtype]
     var _count: Int
 
-    def __init__(out self, ctx: DeviceContext[], count: Int) raises:
+    @staticmethod
+    def _byte_size(count: Int) raises -> Int:
         comptime item = size_of[Scalar[Self.dtype]]()
         comptime assert item > 0
         if count <= 0 or count > Int.max // item:
             raise Error("Invalid host staging length")
-        var memory = Region(-1, count * item)
+        return count * item
+
+    def __init__(out self, ctx: DeviceContext[], count: Int) raises:
+        var memory = Region(-1, Self._byte_size(count))
         memory.prefer_large_pages()
         var binding = Binding(ctx, memory.bytes(), share=False)
         if binding.registered():
@@ -66,6 +70,8 @@ struct HostWindow[dtype: DType](Movable, Sized):
     def __init__(
         out self, *, _unregistered: DeviceContext[], count: Int
     ) raises:
+        # MAX converts the element count to bytes during allocation.
+        _ = Self._byte_size(count)
         self._backing = .buffer(
             _unregistered.enqueue_create_host_buffer[Self.dtype](count)
         )

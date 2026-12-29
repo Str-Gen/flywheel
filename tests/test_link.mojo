@@ -300,6 +300,9 @@ def staging(ctx: DeviceContext[]) raises:
         _ = HostWindow[.uint64](ctx, Int.max)
     with assert_raises(contains="length"):
         _ = HostWindow[.uint8](ctx, -1)
+    for invalid in [0, -1, Int.max // 8 + 1]:
+        with assert_raises(contains="length"):
+            _ = HostWindow[.uint64](_unregistered=ctx, count=invalid)
     var other = DeviceContext()
     var gpu = ctx.enqueue_create_buffer[.uint32](64)
     with assert_raises(contains="different stream"):
