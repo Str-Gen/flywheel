@@ -572,6 +572,52 @@ def short_shuffle(pages_per_record: Int) raises:
             assert_equal(pages, 48 if group < 16 else 2)
 
 
+def quarter_pass(path: String) raises -> Tuple[BatchReader, List[Sample]]:
+    # A scattered quarter of this shard touches at most 38 of the 128
+    # pages in each area. Force the same history on any buffered ring.
+    comptime page = _Scatter.PAGE
+    comptime length = 4096 * page
+    write(path, 0, length)
+    var reader = BatchReader([path.copy()], method=.uring, max_bytes=512 << 10)
+    reader._io.scatter = _Scatter(length)
+    var requests = List[Sample](capacity=1024)
+    for i in range(1024):
+        var pair = (i // 2 * 1031) % 2048
+        requests.append(Sample(0, (pair * 2 + i % 2) * page, page))
+    return reader^, requests^
+
+
+def hint_budget() raises:
+    comptime page = _Scatter.PAGE
+    var history = _Scatter(4096 * page)
+    history.seen = 1024
+    assert_equal(history._broad_budget(0), 0)
+    assert_true(history._broad_budget(1) < _Scatter.BLOCK)
+    assert_equal(history._broad_budget(64), 512 * page)
+    history.hinted = _Scatter.BLOCK
+    assert_equal(history._broad_budget(64), 384 * page)
+    assert_equal(history._broad_budget(1), 0)
+    assert_equal(
+        history._broad_budget(Int.max), _Scatter.PER_GROUP * _Scatter.BLOCK
+    )
+    history.hinted = history.size - _Scatter.BLOCK
+    assert_equal(history._broad_budget(511), 120 * page)
+    assert_true(history._broad_budget(512) >= _Scatter.BLOCK)
+
+
+def partial_pass(path: String) raises:
+    var reader, requests = quarter_pass(path)
+    var seen = 0
+
+    def consume(batch: Batch[_]) raises {mut seen, imm requests}:
+        check(batch, Span(requests)[seen : seen + 32])
+        seen += len(batch)
+
+    reader.for_each(requests, 32, consume)
+    assert_equal(seen, len(requests))
+    assert_equal(reader.stats().hint_bytes, 0)
+
+
 def localized_shuffle(path: String, size: Int) raises:
     comptime page = _Scatter.PAGE
     var reader = BatchReader([path.copy()], method=.uring)
@@ -942,6 +988,7 @@ def main() raises:
         cached_choice()
         short_shuffle(1)
         short_shuffle(2)
+        hint_budget()
         fallback(paths)
         cold_ranges(paths)
         reuse_history()
@@ -964,6 +1011,7 @@ def main() raises:
         for mode in modes:
             if mode == .uring:
                 cold_shuffle(String(t"{tmp.name}/shuffle"))
+                partial_pass(String(t"{tmp.name}/partial"))
             if mode == .direct:
                 direct_revisit(paths)
             collisions(paths, mode)

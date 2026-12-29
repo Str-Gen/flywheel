@@ -15,7 +15,7 @@ from flywheel import (
     SampleInfo,
     TransferKind,
 )
-from test_batches import byte_at, check, size, write
+from test_batches import byte_at, check, quarter_pass, size, write
 
 
 def exercise(
@@ -345,6 +345,34 @@ def reuse_busy_slot(
             pos += 1
 
 
+def partial_pass(ctx: DeviceContext[], path: String) raises:
+    var reader, requests = quarter_pass(path)
+    var feed = BatchFeed(ctx, reader)
+    var output = List[Byte](length=len(requests) * 4096, fill=0)
+    var seen = 0
+
+    def consume(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {mut output, mut seen, imm requests}:
+        assert_equal(len(data), 32 * 4096)
+        var start = seen * 4096
+        for part in parts:
+            assert_equal(part.offset, requests[seen].offset)
+            seen += 1
+        # The disjoint destinations stay live through the final drain.
+        device.enqueue_copy(Span(output)[start : seen * 4096], data)
+
+    feed.for_each(reader, requests, 32, consume)
+    assert_equal(seen, len(requests))
+    assert_equal(reader.stats().hint_bytes, 0)
+    for i in range(len(requests)):
+        for j in range(4096):
+            if output[i * 4096 + j] != byte_at(0, requests[i].offset + j):
+                raise Error(t"wrong byte at sample {i}, offset {j}")
+
+
 def main() raises:
     var ctx = DeviceContext()
     var tmp = TemporaryDirectory()
@@ -370,6 +398,7 @@ def main() raises:
                 modes.append(ReadMethod.parse(arg))
         for mode in modes:
             if mode == .uring:
+                partial_pass(ctx, String(t"{tmp.name}/partial"))
                 var output = HostWindow[.uint8](ctx, 128)
                 lost_wait(ctx, paths, output.span())
             for slots in [1, 2, 3]:

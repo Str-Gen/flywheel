@@ -245,6 +245,7 @@ struct BatchFeed(Movable):
         following: ImmSpan[Sample, _],
         *,
         hinted: Bool,
+        remaining: Int = Int.max,
     ) raises -> Bool:
         """Prepare this group and report whether we hinted the next one."""
         if self._failed:
@@ -277,7 +278,9 @@ struct BatchFeed(Movable):
                 if case .some({consumed = .some(ref done)}) = stage.device:
                     self._up.stream().enqueue_wait_for(done)
                 stage.busy = False
-            reader._io.start(stage.host, requests, hinted=advised)
+            reader._io.start(
+                stage.host, requests, hinted=advised, remaining=remaining
+            )
             reader._io.finish(stage.host)
             self._prepared = True
             return ahead
@@ -359,7 +362,11 @@ struct BatchFeed(Movable):
             var end = i + min(len(requests) - i, batch_size)
             var limit = end + min(len(requests) - end, batch_size)
             hinted = self._prepare(
-                reader, requests[i:end], requests[end:limit], hinted=hinted
+                reader,
+                requests[i:end],
+                requests[end:limit],
+                hinted=hinted,
+                remaining=len(requests) - end,
             )
             self.consume(body)
         self.synchronize()

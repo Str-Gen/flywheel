@@ -126,6 +126,7 @@ struct _Scatter(Movable):
     comptime BLOCK = 128 * Self.PAGE
     comptime PER_GROUP = 8
     comptime EARLY_GROUPS = 8
+    comptime _LOCAL_PAGES = 48
     var size: Int
     var subpage: Bool
     var areas: List[_Area]
@@ -260,16 +261,30 @@ struct _Scatter(Movable):
             (self.groups <= 16 and self.demand <= self.seen * Self.PAGE)
             or self.demand == self.seen * 2 * Self.PAGE
         ):
-            return limit, 48
+            return limit, Self._LOCAL_PAGES
         if self.seen * 3 >= pages or (short and self.seen * 4 >= pages):
             return limit, 2
         if self.demand * 8 <= self.size:
             # A shuffle confined to a narrow part of the shard can be
             # dense locally. Require 48 of this area's 128 start pages.
-            return limit, 48
+            return limit, Self._LOCAL_PAGES
         if self.groups <= 16:
             limit = Self.BLOCK
         return min(limit, 4 * self.demand - self.hinted), 2
+
+    def _broad_budget(self, remaining: Int) -> Int:
+        # In for_each each remaining request can add at most one observed
+        # start page. Individual calls have no known end (Int.max).
+        var pages = ceildiv(self.size, Self.PAGE)
+        var limit = Self.PER_GROUP * Self.BLOCK
+        if remaining >= ceildiv(3 * pages, 8) - self.seen:
+            return limit
+        # Scale the total allowance from zero at a quarter of the pages
+        # to the file size at three eighths. Crossing the lower threshold
+        # by one request must not suddenly warm the whole shard.
+        var starts = self.seen + remaining
+        var allowed = 2 * (4 * starts - pages) * Self.PAGE
+        return min(limit, max(0, allowed - self.hinted))
 
     def hint(
         mut self,
@@ -278,6 +293,7 @@ struct _Scatter(Movable):
         samples: ImmSpan[SampleInfo, _],
         capacity: Int,
         mut stats: BatchStats,
+        remaining: Int,
     ) -> Bool:
         # All nonempty ranges have been validated against this file.
         if len(samples) < 32 or self.size != size or self.hinted == self.size:
@@ -287,6 +303,12 @@ struct _Scatter(Movable):
         var budget = min(capacity, allowance)
         if budget < Self.BLOCK:
             return False
+        if required < Self._LOCAL_PAGES:
+            var broad = self._broad_budget(remaining)
+            if broad < Self.BLOCK:
+                required = Self._LOCAL_PAGES
+            else:
+                budget = min(budget, broad)
         var selected = Array[Int, Self.PER_GROUP](fill=0)
         var jobs = 0
         for sample in group:

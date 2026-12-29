@@ -192,6 +192,14 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
     The same local threshold applies for the first 16 groups if
     requests average at most 4 KiB per new start page and cover at
     most a quarter of the pages.
+    In both CPU and device `for_each`, each remaining request can add
+    at most one new start page. When even that many starts plus the
+    observed ones cover at most a quarter of the pages, the reader
+    keeps the local threshold. Between a quarter and three eighths of the
+    pages, the total allowance for broader hints increases linearly
+    from zero to the file size. The per-group limits still apply.
+    This uses only the count of remaining requests. Individual `read`,
+    `submit` and `prepare` calls leave the length of the pass unknown.
     For aligned 8 KiB records, neighbouring starts are two pages apart.
     The local threshold applies until starts cover more than a quarter
     of the pages, which takes half the records in a packed file.

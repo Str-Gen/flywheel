@@ -1131,33 +1131,29 @@ struct _Engine(Movable):
                     )
         if case .some(ref queue) = self.queue:
             queue.submit()
-            if case .some(ref history) = self.scatter:
-                if case .some(ref f) = self.files[0]:
-                    var groups = history.groups
-                    if history.hint(
-                        f.handle.fd(),
-                        f.size,
-                        slot.samples,
-                        self.capacity,
-                        self.stats,
-                    ):
-                        # Even one unhinted full area can leave many
-                        # random faults after a switch to mapping. A
-                        # short tail may never receive enough requests.
-                        var left = history.size - history.hinted
-                        self.probe_in = 2 if left < _Scatter.BLOCK else 31
-                    if history.groups == groups:
-                        # The first repeat can mean a small working set.
-                        # Check for cached ranges once when we stop
-                        # issuing exact hints, before widening any.
-                        if self.advise and 0 < groups <= _Scatter.EARLY_GROUPS:
-                            self.probe_in = 0
-                        self.advise = False
-                    elif history.subpage and history.hinted:
-                        self.advise = False
-        if self.method == .direct or self.advise:
-            if case .some(ref history) = self.reuse:
-                history.mark(slot.samples)
+
+    def _warm_shard(mut self, samples: ImmSpan[SampleInfo, _], remaining: Int):
+        """Check for a dense shuffle while the queue reads this group."""
+        guard case .some(ref history) = self.scatter else:
+            return
+        guard case .some(ref f) = self.files[0] else:
+            return
+        var groups = history.groups
+        if history.hint(
+            f.handle.fd(), f.size, samples, self.capacity, self.stats, remaining
+        ):
+            # Even one unhinted full area can leave many random faults
+            # after a switch to mapping. A short tail may never qualify.
+            var left = history.size - history.hinted
+            self.probe_in = 2 if left < _Scatter.BLOCK else 31
+        if history.groups == groups:
+            # The first repeat can mean a small working set. Check once
+            # when we stop issuing exact hints, before widening any.
+            if self.advise and 0 < groups <= _Scatter.EARLY_GROUPS:
+                self.probe_in = 0
+            self.advise = False
+        elif history.subpage and history.hinted:
+            self.advise = False
 
     def plan(
         mut self,
@@ -1185,6 +1181,7 @@ struct _Engine(Movable):
         requests: ImmSpan[Sample, _],
         *,
         hinted: Bool = False,
+        remaining: Int = Int.max,
     ) raises:
         """Issue the planned group once its destination is writable."""
         slot.samples.clear()
@@ -1203,6 +1200,10 @@ struct _Engine(Movable):
             slot.samples.clear()
             slot.used = 0
             self._issue(slot, requests)
+        self._warm_shard(slot.samples, remaining)
+        if self.method == .direct or self.advise:
+            if case .some(ref history) = self.reuse:
+                history.mark(slot.samples)
         if self.cached.measuring:
             self.cached.submit_ns = perf_counter_ns() - t
 
@@ -1312,6 +1313,7 @@ struct BatchReader(Movable):
         *,
         keep: Bool = False,
         overlap: Bool = False,
+        remaining: Int = Int.max,
     ) raises:
         self._idle()
         if not keep:
@@ -1320,7 +1322,7 @@ struct BatchReader(Movable):
         var index = self._next_slot()
         if index == len(self._slots):
             self._slots.append(_Slot(self._io.capacity, allow_view=True))
-        self._io.start(self._slots[index], requests)
+        self._io.start(self._slots[index], requests, remaining=remaining)
         self._pending = True
 
     def submit(mut self, requests: ImmSpan[Sample, _]) raises:
@@ -1457,7 +1459,11 @@ struct BatchReader(Movable):
         for i in range(0, len(requests), batch_size):
             var end = i + min(batch_size, len(requests) - i)
             if not self._pending:
-                self._start(requests[i:end], overlap=end < len(requests))
+                self._start(
+                    requests[i:end],
+                    overlap=end < len(requests),
+                    remaining=len(requests) - end,
+                )
             if self._io.cached.measuring:
                 # The previous callback is on the path to this result. A
                 # worker competing for the same cores can make the callback
@@ -1467,7 +1473,12 @@ struct BatchReader(Movable):
             if self._io.queue and end < len(requests):
                 var limit = end + min(batch_size, len(requests) - end)
                 try:
-                    self.submit(requests[end:limit])
+                    self._start(
+                        requests[end:limit],
+                        keep=True,
+                        overlap=True,
+                        remaining=len(requests) - limit,
+                    )
                 except e:
                     # Preserve the same completed prefix as synchronous I/O.
                     body(self.current())
