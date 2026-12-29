@@ -282,6 +282,31 @@ eviction can work. Large shuffled trials omit the default window
 control when it would repeatedly reread whole windows. The separate
 open/size/close probe uses groups of up to 32 files.
 
+### First use in a fresh process
+
+The full comparison warms the process when it checks the input. To
+measure a new reader's first use on cached files, run each case in a
+fresh Linux process.
+
+```sh
+mkdir -p build
+pixi run --locked mojo build -O3 --target-accelerator=none -I src -I deps/io_uring examples/bench_open.mojo -o build/first
+build/first build 64 4096 64
+build/first build 64 4096 64 32
+build/first build 1024 65536 64 --overlap
+```
+
+Give a directory, file count, bytes per file and group size. The
+optional last number sets `max_open`. Append `--overlap` to use
+`for_each`. Each launch writes fresh, fixed-size files in sequence.
+Three timed passes use the same reader. A fourth, untimed pass checks
+every byte and boundary and supplies a reference for all three sums.
+The benchmark reports construction separately. The first and slowest
+group times include checksumming. Group indices start at zero.
+`fd_slots` is the size of the process descriptor table from Linux
+`/proc/self/status`, including unused entries. `opens` counts this
+reader's successful opens during that pass.
+
 ### Single-file control
 
 ```sh
