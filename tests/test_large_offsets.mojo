@@ -39,7 +39,7 @@ def batches(path: String, other: String, method: ReadMethod) raises:
     var reader = BatchReader(
         [path.copy(), other.copy()],
         method=method,
-        max_bytes=32,
+        batch_bytes=32,
         max_open=1,
         depth=1,
     )
@@ -62,7 +62,7 @@ def batches(path: String, other: String, method: ReadMethod) raises:
     for i in range(len(mixed)):
         assert_equal(batch.samples[i].offset, mixed[i].offset)
         assert_equal(len(batch[i]), mixed[i].count.or_else(-1))
-    with assert_raises(contains="max_bytes"):
+    with assert_raises(contains="batch_bytes"):
         _ = reader.read([Sample(0)])
     with assert_raises(contains="file 0"):
         _ = reader.read([Sample(0, _END - 1, 2)])

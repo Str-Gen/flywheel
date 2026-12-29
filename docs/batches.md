@@ -40,7 +40,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 
 ## Limits
 
-- `max_bytes` defaults to 8 MiB per slot, up to 1 GiB. Even one oversized
+- `batch_bytes` defaults to 8 MiB per slot, up to 1 GiB. Even one oversized
   sample raises. Split it explicitly or use `FileWindows`. No padding
   appears between samples. Reads go to disjoint final positions. Adjacent
   ranges with adjacent output merge without reading gaps.
@@ -71,7 +71,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   When one merged read supplies the entire CPU batch, the result borrows
   that interval directly. Otherwise it copies the selected ranges to
   their packed positions. Device feeds always fill their own host slots.
-  The mapping covers up to 32 times `max_bytes`, capped at 256 MiB unless
+  The mapping covers up to 32 times `batch_bytes`, capped at 256 MiB unless
   one slot is larger, in which case it can cover one slot. Allow up to
   one page each for the unaligned start and end. Touched file pages
   can count toward resident memory until reclaimed. Changing files or
@@ -119,8 +119,12 @@ on a partially consumed shard.
 
 ## Device delivery
 
-Create a `BatchFeed(ctx, reader)` once per device. Its two alternating
-slots each reserve `reader.max_bytes()` bytes of host memory and up to
+For one device, `reader.for_each(ctx, requests, batch_size, body)` creates
+a feed on the first call and drains it before returning. The reader keeps
+its slots until you pass another context, a call raises or you drop the
+reader. To serve several devices or set the options below, create a
+`BatchFeed(ctx, reader)` once per device. Its two alternating
+slots each reserve `reader.batch_bytes()` bytes of host memory and up to
 that many device bytes, plus sample boundaries. Set `slots` from 1 to 16.
 Each feed borrows the same reader for individual calls. It does not own
 another ring or file cache. A reader used only for GPU delivery allocates
@@ -140,7 +144,8 @@ For a training step that waits for several devices, split `send` into
 `feed.prepare(reader, requests)` and `feed.consume(body)`. The first
 call completes the disk reads and returns the reader. The second enqueues
 the upload and invokes the callback. A feed holds at most one prepared
-batch. Use `cancel()` to discard it and drain earlier work. A second
+batch. Use `cancel()` to discard it. Earlier device work stays queued
+until you call `synchronize()`. A second
 `prepare` raises until the first is consumed or cancelled. Synchronizing
 alone preserves prepared input.
 
@@ -149,7 +154,7 @@ When you know the next whole-file group, you can pass
 ring failure the reader can ask the page cache for these files as soon
 as it finishes the current reads. Each feed can name its own next group
 even when another feed uses the reader in between. The advice covers at
-most one batch per call, within `max_bytes`, `max_samples`, `max_open` and
+most one batch per call, within `batch_bytes`, `max_samples`, `max_open` and
 `depth`. A group with indexed ranges, fewer than two requests or too many
 requests for those limits gets no advice. Explicit methods ignore it.
 

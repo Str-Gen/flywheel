@@ -7,4 +7,4 @@ def main() raises:
     var old = reader.read([Sample(0)])[0]
     var other = reader^
     print(old[0])
-    print(other.max_bytes())
+    print(other.batch_bytes())

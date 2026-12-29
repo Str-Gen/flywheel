@@ -201,7 +201,9 @@ struct BatchFeed(Movable):
         self._prepared = False
         self._failed = False
         for _ in range(slots):
-            self._slots.append(_Stage(ctx, self._up, reader.max_bytes(), share))
+            self._slots.append(
+                _Stage(ctx, self._up, reader.batch_bytes(), share)
+            )
         if self.overlaps():
             self._up.enqueue_wait_for(ctx)
 
@@ -327,8 +329,8 @@ struct BatchFeed(Movable):
             # after this feed has drained both GPU streams.
             if stage.host.storage.count() != 1:
                 raise Error("Outstanding read on this slot. Reopen the feed")
-            if reader.max_bytes() > stage.host.storage[].length:
-                raise Error("Reader max_bytes exceeds the feed capacity")
+            if reader.batch_bytes() > stage.host.storage[].length:
+                raise Error("Reader batch_bytes exceeds the feed capacity")
             reader._io.plan(requests)
             # Start fetching the current files first. The page cache can
             # work on both groups even while the GPU owns this slot.
@@ -377,14 +379,13 @@ struct BatchFeed(Movable):
             self._drain_on_error()
             raise e^
 
-    def cancel(mut self) raises:
-        """Discards any prepared batch and drains previous work.
+    def cancel(mut self):
+        """Discards a prepared batch without waiting for the device.
 
-        Raises:
-            Error: If a stream wait fails.
+        Does nothing when there is no prepared batch. Work from earlier
+        batches stays queued. Call `synchronize` to wait for it.
         """
         self._prepared = False
-        self.synchronize()
 
     def _drain_on_error(mut self):
         try:

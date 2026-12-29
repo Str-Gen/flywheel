@@ -61,7 +61,7 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
         method=mode,
         max_open=3,
         depth=depth,
-        max_bytes=32768,
+        batch_bytes=32768,
         max_samples=64,
     )
     with assert_raises():
@@ -141,7 +141,7 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
     check(reader.read(mixed), mixed)
     for _ in range(8):
         var tiny = BatchReader(
-            paths.copy(), method=mode, max_bytes=13, max_open=1, depth=1
+            paths.copy(), method=mode, batch_bytes=13, max_open=1, depth=1
         )
         with assert_raises():
             _ = tiny.read([Sample(1)])
@@ -212,7 +212,7 @@ def cached_choice() raises:
 def collisions(paths: List[String], mode: ReadMethod) raises:
     # Every file would land at the same index with a modulo-only cache.
     var reader = BatchReader(
-        paths.copy(), method=mode, max_open=4, depth=4, max_bytes=65536
+        paths.copy(), method=mode, max_open=4, depth=4, batch_bytes=65536
     )
     var group: List[Sample] = [Sample(1), Sample(5), Sample(9), Sample(13)]
     for _ in range(8):
@@ -326,9 +326,9 @@ def callback_hints(paths: List[String]) raises:
     assert_equal(ahead, 0)
     assert_equal(reader.stats().opens, 4)
 
-    # Account for the prefix against max_bytes when hinting the rest.
+    # Account for the prefix against batch_bytes when hinting the rest.
     var tiny = BatchReader(
-        paths.copy(), max_open=4, depth=4, max_bytes=size(1) + size(2)
+        paths.copy(), max_open=4, depth=4, batch_bytes=size(1) + size(2)
     )
     tiny._io._fallback(Error("ring denied"))
     assert_true(tiny._io.hint_files(group[:2]))
@@ -362,7 +362,9 @@ def hint_eviction(paths: List[String]) raises:
 
 def fallback(paths: List[String]) raises:
     # Exercise the restricted-container path even on machines with rings.
-    var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
+    var reader = BatchReader(
+        paths.copy(), max_open=3, depth=2, batch_bytes=32768
+    )
     reader._io._fallback(Error("ring denied"))
     reader._io.policy.probe_in = 8
     var loose = [Sample(1), Sample(0), Sample(2), Sample(3)]
@@ -464,7 +466,7 @@ def scattered(paths: List[String], mode: ReadMethod) raises:
     # Sort hints in file order. Even a partially merged group must write
     # directly to the correct disjoint sample positions.
     var reader = BatchReader(
-        paths.copy(), method=mode, depth=2, max_bytes=32768
+        paths.copy(), method=mode, depth=2, batch_bytes=32768
     )
     var group: List[Sample] = [
         Sample(1, 2000, 5120),
@@ -713,7 +715,9 @@ def quarter_pass(path: String) raises -> Tuple[BatchReader, List[Sample]]:
     comptime page = _Scatter.PAGE
     comptime length = 4096 * page
     write(path, 0, length)
-    var reader = BatchReader([path.copy()], method=.uring, max_bytes=512 << 10)
+    var reader = BatchReader(
+        [path.copy()], method=.uring, batch_bytes=512 << 10
+    )
     reader._io.policy.scatter = _Scatter(length)
     var requests = List[Sample](capacity=1024)
     for i in range(1024):
@@ -798,7 +802,7 @@ def check_shuffle(
 ) raises:
     comptime page = _Scatter.PAGE
     var width = 1024 if subpage else page
-    var reader = BatchReader([path.copy()], method=.uring, max_bytes=capacity)
+    var reader = BatchReader([path.copy()], method=.uring, batch_bytes=capacity)
     # A refused group must release each selected area for a later retry.
     # Include the partial block at the end of the file.
     var denied = _Scatter(size, subpage=subpage)
@@ -948,7 +952,7 @@ def mapping(paths: List[String]) raises:
     # Even a tiny budget must cover a sample that straddles a page.
     var page = Int(external_call["getpagesize", Int32]())
     var small = BatchReader(
-        paths.copy(), method=.mmap, max_bytes=37, max_open=1
+        paths.copy(), method=.mmap, batch_bytes=37, max_open=1
     )
     for file in [1, 2, 1]:
         for offset in [0, min(page - 1, 4095), size(file) - 37, 17]:
@@ -973,7 +977,7 @@ def mapping(paths: List[String]) raises:
 
 def mapped_view(paths: List[String]) raises:
     var reader = BatchReader(
-        paths.copy(), method=.mmap, max_open=1, max_bytes=37
+        paths.copy(), method=.mmap, max_open=1, batch_bytes=37
     )
     var first = [Sample(0), Sample(1, 2021, 16), Sample(1, 2037, 21)]
     var second = [Sample(2, 15, 36)]
@@ -1018,7 +1022,7 @@ def cached_pipeline(path: String) raises:
     # reads for an early switch. The estimate is capped by depth.
     var runs = [Sample(0, (i + 63) % 64 * width, width) for i in range(48)]
     var jumps = [Sample(0, i * 7 % 64 * width, width) for i in range(48)]
-    var wide = BatchReader([path.copy()], max_bytes=48 * width)
+    var wide = BatchReader([path.copy()], batch_bytes=48 * width)
     assert_equal(wide._io.policy._prefix(runs, 64 * width), (2, 0, 64 * width))
     assert_equal(
         wide._io.policy._prefix(jumps, 64 * width), (48, 0, 64 * width)
@@ -1033,13 +1037,13 @@ def cached_pipeline(path: String) raises:
     wide.submit(runs)
     check(wide.current(), jumps)
     check(wide.finish(), runs)
-    var incremental = BatchReader([path.copy()], max_bytes=2 * width)
+    var incremental = BatchReader([path.copy()], batch_bytes=2 * width)
     for i in range(4):
         var one = [Sample(0, i * 2 * width, 2 * width)]
         check(incremental.read(one), one)
     assert_equal(incremental.method(), ReadMethod.pread)
     assert_equal(incremental.stats().reads, 4)
-    var scan = BatchReader([path.copy()], max_bytes=4 * width)
+    var scan = BatchReader([path.copy()], batch_bytes=4 * width)
     for pos in range(0, 8 * width, 4 * width):
         var run = [Sample(0, pos + i * width, width) for i in range(4)]
         check(scan.read(run), run)
@@ -1049,7 +1053,7 @@ def cached_pipeline(path: String) raises:
 
     # A refused ring still leaves both synchronous methods available.
     # Retry neither the ring nor a mapping that has itself failed.
-    var blocked = BatchReader([path.copy()], max_bytes=48 * width)
+    var blocked = BatchReader([path.copy()], batch_bytes=48 * width)
     blocked._io.policy.probe_in = 31
     blocked._io._fallback(Error("ring denied"))
     blocked.submit(jumps)
@@ -1071,7 +1075,7 @@ def cached_pipeline(path: String) raises:
     var requests = [
         Sample(0, i * 3 % 8 * width, width) for i in range(8 * 72 + 3)
     ]
-    var reader = BatchReader([path.copy()], max_bytes=8 * width)
+    var reader = BatchReader([path.copy()], batch_bytes=8 * width)
     var seen = 0
 
     def consume(batch: Batch[_]) raises {mut seen, imm requests}:
@@ -1089,7 +1093,7 @@ def cached_pipeline(path: String) raises:
 
 def million_records(paths: List[String]) raises:
     # A million indexed samples. Neither reader nor caller retains an epoch.
-    var reader = BatchReader(paths.copy(), max_samples=256, max_bytes=256)
+    var reader = BatchReader(paths.copy(), max_samples=256, batch_bytes=256)
     var requests = [Sample(1, i, 1) for i in range(256)]
     var capacity = 0
     for step in range(4096):
@@ -1144,7 +1148,7 @@ def main() raises:
         million_records(paths)
         for bad in [0, -1, Int.max]:
             with assert_raises():
-                _ = BatchReader([], max_bytes=bad)
+                _ = BatchReader([], batch_bytes=bad)
             with assert_raises():
                 _ = BatchReader([], max_samples=bad)
             with assert_raises():

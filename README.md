@@ -100,18 +100,16 @@ def main() raises:
 
 ### Feed batches to a GPU
 
-Use one feed per device. Pass the same reader to each with disjoint
-requests. This callback keeps a device copy of the first eight bytes.
+Pass a device context first to deliver the batches there. This callback keeps a device copy of the first eight bytes.
 Replace the copy with kernels on the supplied context in a training loop.
 
 ```mojo
-from flywheel import BatchFeed, BatchReader, DeviceBatch, Sample
+from flywheel import BatchReader, DeviceBatch, Sample
 from max.gpu.host import DeviceContext
 
 def main() raises:
     var ctx = DeviceContext()
-    var reader = BatchReader(["input.bin"], max_bytes=8)
-    var feed = BatchFeed(ctx, reader)
+    var reader = BatchReader(["input.bin"], batch_bytes=8)
     var result = ctx.enqueue_create_buffer[.uint8](8)
 
     def consume(
@@ -119,13 +117,19 @@ def main() raises:
     ) raises {imm result}:
         device.enqueue_copy(result, batch.bytes)
 
-    feed.for_each(reader, [Sample(0, 0, 4), Sample(0, 4, 4)], 2, consume)
+    reader.for_each(ctx, [Sample(0, 0, 4), Sample(0, 4, 4)], 2, consume)
     with result.map_to_host() as values:
         print("first GPU byte:", Int(values[0]))
 ```
 
 `batch.bytes` is a single packed buffer, and `batch[i]` is the slice for
-request i. Use them only on that stream inside the callback. `for_each` waits once at the end. See
+request i. Use them only on that stream inside the callback. `for_each` waits once at the end.
+
+The first call sets up two upload slots and the reader keeps them for later
+calls on the same context. To serve several GPUs, create a
+`BatchFeed(ctx, reader)` per device and pass the same reader to each with
+disjoint requests. Prefer one call for the whole epoch, since every call waits
+for the GPU before it returns. See
 [device delivery](docs/batches.md#device-delivery) for incremental batches.
 
 ## Read a file on the CPU
@@ -450,7 +454,7 @@ tuning.
 
 ## API at a glance
 
-**`BatchReader(paths^, *, method=.auto, max_bytes=8 << 20, max_samples=4096, max_open=64, depth=128)`**
+**`BatchReader(paths^, *, method=.auto, batch_bytes=8 << 20, max_samples=4096, max_open=64, depth=128)`**
 
 Use a `List[String]` for paths. Pass a list or span of `Sample(file)` or
 `Sample(file, offset, count)` requests. Each returned `Batch` borrows both
@@ -461,9 +465,10 @@ original `file` and `offset`, the packed `start` and the byte `count`.
 | --- | --- |
 | `read(requests)` | Load one ordered batch. Use `batch[i]` for the bytes of request i |
 | `for_each(requests, batch_size, body)` | Call `body(batch)` with each group, including a short tail |
+| `for_each(ctx, requests, batch_size, body)` | Deliver each group to a GPU with `body(ctx, batch)` and wait at the end |
 | `submit(requests)`, `current()` | Start the next batch, then borrow the previous result again |
 | `finish()`, `cancel()` | Wait for the submission and publish or discard it |
-| `method()`, `fallback_reason()`, `max_bytes()` | Inspect read policy and slot capacity |
+| `method()`, `fallback_reason()`, `batch_bytes()` | Inspect read policy and slot capacity |
 | `stats()` | Get `BatchStats` with opens, reads, logical bytes, peak pending requests, hints, mapped copies and borrowed bytes |
 
 **`BatchFeed(ctx, reader, *, slots=2, share=False, overlap=True)`**
@@ -477,7 +482,8 @@ The callback receives `(ctx, batch)`. Declare them as `DeviceContext[]` and
 | `for_each(reader, requests, batch_size, body)` | Deliver groups to the device and drain |
 | `send(reader, requests, body)` | Queue one batch and return after the callback |
 | `prepare(reader, requests)`, `consume(body)` | Split host preparation from device delivery. Pass `following=next_group` to `prepare` for optional whole-file read-ahead |
-| `synchronize()`, `cancel()` | Wait for queued work. Cancel also discards prepared input |
+| `synchronize()` | Wait for queued device work |
+| `cancel()` | Discard the prepared batch without waiting for the device |
 | `overlaps()`, `transfer_kind(slot=0)` | Inspect the upload stream and registration policy |
 
 **`FileWindows(path, *, method=.auto, window_bytes=8 << 20, lookahead=0, readers=1)`**

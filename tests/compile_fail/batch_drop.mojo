@@ -3,7 +3,7 @@ from flywheel import BatchReader, Sample
 
 
 def release(var reader: BatchReader):
-    print(reader.max_bytes())
+    print(reader.batch_bytes())
 
 
 def main() raises:

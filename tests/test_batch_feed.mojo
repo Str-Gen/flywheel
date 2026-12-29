@@ -15,6 +15,7 @@ from flywheel import (
     Sample,
     TransferKind,
 )
+from flywheel._binding import CAN_BIND
 from test_batches import byte_at, check, quarter_pass, size, write
 
 
@@ -26,7 +27,7 @@ def exercise(
     share: Bool,
 ) raises:
     var reader = BatchReader(
-        paths.copy(), method=mode, max_bytes=65536, max_open=2
+        paths.copy(), method=mode, batch_bytes=65536, max_open=2
     )
     var feed = BatchFeed(ctx, reader, slots=slots, share=share)
     if share:
@@ -98,7 +99,7 @@ def exercise(
 
 def slices(ctx: DeviceContext[], paths: List[String]) raises:
     # Reverse the samples to prove each slice starts at its own boundary.
-    var reader = BatchReader(paths.copy(), max_bytes=128)
+    var reader = BatchReader(paths.copy(), batch_bytes=128)
     var feed = BatchFeed(ctx, reader)
     var output = List[Byte](length=96, fill=0)
 
@@ -119,7 +120,7 @@ def slices(ctx: DeviceContext[], paths: List[String]) raises:
 
 
 def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
-    var reader = BatchReader(paths.copy(), max_bytes=128)
+    var reader = BatchReader(paths.copy(), batch_bytes=128)
     var output = List[Byte](length=128, fill=0)
 
     def receive(
@@ -150,7 +151,7 @@ def drop_pending(ctx: DeviceContext[], paths: List[String]) raises:
 def lost_wait(
     ctx: DeviceContext[], paths: List[String], output: MutSpan[Byte, _]
 ) raises:
-    var reader = BatchReader(paths.copy(), method=.pread, max_bytes=128)
+    var reader = BatchReader(paths.copy(), method=.pread, batch_bytes=128)
     var feed = BatchFeed(ctx, reader)
 
     def receive(
@@ -179,7 +180,7 @@ def lost_wait(
         # Keep the queue alive until after the attempted reuse.
         assert_true(other._io.poisoned)
 
-    var other = BatchReader(paths.copy(), method=.uring, max_bytes=128)
+    var other = BatchReader(paths.copy(), method=.uring, batch_bytes=128)
     feed.send(reader, [Sample(1, 0, 128)], receive)
     interrupt(other^)
     assert_true(not feed._pending)
@@ -193,7 +194,7 @@ def lost_wait(
 
 
 def nested(ctx: DeviceContext[], paths: List[String]) raises:
-    var reader = BatchReader(paths.copy(), max_bytes=128, max_open=1)
+    var reader = BatchReader(paths.copy(), batch_bytes=128, max_open=1)
     var left = BatchFeed(ctx, reader)
     var right = BatchFeed(DeviceContext(), reader)
     var a = List[Byte](length=128, fill=0)
@@ -243,7 +244,7 @@ def nested(ctx: DeviceContext[], paths: List[String]) raises:
 
 def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
     var reader = BatchReader(
-        paths.copy(), method=.mmap, max_open=1, max_bytes=128
+        paths.copy(), method=.mmap, max_open=1, batch_bytes=128
     )
     var first = [Sample(1, 17, 128)]
     check(reader.read(first), first)
@@ -266,11 +267,85 @@ def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
     check(reader.current(), first)
 
 
+def kept_slot(reader: BatchReader) -> Int:
+    """Find the reader's first upload slot, or zero without one."""
+    comptime if CAN_BIND:
+        if case .some(ref feed) = reader._feed:
+            return Int(feed._slots[0].host.storage[].bytes().unsafe_ptr())
+    return 0
+
+
+def from_reader(ctx: DeviceContext[], paths: List[String]) raises:
+    var reader = BatchReader(paths.copy(), batch_bytes=128)
+    var first = [Sample(1, 17, 128)]
+    check(reader.read(first), first)
+    var result = List[Byte](length=320, fill=0)
+    var pos = 0
+    var stop = True
+
+    def collect(
+        device: DeviceContext[], batch: DeviceBatch[_]
+    ) raises {mut result, mut pos, imm stop}:
+        var n = len(batch.bytes)
+        device.enqueue_copy(Span(result)[pos : pos + n], batch.bytes)
+        pos += n
+        if stop:
+            raise Error("stop after copy")
+
+    var requests = [Sample(2, 64 * i, 64) for i in range(5)]
+    with assert_raises(contains="stop after copy"):
+        reader.for_each(ctx, requests, 2, collect)
+    assert_equal(pos, 128)
+    for i in range(pos):
+        assert_equal(result[i], byte_at(2, i))
+    stop = False
+    pos = 0
+    reader.for_each(ctx, requests, 2, collect)
+    assert_equal(pos, len(result))
+    for i in range(pos):
+        assert_equal(result[i], byte_at(2, i))
+    check(reader.current(), first)
+    # Later calls reuse the registered slots, even one batch at a time.
+    var slot = kept_slot(reader)
+    assert_true(slot != 0)
+    pos = 0
+    for i in range(len(requests)):
+        reader.for_each(ctx, Span(requests)[i : i + 1], 1, collect)
+        assert_equal(kept_slot(reader), slot)
+    assert_equal(pos, len(result))
+    for i in range(pos):
+        assert_equal(result[i], byte_at(2, i))
+    # A second stream gets its own slots and still delivers every byte.
+    var other = DeviceContext()
+    pos = 0
+    reader.for_each(other, requests, 2, collect)
+    comptime if CAN_BIND:
+        assert_true(reader._feed.value()._ctx == other)
+    for i in range(pos):
+        assert_equal(result[i], byte_at(2, i))
+    # An error releases the slots. The next call starts again.
+    pos = 0
+    stop = True
+    with assert_raises(contains="stop after copy"):
+        reader.for_each(other, requests, 2, collect)
+    assert_equal(kept_slot(reader), 0)
+    stop = False
+    pos = 0
+    reader.for_each(ctx, requests, 2, collect)
+    assert_equal(pos, len(result))
+    with assert_raises(contains="batch_size"):
+        reader.for_each(ctx, requests, 0, collect)
+    reader.submit(first)
+    with assert_raises(contains="cancel()"):
+        reader.for_each(ctx, requests, 2, collect)
+    reader.cancel()
+
+
 def following_files(
     ctx: DeviceContext[], paths: List[String], share: Bool
 ) raises:
     var reader = BatchReader(
-        paths.copy(), max_samples=2, max_bytes=32768, depth=4, max_open=4
+        paths.copy(), max_samples=2, batch_bytes=32768, depth=4, max_open=4
     )
     reader._io._fallback(Error("ring denied"))
     reader._io.policy.probe_in = 8
@@ -288,7 +363,7 @@ def following_files(
         assert_equal(len(batch.bytes), len(result))
         assert_equal(batch.samples[0].file, 1)
         assert_equal(batch.samples[1].file, 2)
-        # SAFETY: cancel drains this copy before inspecting the result.
+        # SAFETY: synchronize drains this copy before we inspect the result.
         device.enqueue_copy(Span(result), batch.bytes)
 
     feed.prepare(reader, a, following=b)
@@ -301,6 +376,12 @@ def following_files(
     # A bad prediction cannot spoil this batch or hide the later error.
     feed.prepare(reader, a, following=b)
     feed.cancel()
+    # Cancelling forgets the input and leaves the earlier copy queued.
+    assert_true(feed._pending)
+    with assert_raises(contains="prepare"):
+        feed.consume(collect)
+    feed.synchronize()
+    assert_true(not feed._pending)
     assert_equal(reader.stats().reads, 4)
     for i in range(len(result)):
         if i < size(1):
@@ -319,7 +400,7 @@ def reuse_busy_slot(
     # Cross the large-page threshold with an unaligned slot. Only the
     # requested bytes should reach the callback, including on reuse.
     var reader = BatchReader(
-        paths.copy(), max_open=4, depth=4, max_bytes=(2 << 20) + 17
+        paths.copy(), max_open=4, depth=4, batch_bytes=(2 << 20) + 17
     )
     reader._io._fallback(Error("ring denied"))
     reader._io.policy.probe_in = 8
@@ -402,6 +483,7 @@ def main() raises:
         slices(ctx, paths)
         drop_pending(ctx, paths)
         nested(ctx, paths)
+        from_reader(ctx, paths)
         mapped_input(ctx, paths, False)
         following_files(ctx, paths, False)
         reuse_busy_slot(ctx, paths, False)

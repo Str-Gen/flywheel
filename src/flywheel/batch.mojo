@@ -1,5 +1,6 @@
 """Exact ordered batches over a stable catalogue of regular files."""
 
+from max.gpu.host import DeviceContext
 from std.ffi import external_call
 from std.memory import ArcPointer
 from std.runtime import parallelism_level
@@ -8,6 +9,7 @@ from std.time import perf_counter_ns
 
 from ._batch_history import _Scatter
 from ._batch_policy import _Policy, _Shard
+from ._binding import CAN_BIND
 from ._posix import (
     MAX_READ_BYTES,
     CachedFile,
@@ -18,6 +20,7 @@ from ._posix import (
     resident,
 )
 from ._reads import OpenFile, Reads
+from .feed import BatchFeed, _Body
 from .method import ReadMethod
 from .sample import Batch, BatchStats, Sample, SampleInfo
 from .source import _WindowOrigin
@@ -134,7 +137,7 @@ struct _Engine(Movable):
         depth: Int,
     ) raises:
         if not 1 <= capacity <= MAX_READ_BYTES:
-            raise Error(t"max_bytes must be 1..{MAX_READ_BYTES}")
+            raise Error(t"batch_bytes must be 1..{MAX_READ_BYTES}")
         if not 1 <= limit <= 1 << 20:
             raise Error("max_samples must be 1..1048576")
         if not 1 <= max_open <= 1 << 20 or not 1 <= depth <= 1024:
@@ -456,7 +459,7 @@ struct _Engine(Movable):
             if not n:
                 continue
             left -= n
-            # A previously hinted prefix still counts against max_bytes.
+            # A previously hinted prefix still counts against batch_bytes.
             if i >= skip and hint_pages(f.handle.fd(), r.offset, n):
                 self.stats._record_hint(n)
         return limit
@@ -593,7 +596,7 @@ struct _Engine(Movable):
                 if count > self.capacity - slot.used:
                     raise Error(
                         t"sample {i}, file {file} needs {count} bytes after"
-                        t" {slot.used}, max_bytes={self.capacity}"
+                        t" {slot.used}, batch_bytes={self.capacity}"
                     )
                 slot.samples.append(
                     SampleInfo(file, part.offset, slot.used, count)
@@ -791,13 +794,17 @@ struct BatchReader(Movable):
     var _slots: List[_Slot]
     var _current: Int
     var _pending: Bool
+    # Idle between calls. Each device for_each drains it before returning.
+    # Even an empty Optional instantiates the feed's destructor, which
+    # needs an accelerator target.
+    var _feed: Optional[BatchFeed] if CAN_BIND else NoneType
 
     def __init__(
         out self,
         var paths: List[String],
         *,
         method: ReadMethod = .auto,
-        max_bytes: Int = 8 << 20,
+        batch_bytes: Int = 8 << 20,
         max_samples: Int = 4096,
         max_open: Int = 64,
         depth: Int = 128,
@@ -809,7 +816,7 @@ struct BatchReader(Movable):
                 transfer an existing list.
             method: Read policy. Defaults to `.auto`. An explicit method
                 requires the corresponding platform and file support.
-            max_bytes: Packed byte limit per slot, from 1 to 1 GiB.
+            batch_bytes: Packed byte limit per slot, from 1 to 1 GiB.
                 Defaults to 8 MiB. Overlap can use two slots.
             max_samples: Request limit per batch, from 1 to 1,048,576.
                 Defaults to 4,096.
@@ -822,11 +829,15 @@ struct BatchReader(Movable):
                 a required queue cannot be opened.
         """
         self._io = _Engine(
-            paths^, method, max_bytes, max_samples, max_open, depth
+            paths^, method, batch_bytes, max_samples, max_open, depth
         )
         self._slots = []
         self._current = -1
         self._pending = False
+        comptime if CAN_BIND:
+            self._feed = Optional[BatchFeed]()
+        else:
+            self._feed = None
 
     def method(self) -> ReadMethod:
         """Reports the current read method.
@@ -853,7 +864,7 @@ struct BatchReader(Movable):
         """
         return self._io.stats
 
-    def max_bytes(self) -> Int:
+    def batch_bytes(self) -> Int:
         """Reports the payload budget.
 
         Returns:
@@ -1025,7 +1036,7 @@ struct BatchReader(Movable):
         Args:
             requests: Samples in delivery order.
             batch_size: Positive number of samples per group, at most
-                `max_samples`. Each group must also fit `max_bytes`.
+                `max_samples`. Each group must also fit `batch_bytes`.
             body: Callback that consumes one borrowed batch.
 
         Raises:
@@ -1081,3 +1092,49 @@ struct BatchReader(Movable):
                     pass
                 raise e^
             consumer_ns = perf_counter_ns() - started if started else 0
+
+    def for_each(
+        mut self,
+        ctx: DeviceContext[],
+        requests: ImmSpan[Sample, _],
+        batch_size: Int,
+        body: Some[_Body],
+    ) raises:
+        """Delivers ordered groups to a device and waits for its work.
+
+        The first call reserves and registers two upload slots of
+        `batch_bytes()`. The reader keeps them for later calls on the
+        same context. Another context replaces them and an error releases
+        them. Use a `BatchFeed` per device to serve several devices or to
+        choose the transfer policy. `current()` stays unchanged.
+
+        Args:
+            ctx: The context for uploads and consumer work.
+            requests: Samples in delivery order.
+            batch_size: Positive number of samples per group, at most
+                `max_samples`. Each group must also fit `batch_bytes`.
+            body: Callback receiving the context and a `DeviceBatch`.
+
+        Raises:
+            Error: If a batch is pending, the group size is invalid,
+                setup, a read or a transfer fails, or the callback raises.
+
+        Safety:
+            Queue every use on `ctx` before returning from `body`. Never
+            retain the device buffer. Keep host destinations alive
+            through this call.
+        """
+        self._idle()
+        comptime if CAN_BIND:
+            var feed: BatchFeed
+            if self._feed and self._feed.value()._ctx == ctx:
+                feed = self._feed.take()
+            else:
+                # Release the old slots before reserving more.
+                self._feed = None
+                feed = BatchFeed(ctx, self)
+            # An error drops the feed, including a slot lost to a failed read.
+            feed.for_each(self, requests, batch_size, body)
+            self._feed = feed^
+        else:
+            raise Error("No accelerator target")
