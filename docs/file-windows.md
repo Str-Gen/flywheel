@@ -101,7 +101,10 @@ If a record needs a known number of contiguous bytes, call
 `select(pos, minimum=n)`. A range too large for the window gets a temporary
 private mapping instead of an unbounded allocation.
 
-`select` doesn't move the position of `next_window`, so the two can be mixed.
+`select` leaves the sequential cursor in place. If that cursor falls
+inside a temporary mapping, `next_window()` can return the remainder
+of that selection in one body, even when it exceeds `window_bytes()`.
+Device callbacks still respect the configured width.
 
 ## How long bytes stay valid
 

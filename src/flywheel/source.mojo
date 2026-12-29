@@ -39,19 +39,36 @@ comptime _MAX_READERS = 256
 
 
 trait DeviceConsumer:
-    """Consume read-only windows on the supplied stream, in file order."""
+    """A consumer of read-only device windows in file order."""
 
     def consume(
         mut self, ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
     ) raises:
-        """Enqueue work on ctx. Do not retain data after returning."""
+        """Enqueues work on one contiguous part of the file.
+
+        Args:
+            ctx: The only context on which to enqueue work.
+            offset: File offset in bytes of this window's first byte.
+            data: The read-only device bytes without lookahead or padding.
+
+        Raises:
+            Error: If the consumer cannot process this window.
+
+        Safety:
+            Queue every use on `ctx` before returning. Do not retain the
+            buffer or any view of it.
+        """
         ...
 
 
 struct Window[origin: ImmOrigin](Copyable, Sized):
     """One window of a file, borrowed until the source is next changed.
 
-    The length excludes the lookahead, which only bytes includes.
+    Read `body()` for disjoint scan results or `bytes` for the extra
+    lookahead used to finish a record.
+
+    Parameters:
+        origin: The lifetime of the selected bytes.
     """
 
     var offset: Int
@@ -63,15 +80,34 @@ struct Window[origin: ImmOrigin](Copyable, Sized):
     def __init__(
         out self, offset: Int, bytes: ImmSpan[Byte, Self.origin], count: Int
     ):
+        """Describes a body and any trailing lookahead in a borrowed span.
+
+        Args:
+            offset: Absolute file offset of the first byte.
+            bytes: Body followed by any lookahead.
+            count: Number of bytes in the body.
+
+        Preconditions:
+            The body must fit in the span, with `0 <= count <= len(bytes)`.
+        """
         self.offset = offset
         self.bytes = bytes
         self._count = count
 
     def __len__(self) -> Int:
+        """Measures the body of the window.
+
+        Returns:
+            The byte count excluding lookahead.
+        """
         return self._count
 
     def body(self) -> ImmSpan[Byte, Self.origin]:
-        """The window without lookahead. Bodies never overlap."""
+        """Borrows the window without its lookahead.
+
+        Returns:
+            The first `len(self)` bytes with the original lifetime.
+        """
         return self.bytes[: self._count]
 
 
@@ -153,15 +189,22 @@ struct _WindowUploads(Movable):
 
 
 struct FileWindows(Movable):
-    """Own two staging slots or a private mapping of a stable regular file.
+    """Sequential and positioned reads from one stable regular file.
 
-    Loop over next_window, or call select before borrowing view. The window
-    ends at limit, with up to lookahead extra bytes available to finish a
-    record. A sequential select consumes the read that is already running, and
-    first starts the one after it in the slot that it releases.
+    Loop over `next_window` or call `select` before borrowing a `view`.
+    The body ends at `limit()`. Lookahead can supply more bytes to
+    finish a record.
 
-    Every method that can change the window takes mut self and invalidates
-    borrowed bytes. The compiler rejects their use after such a call.
+    Each mutating call invalidates earlier host borrows. Device handles
+    need explicit lifetime management when using `enqueue` directly.
+
+    Preconditions:
+        Use a single thread to drive the source. Keep the file stable
+        until the source is released.
+
+    Safety:
+        Truncating a live mapping can cause a process fault. Automatic
+        scans and oversized positioned views can use mappings.
     """
 
     var _size: Int
@@ -196,15 +239,23 @@ struct FileWindows(Movable):
         lookahead: Int = 0,
         readers: Int = 1,
     ) raises:
-        """Open a stable regular file for sequential or positioned reads.
+        """Opens the file and sets the sequential cursor to zero.
 
         Args:
             path: File to keep open for the lifetime of this source.
-            method: Use .auto for fallback or require a specific read method.
-            window_bytes: Staged body size in bytes, 8 MiB by default.
-            lookahead: Extra bytes after each body for parsing across windows.
-            readers: Worker limit for large pread windows, from 1 to 256.
-                Auto may increase the default when attaching a device.
+            method: The default `.auto` allows fallback. Other methods
+                require platform and file support.
+            window_bytes: Staged body size from 1 byte to 1 GiB. Defaults
+                to 8 MiB. Direct I/O requires a multiple of the larger of
+                4 KiB and the system page size.
+            lookahead: Extra bytes per body from 0 to 1 GiB, limited by
+                EOF. Defaults to 0.
+            readers: Worker limit from 1 to 256 for large `pread` windows.
+                Defaults to 1. Auto can raise it on device attachment.
+
+        Raises:
+            Error: If an argument is invalid, the file cannot be opened
+                or sized, or required I/O resources are unavailable.
         """
         if "\x00" in path:
             raise Error("File path contains a NUL byte")
@@ -293,23 +344,45 @@ struct FileWindows(Movable):
         self._limit = self._end
 
     def size(self) -> Int:
-        """File size in bytes when it was opened."""
+        """Reports the original file length.
+
+        Returns:
+            The size in bytes at open time.
+        """
         return self._size
 
     def limit(self) -> Int:
-        """File offset where the selected window ends, before lookahead."""
+        """Locates the end of the selected body.
+
+        Returns:
+            The exclusive file offset before lookahead, or zero when
+            no window is selected.
+        """
         return self._limit
 
     def method(self) -> ReadMethod:
-        """The read method in use. Never auto."""
+        """Reports the current read method.
+
+        Returns:
+            The active method after selection or fallback.
+        """
         return self._method
 
     def readers(self) -> Int:
-        """Current worker limit for pread windows, zero for other methods."""
+        """Reports the current worker limit.
+
+        Returns:
+            The maximum number of workers for a `pread` window, or
+            zero for other methods.
+        """
         return self._readers if self._method == .pread else 0
 
     def fallback_reason(self) -> Optional[String]:
-        """Report a failed automatic selection, if any."""
+        """Reports a failure encountered during automatic selection.
+
+        Returns:
+            A copy of the diagnostic, or `None` if none was recorded.
+        """
         return self._reason.copy()
 
     def _ensure_staging(mut self) raises:
@@ -318,7 +391,12 @@ struct FileWindows(Movable):
             self._storage[].prefer_large_pages()
 
     def window_bytes(self) -> Int:
-        """The configured window size, and the most stream delivers at once."""
+        """Reports the configured window width.
+
+        Returns:
+            The maximum bytes per device callback. A mapped CPU window
+            can be larger.
+        """
         return self._width
 
     def _fd(self) -> Int32:
@@ -403,11 +481,20 @@ struct FileWindows(Movable):
     def view_at(
         mut self, offset: Int, count: Int
     ) raises -> ImmSpan[Byte, _WindowOrigin[ImmOrigin(origin_of(self))]]:
-        """Borrow exactly count bytes at offset without moving tell().
+        """Borrows a range without moving the sequential cursor.
 
-        Selects a window, using a temporary mapping if the range crosses
-        its lookahead. A zero-length range through EOF needs no selection.
-        Use read_into to keep the bytes across mutations of this source.
+        A range that outgrows the staging window and its lookahead uses
+        a temporary mapping. An empty range needs no selection.
+
+        Args:
+            offset: Absolute byte offset from zero through EOF.
+            count: Number of bytes to borrow, possibly zero.
+
+        Returns:
+            Exactly `count` bytes, valid until the next mutation.
+
+        Raises:
+            Error: If the range is invalid or selection fails.
         """
         if count == 0:
             self._check_range(offset, count)
@@ -416,12 +503,23 @@ struct FileWindows(Movable):
         return self.view(offset)[:count]
 
     def read_into(mut self, offset: Int, dst: MutSpan[Byte, _]) raises:
-        """Fill caller-owned storage without disturbing the current window.
+        """Fills caller storage without moving the cursor or selection.
 
-        Any lookahead completes first and is kept for the next select.
+        A nonempty read waits for pending lookahead and keeps its result
+        for the next selection. Direct reads accept unaligned spans and
+        can use a temporary buffer.
 
-        Direct reads accept any range. Those whose offset, length and address
-        are multiples of 4096 avoid a copy.
+        Args:
+            offset: Absolute byte offset from zero through EOF.
+            dst: Destination for exactly `len(dst)` file bytes.
+
+        Raises:
+            Error: If the range is invalid or a read fails. Discard the
+                contents of `dst` after a failure.
+
+        Safety:
+            If the queue cannot confirm completion after retrying, the
+            process aborts before the caller can reuse a live destination.
         """
         self._check_range(offset, len(dst))
         if not len(dst):
@@ -444,9 +542,18 @@ struct FileWindows(Movable):
                 )
 
     def select(mut self, pos: Int, *, minimum: Int = 1) raises:
-        """Select at least minimum bytes at pos for view, without moving tell().
+        """Selects a window without moving the sequential cursor.
 
-        A range larger than the available window gets a temporary mapping.
+        When a range exceeds the window and its lookahead, a temporary
+        mapping supplies the whole range even for staged methods.
+
+        Args:
+            pos: Absolute byte offset at which to call `view`.
+            minimum: Required byte count, including any lookahead.
+                Defaults to 1. At EOF only zero is valid.
+
+        Raises:
+            Error: If the range is invalid or the window cannot be loaded.
         """
         self._select(pos, minimum, released=False)
 
@@ -572,11 +679,18 @@ struct FileWindows(Movable):
     def next_window(
         mut self,
     ) raises -> Optional[Window[_WindowOrigin[ImmOrigin(origin_of(self))]]]:
-        """Load the next window in file order, or return None at the end.
+        """Advances the sequential cursor by the length of one body.
 
-        The first call starts at offset 0. A mapping is one window covering
-        the rest of the file. This position is separate from select, so the
-        two can be mixed. After an error, the next call tries again.
+        Starts at zero unless repositioned by `seek`. A full mapping
+        covers the rest of the file. A temporary mapping selected for
+        a large record can also extend beyond the configured width.
+
+        Returns:
+            A borrowed window starting at the previous cursor, or `None`
+            at EOF. Finish using the window before mutating this source.
+
+        Raises:
+            Error: If selection fails. The cursor stays in place.
         """
         var pos = self._next
         if pos == self._size:
@@ -589,24 +703,33 @@ struct FileWindows(Movable):
         return Window(pos, self.view(pos), self._limit - pos)
 
     def tell(self) -> Int:
-        """Offset of the next sequential read, equal to size() at EOF."""
+        """Reports the sequential cursor.
+
+        Returns:
+            The next window's byte offset, equal to `size()` at EOF.
+        """
         return self._next
 
     def seek(mut self, pos: Int) raises:
-        """Set where next_window continues, from 0 through the file size.
+        """Moves the sequential cursor without reading any bytes.
 
-        This reads nothing. A parser that finished a record in the lookahead
-        passes the offset just after that record.
+        Args:
+            pos: Absolute byte offset at which `next_window` continues.
+                For a record ending in lookahead, pass the offset just
+                after the record.
+
+        Raises:
+            Error: If `pos` is negative or past EOF.
         """
         if pos < 0 or pos > self._size:
             raise Error(t"Seek position must be 0..{self._size}, got {pos}")
         self._next = pos
 
     def prepare_next(mut self):
-        """Read ahead into the idle slot while the current device work runs.
+        """Reads ahead into the idle slot during device work.
 
-        This call blocks on positioned reads. It has no effect on a mapping
-        or an active ring. A failed speculative read is retried on demand.
+        This blocks the caller on `pread`. It has no effect on a mapping
+        or an active ring. Selection retries a failed speculative read.
         """
         if (
             self._method != .pread
@@ -647,11 +770,19 @@ struct FileWindows(Movable):
     def view(
         self, offset: Int
     ) raises -> ImmSpan[Byte, _WindowOrigin[origin_of(self)]]:
-        """Borrow initialized bytes through the lookahead or EOF.
+        """Borrows bytes from the current selection.
 
-        Staged windows need a successful select first. Any later call that
-        changes this source, including enqueue, invalidates the span. Call
-        view again afterwards.
+        Args:
+            offset: Absolute byte offset within the selection, including
+                its lookahead. At the end the result is empty.
+
+        Returns:
+            All remaining bytes through the lookahead or EOF. Reborrow
+            after any mutating call, including `enqueue`.
+
+        Raises:
+            Error: If the offset is outside the selection or a nonempty
+                staged file has no selection.
         """
         if self._size and not self._end:
             raise Error("No window selected. Call select before view")
@@ -662,10 +793,13 @@ struct FileWindows(Movable):
         return self._window()[offset - self._start :]
 
     def use_mapping(mut self) raises:
-        """Switch to sparse, mapped reads on the same open file.
+        """Switches to mapped reads on the same open file.
 
-        Drains the current window and any lookahead. An attached device
-        is rebound to the new storage using its default transfer policy.
+        Drains pending work, releases staging storage and reattaches any
+        device using the default transfer policy. Keeps the cursor.
+
+        Raises:
+            Error: If a wait, mapping, flag change or reattachment fails.
         """
         self._finish()
         self.synchronize()
@@ -707,9 +841,21 @@ struct FileWindows(Movable):
         share: Bool = False,
         overlap: Bool = True,
     ) raises:
-        """Register staging pages, or share a host-addressable mapping.
+        """Binds the source to a device after draining any previous use.
 
-        Set overlap=False to restrict uploads to the supplied stream.
+        The default tries to register staging pages and permits a
+        pageable copy. A host-addressable mapping can be shared.
+
+        Args:
+            ctx: The context for consumer work.
+            share: Requires in-place access to the regular windows of
+                a nonempty file. Temporary mappings still use copies.
+                Defaults to `False`.
+            overlap: Allows a second upload stream for long pinned scans.
+                Defaults to `True`. Set to `False` to use only `ctx`.
+
+        Raises:
+            Error: If a wait, allocation or required sharing fails.
         """
         self._finish()
         self.synchronize()
@@ -756,11 +902,20 @@ struct FileWindows(Movable):
         self._device = Binding(ctx, self._storage[].bytes()[:n], share=share)
 
     def overlaps(self) -> Bool:
-        """Whether the last scan used a second stream. Resets on attach."""
+        """Reports the upload policy used by the last device scan.
+
+        Returns:
+            Whether the scan used a second stream. Resets on `attach`.
+        """
         return self._overlapped
 
     def transfer_kind(self) -> TransferKind:
-        """The normal path to the device, or host if none is attached."""
+        """Reports the device transfer method for regular windows.
+
+        Returns:
+            The active method, or `.host` without an attached device.
+            Temporary mappings always use a copy.
+        """
         guard case .some(ref device) = self._device else:
             return .host
         match device.pages:
@@ -772,11 +927,16 @@ struct FileWindows(Movable):
                 return .pageable
 
     def prefetch(mut self, pos: Int) raises:
-        """Begin a transfer before parsing the corresponding host view.
+        """Selects a window and starts a reusable upload when possible.
 
-        Calls to enqueue within this window reuse the in-flight allocation.
-        Cache pinned staging windows or one small file. Shared pages
-        need no separate staging allocation.
+        An attached device can cache a pinned window or a small file
+        for later calls to `enqueue`. Shared pages need no upload.
+
+        Args:
+            pos: Absolute byte offset of a byte in the file.
+
+        Raises:
+            Error: If selection or transfer submission fails.
         """
         self.select(pos)
         if self._spill:
@@ -791,11 +951,24 @@ struct FileWindows(Movable):
             self._device.value().cache = bytes^
 
     def enqueue(mut self, pos: Int, count: Int) raises -> DeviceBuffer[.uint8]:
-        """Borrow read-only device bytes on the attached context.
+        """Queues a device view of bytes in the selected window.
 
-        MAX does not track the lifetime of the backing pages. Submit all
-        uses before changing the window. Keep this source live through
-        submission by calling synchronize afterwards.
+        Args:
+            pos: Absolute byte offset within the selection.
+            count: Positive byte count within the body and lookahead.
+
+        Returns:
+            A read-only buffer ordered on the attached context.
+
+        Raises:
+            Error: If there is no attachment, the range is invalid or
+                the transfer cannot be queued.
+
+        Safety:
+            MAX does not track the lifetime of the backing pages. Queue
+            all uses on the attached context before changing the window.
+            Call `synchronize` on this source after the final submission
+            to keep the source live through that use.
         """
         if count <= 0 or pos < self._start or count > self._end - pos:
             raise Error("Invalid transfer range")
@@ -814,11 +987,31 @@ struct FileWindows(Movable):
         return device.enqueue(src, index)
 
     def synchronize(mut self) raises:
+        """Waits for pending device work on this source.
+
+        Submit all uses of each device view before calling this method.
+        It does nothing without a pending transfer or shared view.
+
+        Raises:
+            Error: If the device wait fails.
+        """
         if case .some(ref device) = self._device:
             device.fence()
 
     def stream(mut self, mut consumer: Some[DeviceConsumer]) raises:
-        """Deliver all bytes once. No consumer sees overlap or EOF padding."""
+        """Delivers the entire file in order on the attached context.
+
+        Starts at zero, leaves the sequential cursor unchanged and waits
+        for device work before returning. Windows exclude lookahead and
+        padding. Call `attach` before streaming.
+
+        Args:
+            consumer: Receives read-only windows up to `window_bytes()`.
+
+        Raises:
+            Error: If there is no attachment, a read or transfer fails,
+                the consumer raises or a wait fails.
+        """
 
         def deliver(
             ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
@@ -834,11 +1027,24 @@ struct FileWindows(Movable):
             def(DeviceContext[], Int, DeviceBuffer[.uint8]) raises -> None
         ],
     ) raises:
-        """Call body(ctx, offset, data) for every window, as stream does.
+        """Scans the whole file from zero and waits for device work.
 
-        Attaches ctx with the default transfer policy if no device is
-        attached. An earlier attach keeps its policy, and must have used
-        the same context.
+        Preserves the sequential cursor and any existing transfer policy.
+        An empty file makes no callbacks.
+
+        Args:
+            ctx: The attached context. If there is no attachment, this
+                call attaches `ctx` with the default policy.
+            body: Receives the context, absolute file offset and up to
+                `window_bytes()` read-only bytes, without lookahead.
+
+        Raises:
+            Error: If a different context is attached, attachment fails,
+                a read, transfer or wait fails, or the callback raises.
+
+        Safety:
+            Queue every use on `ctx` before returning from `body`. Never
+            retain the input buffer or a view of it.
         """
         comptime if CAN_BIND:
             if case .some(ref device) = self._device:
@@ -944,6 +1150,7 @@ struct FileWindows(Movable):
             self.synchronize()
 
     def __deinit__(deinit self):
+        """Drains reads and device transfers before releasing storage."""
         # Drop in this order even when a consumer throws or stops early.
         _ = self._reads^
         _ = self._device^
