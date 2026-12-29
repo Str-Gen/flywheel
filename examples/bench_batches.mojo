@@ -390,6 +390,7 @@ def trial_index(trial: Int, i: Int, n: Int) -> Int:
 def main() raises:
     var args = argv()
     var overlap = False
+    var reopen = False
     var take: Optional[Int] = None
     var cycle: Optional[Int] = None
     var argc = len(args)
@@ -397,6 +398,8 @@ def main() raises:
         var arg = args[argc - 1]
         if arg == "--overlap" and not overlap:
             overlap = True
+        elif arg == "--reopen" and not reopen:
+            reopen = True
         elif arg.startswith("--take=") and not take:
             take = Int(arg.removeprefix("--take="))
         elif arg.startswith("--cycle=") and not cycle:
@@ -410,7 +413,7 @@ def main() raises:
         raise Error(
             "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
             " BYTES GROUP REPS [seq|stride|shuffle] [warm|cold] [depth]"
-            " [--overlap] [--take=RECORDS] [--cycle=RECORDS]"
+            " [--overlap] [--reopen] [--take=RECORDS] [--cycle=RECORDS]"
         )
     var layout = String(args[2])
     var n = Int(args[3])
@@ -477,6 +480,8 @@ def main() raises:
         if direct:
             data.verify(width, layout, group, .direct, depth, overlap)
         print("overlap", overlap)
+        if reopen:
+            print("reopen", reopen)
         if take or cycle:
             var count = len(data.requests)
             print("take", count, "cycle", cycle.or_else(count))
@@ -523,5 +528,9 @@ def main() raises:
                     temp == "cold",
                     overlap,
                 )
+                if reopen:
+                    # Reset descriptors and scheduling history before any
+                    # other trial. The next setup pays for a fresh reader.
+                    saved[index] = None
     finally:
         tmp.__exit__()

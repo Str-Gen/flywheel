@@ -243,7 +243,7 @@ build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
 build/batches build images 1536 36864 24 1 stride warm --overlap
 build/batches build packed 4096 131072 64 7 seq cold --overlap
-build/batches build packed 4096 4096 64 7 shuffle cold --take=64
+build/batches build packed 4096 4096 64 7 shuffle cold --take=64 --reopen
 build/batches build tokens 16384 8192 64 7 stride cold --take=2048 --cycle=256
 ```
 
@@ -276,9 +276,14 @@ record number and offset to limit compression by the filesystem.
 The untimed passes check every byte and boundary against a generator
 for each BatchReader method being timed.
 Timed passes checksum the whole payload and vary method order to balance
-which method precedes each test. Setup includes copying the paths into
-a new reader. The first batch pays for any deferred queue construction
-and allocation.
+which method precedes each test. By default each method keeps its reader
+between passes, except when a cold pass ends with a live mapping.
+Use `--reopen` to start each pass with a fresh reader, including its
+choice of method and read-ahead history. Use `cold` separately to request
+page eviction. Setup includes copying the paths into a new reader.
+The first batch pays for any deferred queue construction and allocation.
+Add `setup_ns` to `first_ns` for time to first use, or to `elapsed_ns`
+for the cost of a complete job. Neither sum includes final teardown.
 First and elapsed include checksumming. The first three percentiles
 cover batch waits. The next three include the checksum. Page faults for
 borrowed bytes can occur during that checksum. The final columns count
