@@ -858,6 +858,27 @@ def cached_pipeline(path: String) raises:
     if scan.method() == .mmap:
         assert_equal(scan.stats().borrowed_bytes, 8 * width)
 
+    # A refused ring still leaves both synchronous methods available.
+    # Retry neither the ring nor a mapping that has itself failed.
+    var blocked = BatchReader([path.copy()], max_bytes=48 * width)
+    blocked._io.probe_in = 31
+    blocked._io._fallback(Error("ring denied"))
+    blocked.submit(jumps)
+    check(blocked.finish(), jumps)
+    assert_true(not blocked._io.queue)
+    if scan.method() == .mmap:
+        assert_equal(blocked.method(), ReadMethod.mmap)
+        assert_equal(blocked.stats().mapped_bytes, 48 * width)
+        var consecutive = [Sample(0, i * width, width) for i in range(4)]
+        check(blocked.read(consecutive), consecutive)
+        assert_equal(blocked.stats().borrowed_bytes, 4 * width)
+        blocked._io._fallback(Error("map denied"))
+        check(blocked.current(), consecutive)
+        blocked.submit(jumps)
+        check(blocked.finish(), jumps)
+        assert_equal(blocked.method(), ReadMethod.pread)
+        assert_equal(blocked.fallback_reason().value(), "map denied")
+
     var requests = [
         Sample(0, i * 3 % 8 * width, width) for i in range(8 * 72 + 3)
     ]

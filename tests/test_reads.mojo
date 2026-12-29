@@ -41,7 +41,7 @@ def check_residency(file: OpenFile) raises:
         assert_equal(resident(region, size - 1, size).value(), True)
 
 
-def partial_shard(path: String) raises:
+def partial_shard(path: String, *, blocked: Bool) raises:
     # A cached header followed by scattered requests to both cached ends
     # and a cold middle. The first mapping must not suppress the next probe.
     comptime size = 32 << 20
@@ -51,6 +51,8 @@ def partial_shard(path: String) raises:
         _ = f.seek(size - len(block))
         f.write_all(block)
     var reader = BatchReader([path.copy()])
+    if blocked:
+        reader._io._fallback(Error("ring denied"))
     var header = [Sample(0, i * 8192, 4096) for i in range(4)]
     assert_equal(reader.read(header)[3][0], Byte(17))
     var file = OpenFile(path)
@@ -67,9 +69,11 @@ def partial_shard(path: String) raises:
     assert_equal(result[3][0], Byte(17))
     if cold:
         assert_true(reader.method() != ReadMethod.mmap)
+    if blocked:
+        assert_true(not reader._io.queue)
 
 
-def sparse_subset(path: String) raises:
+def sparse_subset(path: String, *, blocked: Bool) raises:
     # A hot page every MiB with holes in between. The second group adds
     # a request in a hole, away from either extreme and the middle sample.
     comptime step = 1 << 20
@@ -81,6 +85,8 @@ def sparse_subset(path: String) raises:
             f.write_all(block)
     var file = OpenFile(path)
     var reader = BatchReader([path.copy()])
+    if blocked:
+        reader._io._fallback(Error("ring denied"))
     var group = [Sample(0, i * step, 4096) for i in range(16)]
     var size = file.size()
     var fd = file.fd()
@@ -201,8 +207,10 @@ def main() raises:
     var tmp = TemporaryDirectory()
     try:
         partial_cache(String(t"{tmp.name}/sparse"))
-        partial_shard(String(t"{tmp.name}/shard"))
-        sparse_subset(String(t"{tmp.name}/subset"))
+        partial_shard(String(t"{tmp.name}/shard"), blocked=False)
+        partial_shard(String(t"{tmp.name}/blocked"), blocked=True)
+        sparse_subset(String(t"{tmp.name}/subset"), blocked=False)
+        sparse_subset(String(t"{tmp.name}/subset-blocked"), blocked=True)
         sparse_scan(String(t"{tmp.name}/mixed"))
         quarantine(String(t"{tmp.name}/data"))
         quarantine_batch(String(t"{tmp.name}/batch"))

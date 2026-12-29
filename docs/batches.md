@@ -243,8 +243,11 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   worker stalls even when most individual reads are quick. No extra
   payload is read. Cache sampling is advisory and mixed workloads can
   defeat it.
-  Setup failure or a failed direct open allows fallback to pread. A failed
-  completion can retry only after draining all loans.
+  A failed queue setup or direct open falls back to pread. A failed
+  completion can retry only after draining all loans. After fallback
+  the reader never tries another ring. A cached shard can still use
+  a mapping after the usual residency checks. A failed mapping leaves
+  the reader on pread.
   Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,
   including failed and discarded requests. They count logical bytes,
   independent of physical storage and cache hits. `mapped_bytes` counts

@@ -1152,12 +1152,37 @@ struct _Engine(Movable):
             entry.handle.fd(), first.offset, end
         ) else:
             return
+        var size = entry.size
+        var subset = (
+            not hot
+            and self.automatic
+            and compact
+            and separate
+            and self._hot_subset(entry.handle.fd(), size, requests)
+        )
+        var cached = hot or subset
         if self.fallback:
-            self.advise = not hot
+            self.advise = not cached
+            if cached and compact and self.automatic:
+                # The ring is unavailable. Reuse the normal file and
+                # range checks without starting another queue trial.
+                var method = self._hot_shard(
+                    requests,
+                    entry.handle.fd(),
+                    size,
+                    n,
+                    overlap=False,
+                    subset=subset,
+                )
+                if method == .mmap:
+                    self._switch(.mmap)
+                    return
+                # A warm header can hide scattered cold pages.
+                self.advise = method == .uring
+            self._switch(.pread)
             return
         self.advise = False
         var choice = ReadMethod.mmap if compact else ReadMethod.pread
-        var size = entry.size
         var scatter = (
             not hot
             and compact
@@ -1169,13 +1194,7 @@ struct _Engine(Movable):
             and 4 << 20 <= size <= 256 << 20
             and external_call["getpagesize", Int32]() == _Scatter.PAGE
         )
-        var subset = (
-            not hot
-            and compact
-            and separate
-            and self._hot_subset(entry.handle.fd(), size, requests)
-        )
-        if not hot and not subset:
+        if not cached:
             choice = self._cold(requests, n, allow_scatter=scatter)
             if choice == .direct:
                 choice = self._direct_method(
@@ -1218,8 +1237,11 @@ struct _Engine(Movable):
             self.advise = self.advise or n <= _Scatter.PAGE
 
     def _fallback(mut self, reason: Error) raises:
+        # A failed queue rules out queued methods for this reader. Keep
+        # mapping eligible until a mapping itself fails.
+        self.automatic = self.automatic and self.method != .mmap
         self._switch(.pread)
-        self.automatic = False
+        self.probe_in = 0
         self.reuse = None
         self.advise = not self.cached.measuring
         self.cached.measuring = False
@@ -1408,7 +1430,7 @@ struct _Engine(Movable):
             # Only on permanent fallback. An interleaved feed can observe
             # a hit from its own earlier hints while the other feed is
             # still cold. The caller knows which group it will need next.
-            if self.fallback:
+            if self.fallback and self.method == .pread:
                 _ = self._hint_whole(requests, 0)
 
     def _issue(
