@@ -378,9 +378,16 @@ struct _Scatter(Movable):
             var bit = UInt64(1) << UInt64(page % 64)
             ref mask = self.areas[page // 128].starts[(page // 64) % 2]
             spread |= bit
+            # Aligned two-page records can cover a shard without a
+            # single pair of consecutive start pages. Count their full
+            # width in this group's spread, but only mark the start.
+            var step: UInt64 = 1
+            if sample.count == 2 * Self.PAGE and not sample.offset % Self.PAGE:
+                step = 2
+                spread |= bit << 1
             if mask & bit:
                 continue
-            if mask & ((bit << 1) | (bit >> 1)):
+            if mask & ((bit << step) | (bit >> step)):
                 self.near += 1
             mask |= bit
             fresh += 1
@@ -413,14 +420,12 @@ struct _Scatter(Movable):
             if short and self.seen * 4 >= pages * 3:
                 return limit, 2
             return 0, 0
-        # Exact hints can cover a short shuffle cheaply. For the first
-        # sixteen groups require local density before widening them,
-        # unless coverage already exceeds a quarter of the pages or the
-        # average request spans more than one page.
-        if (
-            self.groups <= 16
-            and self.seen * 4 <= pages
-            and self.demand <= self.seen * Self.PAGE
+        # Exact hints can cover a short shuffle cheaply. With two-page
+        # records they remain competitive well into the pass. Require
+        # local density until starts cover a quarter of the pages.
+        if self.seen * 4 <= pages and (
+            (self.groups <= 16 and self.demand <= self.seen * Self.PAGE)
+            or self.demand == self.seen * 2 * Self.PAGE
         ):
             return limit, 48
         if self.seen * 3 >= pages or (short and self.seen * 4 >= pages):
@@ -779,7 +784,11 @@ struct _Engine(Movable):
         self.method = method
 
     def _cold(
-        mut self, requests: ImmSpan[Sample, _], n: Int
+        mut self,
+        requests: ImmSpan[Sample, _],
+        n: Int,
+        *,
+        allow_scatter: Bool = False,
     ) raises -> ReadMethod:
         var first = requests[0]
         if not first.count:
@@ -826,11 +835,19 @@ struct _Engine(Movable):
             and abs(second.offset - first.offset) > 2 * n
         ):
             if (
-                n == 4096
-                and self.alignment >= 4096
+                self.alignment >= _Scatter.PAGE
                 and not (first.offset | second.offset) % self.alignment
             ):
-                return .uring
+                if n == _Scatter.PAGE:
+                    return .uring
+                if (
+                    allow_scatter
+                    and self.alignment == _Scatter.PAGE
+                    and n == 2 * _Scatter.PAGE
+                    and self.depth >= 32
+                ):
+                    self.advise = True
+                    return .uring
             # Sparse fixed records can waste many pages of readahead.
             return .direct
         if same and not adjacent and n <= 12288:
@@ -1140,6 +1157,17 @@ struct _Engine(Movable):
         self.advise = False
         var choice = ReadMethod.mmap if compact else ReadMethod.pread
         var size = entry.size
+        var scatter = (
+            not hot
+            and compact
+            and separate
+            and self.depth >= 16
+            and len(requests) >= 32
+            and 256 <= n <= 3 * _Scatter.PAGE
+            and self.capacity >= _Scatter.BLOCK
+            and 4 << 20 <= size <= 256 << 20
+            and external_call["getpagesize", Int32]() == _Scatter.PAGE
+        )
         var subset = (
             not hot
             and compact
@@ -1147,7 +1175,7 @@ struct _Engine(Movable):
             and self._hot_subset(entry.handle.fd(), size, requests)
         )
         if not hot and not subset:
-            choice = self._cold(requests, n)
+            choice = self._cold(requests, n, allow_scatter=scatter)
             if choice == .direct:
                 choice = self._direct_method(
                     requests, index, n, scattered_shard=compact and separate
@@ -1171,16 +1199,9 @@ struct _Engine(Movable):
             choice = self.cached.choose(choice)
         self._switch(choice)
         if (
-            not hot
+            scatter
             and choice == .uring
-            and compact
-            and separate
             and not self.scatter
-            and self.depth >= 16
-            and len(requests) >= 32
-            and 256 <= n <= 3 * _Scatter.PAGE
-            and self.capacity >= _Scatter.BLOCK
-            and 4 << 20 <= size <= 256 << 20
             and (
                 self.alignment == _Scatter.PAGE
                 or (
@@ -1189,7 +1210,6 @@ struct _Engine(Movable):
                     and _Scatter.dispersed(requests, size)
                 )
             )
-            and external_call["getpagesize", Int32]() == _Scatter.PAGE
         ):
             self.scatter = _Scatter(
                 size, subpage=self.alignment < _Scatter.PAGE

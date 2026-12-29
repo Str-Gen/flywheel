@@ -98,7 +98,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   Cold large requests favor direct I/O. The first cold indexed file can
   supply an alignment estimate through `DirectFile`. Page-sized alignment
   favors buffered I/O for unaligned ranges, adjacent runs and scattered
-  aligned 4 KiB pages. Each direct read still respects
+  aligned 4 KiB pages. This also applies to aligned 8 KiB records in
+  a compact shard when groups and queue depth are both at least 32
+  and the reader can track scattered requests as described below.
+  Each direct read still respects
   the target file's own constraints. Small scattered ranges favor buffered
   io_uring, sometimes with read-ahead hints above 1 KiB. Merged small sequential ranges
   favor pread below 512 KiB. For larger merged reads, the first
@@ -153,9 +156,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   can also warm nearby ranges in one compact shard of 4–256 MiB. This
   needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
   tracks distinct start pages for ranges from 256 bytes to 12 KiB in
-  the first 256 samples of each group. For records up to 4 KiB it can
-  start with hints for just the requested ranges, stopping when few
-  new pages appear. With 4 KiB direct alignment and an open shard, two
+  the first 256 samples of each group. For records up to 4 KiB and
+  the aligned 8 KiB case above, it can start with hints for just the
+  requested ranges, stopping when few new pages appear. With 4 KiB
+  direct alignment and an open shard, two
   runtime workers can split a sorted group of at least 32 such hints.
   They request the same bytes as a single worker. The reader submits
   the group to the queue after both finish.
@@ -172,6 +176,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
     The same local threshold applies for the first 16 groups if
     requests average at most 4 KiB per new start page and cover at
     most a quarter of the pages.
+    For aligned 8 KiB records, neighbouring starts are two pages apart.
+    The local threshold applies until starts cover more than a quarter
+    of the pages, which takes half the records in a packed file.
   - With finer direct alignment, the first range must be 256 bytes to
     1 KiB. Initial per-record hints need at least four jumps of a quarter
     of the shard or more in the first 16 gaps. Larger hints wait for

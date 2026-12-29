@@ -419,6 +419,25 @@ def cold_ranges(paths: List[String]) raises:
     assert_equal(engine._cold(large, 4096), ReadMethod.uring)
     pages[0].offset = 1
     assert_equal(engine._cold(pages, 4096), ReadMethod.direct)
+    var pairs = [Sample(1, (i * 331 % 512) * 8192, 8192) for i in range(32)]
+    assert_equal(engine._cold(pairs, 8192), ReadMethod.direct)
+    assert_equal(
+        engine._cold(pairs, 8192, allow_scatter=True), ReadMethod.uring
+    )
+    assert_true(engine.advise)
+    engine.advise = False
+    for alignment, depth, offset in [
+        (512, 32, 0),
+        (4096, 16, 0),
+        (4096, 32, 3),
+    ]:
+        engine.alignment = alignment
+        engine.depth = depth
+        pairs[0].offset = offset
+        assert_equal(
+            engine._cold(pairs, 8192, allow_scatter=True), ReadMethod.direct
+        )
+        assert_true(not engine.advise)
 
 
 def cold_shuffle(path: String) raises:
@@ -509,17 +528,20 @@ def exact_hints(path: String, size: Int) raises:
     assert_equal(refused.hint_bytes, reader.stats().hint_bytes)
 
 
-def short_shuffle() raises:
+def short_shuffle(pages_per_record: Int) raises:
     comptime page = _Scatter.PAGE
     var history = _Scatter(4096 * page)
+    var width = page * pages_per_record
+    var pairs = 2048 // pages_per_record
     for group in range(17):
-        # Disperse pairs of neighbouring starts across the file.
-        # Every group visits 64 new pages. Sixteen groups reach 25%.
+        # Disperse pairs of neighbouring records across the file.
+        # After sixteen groups 25% of the pages hold a record start.
+        # The records themselves cover 25% or 50% of the file.
         var samples = List[SampleInfo]()
         for i in range(64):
-            var pair = ((group * 32 + i // 2) * 1031) % 2048
-            var offset = (pair * 2 + i % 2) * page
-            samples.append(SampleInfo(0, offset, i * page, page))
+            var pair = ((group * 32 + i // 2) * 1031) % pairs
+            var offset = (pair * 2 + i % 2) * width
+            samples.append(SampleInfo(0, offset, i * width, width))
         var limit, pages = history._budget(samples)
         if group < 8:
             assert_equal(limit, 0)
@@ -875,7 +897,8 @@ def main() raises:
         with open(paths[1], "r") as f:
             assert_equal(Int(f.seek(0, 2)), size(1))
         cached_choice()
-        short_shuffle()
+        short_shuffle(1)
+        short_shuffle(2)
         fallback(paths)
         cold_ranges(paths)
         reuse_history()
