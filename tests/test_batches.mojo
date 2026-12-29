@@ -142,9 +142,9 @@ def exercise(paths: List[String], mode: ReadMethod, depth: Int) raises:
 
 
 def cached_choice() raises:
-    for cost in [50, 99, 150]:
+    for cost in [50, 99, 124, 125, 150]:
         var trial = _CachedReads()
-        var last = trial._CHECKS if cost == 50 else 2
+        var last = trial._CHECKS if cost == 50 else (4 if cost < 125 else 2)
         for turn in range(last + 1):
             assert_true(not trial.observe(0, 0))
             var n = trial.samples() - trial.sample
@@ -157,15 +157,16 @@ def cached_choice() raises:
                     trial.observe(100, duration), decide and i == n - 1
                 )
         assert_equal(trial.queued, cost == 50)
-    # Confirm a slow start, then compare again on real batches.
+    # Three close losses followed by a clear win. Keep testing the
+    # queue for sustained slowdowns after the workers have settled.
     var late = _CachedReads()
-    for turn in range(3):
-        var ns = 100 if not turn else (120 if turn == 1 else 50)
+    for ns in [100, 120, 110, 97, 50]:
         var n = late.samples() - late.sample
         for _ in range(n):
             _ = late.observe(100, ns)
     assert_true(late.queued)
     assert_equal(late.slow, 0)
+    assert_equal(late.checks, 1)
     late.workers = 1
     assert_equal(late.choose(.pread), ReadMethod.pread)
     late.workers = 2

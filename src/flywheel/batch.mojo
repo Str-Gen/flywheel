@@ -250,10 +250,12 @@ struct _CachedReads(Movable):
             self.sample = -Self._RING_SETTLE
             self.queued = True
         elif not self.checks and median * 1.05 >= self.baseline:
-            # Startup can spill into the first timed group. Confirm a loss
-            # before giving up lookahead for the rest of the run.
-            if not self.slow:
-                self.slow = 1
+            # Startup can spill into several timed groups. Confirm a
+            # clear loss twice and allow up to four groups for close calls.
+            if not self.slow or (
+                self.slow < 3 and median < self.baseline * 1.25
+            ):
+                self.slow += 1
                 self.sample = 0
                 return False
             self.queued = False

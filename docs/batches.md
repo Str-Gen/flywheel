@@ -204,7 +204,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   The timing includes the preceding callback in `for_each`, where workers
   can slow down the consumer. It excludes arbitrary delays between manual
   `submit` and `finish` calls. A losing first group gets a second check
-  to account for worker startup. A ring that improves
+  to account for worker startup. When the median cost per byte stays
+  within 25% of the baseline, the reader allows up to four groups for
+  the workers to settle. A ring that improves
   median time per byte by about 5% gets up to seven further groups of
   twenty real batches to confirm that it keeps up. Two consecutive
   groups averaging more than 15% above the synchronous baseline (ignoring the
