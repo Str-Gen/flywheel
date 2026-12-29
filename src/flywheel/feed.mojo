@@ -75,9 +75,14 @@ struct _Stage(Movable):
 struct BatchFeed(Movable):
     """Reusable upload slots on one exclusive stream.
 
-    Use a feed per device and pass the same reader to each in turn.
-    The callback may enqueue work only on its supplied context. Treat
-    the device buffer as read-only and never retain it after returning.
+    Pass one reader to several feeds in turn. Each feed owns its host
+    and device slots. The reader retains the queue and file cache.
+
+    Safety:
+        Enqueue all uses of the read-only device buffer on the supplied
+        context before the callback returns. Never retain the handle or
+        use it on another stream. MAX cannot enforce this borrow.
+        Keep other memory used by queued work alive through the drain.
     """
 
     var _ctx: DeviceContext[]
@@ -97,7 +102,22 @@ struct BatchFeed(Movable):
         share: Bool = False,
         overlap: Bool = True,
     ) raises:
-        """Reserve slots of reader.max_bytes() each on host and device."""
+        """Reserves host slots and any device buffers needed for copies.
+
+        Args:
+            ctx: The context for consumer work.
+            reader: The source of the per-slot byte limit. The feed
+                retains the capacity and does not retain the reader.
+            slots: The number of rotating slots from 1 to 16. Defaults to 2.
+            share: Whether to require device access to the host pages in
+                place. Defaults to `False`.
+            overlap: Whether to try a separate upload stream for multiple
+                copied slots on a discrete GPU. Defaults to `True`.
+
+        Raises:
+            Error: If the slot count is invalid, allocation fails or the
+                requested sharing mode is unavailable.
+        """
         if not 1 <= slots <= 16:
             raise Error("slots must be in 1..16")
         self._ctx = ctx.copy()
@@ -124,17 +144,36 @@ struct BatchFeed(Movable):
             self._up.enqueue_wait_for(ctx)
 
     def overlaps(self) -> Bool:
-        """Whether uploads use an independent stream."""
+        """Reports how the feed schedules uploads.
+
+        Returns:
+            `True` when an independent upload stream is active.
+        """
         return self._up != self._ctx
 
     def transfer_kind(self, slot: Int = 0) raises -> TransferKind:
-        """Inspect the transfer policy of this slot."""
+        """Inspects one slot after registration.
+
+        Args:
+            slot: The zero-based slot index. Defaults to 0.
+
+        Returns:
+            The slot's shared, pinned or pageable delivery path.
+
+        Raises:
+            Error: If the slot index is out of range.
+        """
         if slot < 0 or slot >= len(self._slots):
             raise Error("Invalid transfer slot")
         return self._slots[slot].transfer_kind()
 
     def synchronize(mut self) raises:
-        """Drain device work. Preserve any prepared host batch."""
+        """Drains queued device work and preserves any prepared batch.
+
+        Raises:
+            Error: If a stream wait fails. The feed must drain
+                successfully before it can reuse the slots.
+        """
         if self._pending:
             self._failed = True
             self._ctx.synchronize()
@@ -151,7 +190,20 @@ struct BatchFeed(Movable):
         requests: ImmSpan[Sample, _],
         body: Some[_Body],
     ) raises:
-        """Enqueue one batch. Drain on error, explicit synchronize or drop."""
+        """Reads one batch and enqueues its upload and consumer work.
+
+        Call `synchronize` before inspecting results. The feed also
+        attempts to drain on error or destruction.
+
+        Args:
+            reader: An idle reader whose maximum batch fits each slot.
+            requests: Samples in delivery order.
+            body: Callback receiving the context, borrowed boundaries
+                and read-only device bytes for this batch.
+
+        Raises:
+            Error: If preparation, submission or the callback fails.
+        """
         self.prepare(reader, requests)
         self.consume(body)
 
@@ -162,11 +214,25 @@ struct BatchFeed(Movable):
         *,
         following: ImmSpan[Sample, _] = ImmSpan[Sample, ImmStaticOrigin](),
     ) raises:
-        """Fill one host slot for a later consume or cancel.
+        """Fills one host slot for a later `consume` or `cancel`.
 
-        If the next group is known, following lets a reader without a
-        usable ring start fetching whole files. It borrows no slot and
-        does not validate or retain those requests.
+        The reader is free for another feed once this call returns. A
+        copy releases host pages at upload completion. Shared pages
+        remain busy through the previous consumer's last use.
+
+        Args:
+            reader: An idle reader whose maximum batch fits each slot.
+            requests: The group to read now, in delivery order.
+            following: Optional whole-file requests for the next group.
+                Defaults to an empty span. After ring failure the reader
+                can open files and hint pages even if the group changes.
+                Pass the requests again to validate and read them.
+
+        Raises:
+            Error: If a group is already prepared, the reader is busy or
+                too large, a slot cannot be reclaimed or a read fails.
+                After a terminal disk wait failure, replace both the
+                reader and the feed.
         """
         _ = self._prepare(reader, requests, requests[:0], hinted=False)
         if len(following):
@@ -220,7 +286,17 @@ struct BatchFeed(Movable):
             raise e^
 
     def consume(mut self, body: Some[_Body]) raises:
-        """Enqueue the prepared upload and scope its use to body."""
+        """Enqueues the prepared batch and calls its consumer once.
+
+        Args:
+            body: Callback receiving the context, borrowed boundaries
+                and read-only device bytes. Enqueue all uses on that
+                context before returning.
+
+        Raises:
+            Error: If no batch is prepared, submission fails or the
+                callback raises. A failed delivery attempts a drain.
+        """
         if self._failed:
             self.synchronize()
         try:
@@ -235,7 +311,11 @@ struct BatchFeed(Movable):
             raise e^
 
     def cancel(mut self) raises:
-        """Discard the prepared batch and drain earlier uploads and uses."""
+        """Discards any prepared batch and drains previous work.
+
+        Raises:
+            Error: If a stream wait fails.
+        """
         self._prepared = False
         self.synchronize()
 
@@ -253,7 +333,24 @@ struct BatchFeed(Movable):
         batch_size: Int,
         body: Some[_Body],
     ) raises:
-        """Deliver groups of batch_size samples and drain, including a tail."""
+        """Delivers consecutive groups and drains after the final group.
+
+        The last group may be short. The feed can hint one following
+        group before the callback, even if the callback raises.
+
+        Args:
+            reader: An idle reader whose maximum batch fits each slot.
+            requests: Samples in delivery order.
+            batch_size: Positive number of samples per group, up to the
+                reader's sample limit.
+            body: Callback receiving the context, borrowed boundaries
+                and read-only device bytes for each group.
+
+        Raises:
+            Error: If the group size is invalid, delivery fails, the
+                callback raises or a stream wait fails. Earlier groups
+                may already have run.
+        """
         if batch_size <= 0 or batch_size > reader._io.limit:
             self.synchronize()
             raise Error("batch_size must be positive and within max_samples")
@@ -268,6 +365,10 @@ struct BatchFeed(Movable):
         self.synchronize()
 
     def __deinit__(deinit self):
+        """Drains outstanding work before releasing registered storage.
+
+        A failed final wait aborts the process to avoid freeing live slots.
+        """
         if self._pending:
             try:
                 self.synchronize()

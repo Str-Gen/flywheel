@@ -33,17 +33,18 @@ union _Backing[dtype: DType](Movable):
 
 
 struct HostWindow[dtype: DType](Movable, Sized):
-    """Fixed-capacity staging with borrowed access to uninitialized host data.
+    """Fixed-capacity staging with borrowed access to host memory.
 
-    Use a private page-aligned mapping and register it with MAX. When the
-    backend declines registration, allocate a normal MAX HostBuffer. The
-    logical length excludes any page rounding or runtime pool overhead.
+    Use `upload` and `download` on the device buffer's own context.
+    Each operation takes ownership of the window until `wait` completes.
 
-    Use upload and download on the device buffer's own context. They keep
-    the window out of reach until the copy is done. To run several copies
-    from one window, pass its span to ctx.enqueue_copy directly. The
-    caller must retain the window and fence every participating stream
-    before reusing or dropping it.
+    Parameters:
+        dtype: The element type on both sides of the transfer.
+
+    Safety:
+        Initialize elements before reading or uploading them. If passing
+        a span directly to `ctx.enqueue_copy`, keep the window alive and
+        wait for every participating stream before reusing or dropping it.
     """
 
     var _backing: _Backing[Self.dtype]
@@ -58,6 +59,17 @@ struct HostWindow[dtype: DType](Movable, Sized):
         return count * item
 
     def __init__(out self, ctx: DeviceContext[], count: Int) raises:
+        """Allocates a staging window and tries to register it with MAX.
+
+        If registration fails, the window uses a MAX host buffer.
+
+        Args:
+            ctx: The context for registration or allocation.
+            count: The positive number of elements to reserve.
+
+        Raises:
+            Error: If the byte size is invalid or allocation fails.
+        """
         var memory = Region(-1, Self._byte_size(count))
         memory.prefer_large_pages()
         var binding = Binding(ctx, memory.bytes(), share=False)
@@ -70,6 +82,15 @@ struct HostWindow[dtype: DType](Movable, Sized):
     def __init__(
         out self, *, _unregistered: DeviceContext[], count: Int
     ) raises:
+        """Uses the MAX host buffer path without trying registration.
+
+        Args:
+            _unregistered: The allocation context for testing fallback.
+            count: The positive number of elements to reserve.
+
+        Raises:
+            Error: If the byte size is invalid or allocation fails.
+        """
         # MAX converts the element count to bytes during allocation.
         _ = Self._byte_size(count)
         self._backing = .buffer(
@@ -78,10 +99,20 @@ struct HostWindow[dtype: DType](Movable, Sized):
         self._count = count
 
     def __len__(self) -> Int:
+        """Reports the staging capacity.
+
+        Returns:
+            The element count, excluding any allocation padding.
+        """
         return self._count
 
     def registered(self) -> Bool:
-        """Whether the private mapping was registered directly."""
+        """Identifies the backing allocation.
+
+        Returns:
+            `True` for a directly registered private mapping and `False`
+            for a MAX host buffer. Both can provide pinned storage.
+        """
         match self._backing:
             case .mapping(_):
                 return True
@@ -91,7 +122,12 @@ struct HostWindow[dtype: DType](Movable, Sized):
     def span(
         ref self,
     ) -> Span[Scalar[Self.dtype], _WindowOrigin[origin_of(self)]]:
-        """Borrow the current allocation with the mutability of this handle."""
+        """Borrows the host allocation with the mutability of this handle.
+
+        Returns:
+            A span of exactly `len(self)` elements. Moving or replacing
+            the window invalidates this span and its slices.
+        """
         comptime origin = _WindowOrigin[origin_of(self)]
         # SAFETY: the backing store lives as long as this handle, holds
         # _count elements and is page or runtime aligned. The device mapping
@@ -118,10 +154,20 @@ struct HostWindow[dtype: DType](Movable, Sized):
         *,
         count: Optional[Int] = None,
     ) raises -> HostCopy[Self.dtype]:
-        """Start copying this window to dst. Call wait to get it back.
+        """Starts a host-to-device copy and transfers window ownership.
 
-        The lengths must match, unless count selects the first elements of
-        both. Any error destroys the window.
+        Args:
+            ctx: The context that owns `dst`.
+            dst: The destination device buffer.
+            count: Prefix length in elements, including zero. The default
+                `None` copies the full window and requires equal lengths.
+
+        Returns:
+            A pending copy. Call `wait` to recover the window.
+
+        Raises:
+            Error: If the stream or lengths are invalid or submission
+                fails. The window is consumed even on error.
         """
         return HostCopy(ctx, self^, dst, count, upload=True)
 
@@ -132,10 +178,20 @@ struct HostWindow[dtype: DType](Movable, Sized):
         *,
         count: Optional[Int] = None,
     ) raises -> HostCopy[Self.dtype]:
-        """Start copying src into this window. Call wait to read the result.
+        """Starts a device-to-host copy and transfers window ownership.
 
-        The lengths must match, unless count selects the first elements of
-        both. Any error destroys the window.
+        Args:
+            ctx: The context that owns `src`.
+            src: The source device buffer.
+            count: Prefix length in elements, including zero. The default
+                `None` fills the full window and requires equal lengths.
+
+        Returns:
+            A pending copy. Call `wait` before reading the result.
+
+        Raises:
+            Error: If the stream or lengths are invalid or submission
+                fails. The window is consumed even on error.
         """
         return HostCopy(ctx, self^, src, count, upload=False)
 
@@ -157,10 +213,13 @@ def _synchronize(ctx: DeviceContext[]) raises:
 struct HostCopy[dtype: DType](
     not Deinitable else "call wait() to get the host window back", Movable
 ):
-    """A queued copy that owns its host window until wait returns it.
+    """A queued copy that owns its host window until `wait` returns it.
 
-    The window cannot be read, changed or dropped during the copy, and
-    forgetting to wait does not compile.
+    A copy cannot be discarded. Finish it before leaving a scope, including
+    on an error path.
+
+    Parameters:
+        dtype: The common element type of the two buffers.
     """
 
     var _ctx: DeviceContext[]
@@ -175,6 +234,22 @@ struct HostCopy[dtype: DType](
         *,
         upload: Bool,
     ) raises:
+        """Queues a copy on the device buffer's stream.
+
+        Prefer `HostWindow.upload` and `HostWindow.download` when the
+        direction is known at the call site.
+
+        Args:
+            ctx: The context that owns `device`.
+            host: The window to move into this operation.
+            device: The device buffer to read or write.
+            count: Prefix length in elements, or `None` for equal lengths.
+            upload: Whether to copy from host to device.
+
+        Raises:
+            Error: If the stream or lengths are invalid or submission
+                fails.
+        """
         var n = _copy_length(len(host), len(device), count)
         if not owns(ctx, device):
             raise Error("Device buffer belongs to a different stream")
@@ -195,9 +270,15 @@ struct HostCopy[dtype: DType](
         self._host = host^
 
     def wait(deinit self) raises -> HostWindow[Self.dtype]:
-        """Finish all work queued on the context and return the window.
+        """Waits for the owning stream, even for a zero-length prefix.
 
-        An error destroys the window after one more attempt to drain.
+        Returns:
+            The original window, ready for host access.
+
+        Raises:
+            Error: If the first wait fails. A successful retry releases
+                the window before raising. Two failures abort the process
+                to avoid freeing memory still in use.
         """
         return self^._wait[_synchronize]()
 

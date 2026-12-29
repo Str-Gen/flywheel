@@ -146,13 +146,18 @@ struct _Pipeline(Movable):
 
 
 struct DeviceLink[dtype: DType](Movable):
-    """Reuse bounded pinned storage for transfers on two borrowed streams.
+    """Completed transfers between two exclusive MAX streams.
 
-    A and B are distinct contexts. All source and destination allocations
-    must belong to their designated context and be disjoint during each
-    transfer. The caller must exclusively control both streams throughout
-    each call. Transfers return after both contexts complete. An enqueue
-    failure can leave destination contents incomplete.
+    The link retains both contexts and reuses bounded host storage when
+    staging. Successful calls complete both streams before returning.
+
+    Parameters:
+        dtype: The common element type of the transfer buffers.
+
+    Preconditions:
+        Use distinct contexts and serialize access to both streams for
+        the duration of a call. Each destination must be disjoint from
+        every other participating range.
     """
 
     var _a: DeviceContext[]
@@ -174,10 +179,22 @@ struct DeviceLink[dtype: DType](Movable):
         window_bytes: Int = 16 << 20,
         overlap: Bool = True,
     ) raises:
-        """Choose a transport once and cap pinned bytes in each direction.
+        """Selects a transport for the lifetime of the link.
 
-        Staged transfers can use an extra upload stream on each device.
-        Set overlap=False to restrict all copies to the supplied contexts.
+        Args:
+            a: The first device context.
+            b: The second device context. Two streams on the same device
+                require explicit `.staged` mode.
+            method: Transport policy. Defaults to `.auto`, which can use
+                staging when peer access is unavailable.
+            window_bytes: Maximum host payload per direction. Defaults
+                to 16 MiB. Any partial element is excluded.
+            overlap: Whether to try an extra upload stream per device for
+                large staged transfers. Defaults to `True`.
+
+        Raises:
+            Error: If the contexts are incompatible, the window cannot
+                hold one element or required peer access is unavailable.
         """
         comptime item = size_of[Scalar[Self.dtype]]()
         comptime assert item > 0
@@ -194,6 +211,11 @@ struct DeviceLink[dtype: DType](Movable):
         self._from_b = None
 
     def __init__(out self, *, _like: Self):
+        """Reuses a link's contexts and policy with empty staging pools.
+
+        Args:
+            _like: The original link. Use `fresh` to request a new link.
+        """
         self._width = _like._width
         self._allow_overlap = _like._allow_overlap
         self._pipeline = None
@@ -205,20 +227,29 @@ struct DeviceLink[dtype: DType](Movable):
         self._from_b = None
 
     def fresh(self) -> Self:
-        """Make a link on the same pair of streams with no staging storage.
+        """Creates an independent staging pool on the same streams.
 
-        The two links share only their contexts. All calls using those
-        streams still need external serialization.
+        Returns:
+            A link with the same contexts and transport and no staged
+            bytes. Calls through either link still need serialization.
         """
         return Self(_like=self)
 
     def uses_peer(self) -> Bool:
-        """True for MAX device copies. Hardware counters establish the physical route.
+        """Reports the transport selected by the link.
+
+        Returns:
+            `True` for MAX device copies. Establishing the physical route
+            requires hardware counters.
         """
         return self._peer
 
     def staged_bytes(self) -> Int:
-        """Total retained pinned capacity in bytes, excluding driver overhead.
+        """Counts retained host capacity in both directions.
+
+        Returns:
+            The total payload bytes, excluding driver overhead and
+            allocation padding.
         """
         var n = 0
         if case .some(ref pool) = self._from_a:
@@ -228,11 +259,12 @@ struct DeviceLink[dtype: DType](Movable):
         return n * size_of[Scalar[Self.dtype]]()
 
     def staging_slots(self) -> Int:
-        """Return the retained slot count per active direction.
+        """Reports the number of staging slots per active direction.
 
-        Zero indicates no staging storage. More than one means that
-        large messages can reuse an upload stream and rotating slots.
-        Smaller messages still use the full window synchronously.
+        Returns:
+            Zero before staging, one for synchronous staging or three
+            when rotating slots are available. Small transfers still
+            use the full window synchronously.
         """
         if not self.staged_bytes():
             return 0
@@ -241,7 +273,15 @@ struct DeviceLink[dtype: DType](Movable):
     def send(
         mut self, src: DeviceBuffer[Self.dtype], dst: DeviceBuffer[Self.dtype]
     ) raises:
-        """Copy the entire source into an equal-length destination on the other stream.
+        """Copies one buffer to the other stream and waits for completion.
+
+        Args:
+            src: The source buffer on either stream.
+            dst: An equal-length destination on the opposite stream.
+
+        Raises:
+            Error: If a buffer is invalid or a transfer or wait fails.
+                A failed transfer can leave the destination incomplete.
         """
         if len(src) != len(dst):
             raise Error("Transfer buffers must have identical lengths")
@@ -307,7 +347,26 @@ struct DeviceLink[dtype: DType](Movable):
         receive_a: DeviceBuffer[Self.dtype],
         receive_b: DeviceBuffer[Self.dtype],
     ) raises:
-        """Send A to B and B to A. The two directions may have different lengths.
+        """Exchanges buffers and waits for both directions to complete.
+
+        The two directions may have different lengths. Either may be
+        empty. All buffers must belong to their indicated streams.
+
+        Args:
+            send_a: Source on the first stream.
+            send_b: Source on the second stream.
+            receive_a: Destination on the first stream matching `send_b`.
+            receive_b: Destination on the second stream matching `send_a`.
+
+        Raises:
+            Error: If buffer validation, staging, transfer or a wait
+                fails. Either destination can be incomplete after a
+                failed transfer.
+
+        Safety:
+            Do not access any destination concurrently. A terminal wait
+            failure after submission aborts the process to prevent reuse
+            of memory still in flight.
         """
         if (
             not owns(self._a, send_a)
