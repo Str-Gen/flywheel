@@ -374,6 +374,38 @@ executable sizes and matching hot instructions don't establish byte
 identity. The binaries differed. Variance across runs, especially on
 Ultra, can also exceed the difference between builds.
 
+### Check a local Conda installation
+
+On a Linux host that permits io_uring and direct reads, run
+`pixi run --locked -e packaging conda-build` in the Flywheel checkout.
+The recipe tests require both modes. We built both packages locally
+and took the two `.conda` files from `build/conda/linux-64`.
+
+On the destination Linux x86-64 host, use a system C compiler and a
+shell without source import overrides. Start in a fresh directory
+containing `examples/batches.mojo` copied as `batches.mojo` and a
+`packages` subdirectory containing only the two package files.
+
+```sh
+pixi init -c https://conda.modular.com/max -c conda-forge
+pixi add "$PWD"/packages/*.conda
+pixi run --locked mojo run --target-accelerator=none batches.mojo pixi.toml pixi.lock
+```
+
+The first line of program output gives two samples and the combined
+size of the manifest and lock. Pixi 0.85 records local file URLs, so
+add the packages on the destination host.
+
+We also installed the packages built on Ryzen on a worker with two
+RTX PRO 4500s. The worker had neither library's source tree. The
+installed modules matched the four-host checks byte for byte. Both
+devices passed the positioned feed tests with one, two and three
+registered slots under the `pread` fallback. The
+[split-file example](benchmarks.md#feeding-multiple-accelerators)
+matched the independent checksum for 192 MiB plus 983 bytes, including
+two-device reads with 262,168 bytes of lookahead and both pinned and
+shared transfers.
+
 ## When the kernel refuses a queue
 
 A separate Linux worker with eight CPU threads, 32 GiB of RAM and
