@@ -328,3 +328,24 @@ The last columns give useful GB/s, Linux storage bytes, process CPU
 microseconds and the active pread worker limit. One-window repeats can
 reuse the staged bytes. For a file up to 8 MiB, this includes the
 device upload.
+
+### Matching the preceding scan
+
+The order of methods can affect the first warm pass. To test that
+effect, run the following comparison on a Linux host with working
+direct and buffered queues. Replace `gpu` with `cpu` for CPU scans.
+
+```sh
+mkdir -p build
+pixi run --locked mojo build -O3 -I src -I deps/io_uring examples/bench_scan_order.mojo -o build/scan-order
+build/scan-order build gpu 18
+```
+
+The last argument gives the number of trials. Each trial covers all
+18 combinations of six preceding cold methods and three warm methods
+on the same 256 MiB file with 8 MiB windows. Each cold row precedes a
+fresh warm reader and its three rescans. The benchmark checks the whole
+file through a CPU mapping before the warm reader starts, just as in
+`build/scan`. Compare warm rows with the same preceding cold method.
+Each trial requests eviction 18 times. A single trial is enough to
+check the setup.
