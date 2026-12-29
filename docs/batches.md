@@ -294,6 +294,7 @@ build/batches build robot 1024 65536 32 7 shuffle warm
 build/batches build sparse 1024 131072 32 7 shuffle cold 16
 build/batches build images 1536 36864 24 1 stride warm --overlap
 build/batches build packed 4096 131072 64 7 seq cold --overlap
+build/batches build loose 4096 4096 32 6 shuffle cold --reopen --overlap --histogram
 build/batches build packed 4096 4096 64 7 shuffle cold --take=64 --reopen
 build/batches build tokens 16384 8192 64 7 stride cold --take=2048 --cycle=256
 ```
@@ -335,9 +336,15 @@ page eviction. Setup includes copying the paths into a new reader.
 The first batch pays for any deferred queue construction and allocation.
 Add `setup_ns` to `first_ns` for time to first use, or to `elapsed_ns`
 for the cost of a complete job. Neither sum includes final teardown.
-First and elapsed include checksumming. The first three percentiles
-cover batch waits. The next three include the checksum. Page faults for
-borrowed bytes can occur during that checksum. The final columns count
+
+Use `--histogram` to add CPU work to every method. After checksumming
+each batch, the benchmark counts the occurrences of all 256 byte values.
+It checks every bin against counts from the fixture generator outside
+the timer.
+
+First and elapsed include the checksum and any histogram work. The
+first three percentiles cover batch waits. The next three include CPU
+work. Reading borrowed bytes can trigger page faults. The final columns count
 accepted read-ahead hints, bytes copied from a mapping, bytes borrowed
 in place and bytes covered by accepted hints. Use enough
 batches for the requested tail. CPU time is
@@ -347,8 +354,8 @@ and request eviction of only these fixtures. Check Linux process
 `read_bytes` before drawing conclusions about physical I/O. Kernel
 worker accounting and readahead can make it differ from requested bytes.
 
-Append `--overlap` to use `for_each`. Wait time runs from the previous
-checksum through entry to the next callback. It includes submission of
+Append `--overlap` to use `for_each`. Wait time runs from the end of one
+callback's work through entry to the next. It includes submission of
 any lookahead, which can do substantial work even on an asynchronous
 path. Controls keep the same schedule with either setting.
 

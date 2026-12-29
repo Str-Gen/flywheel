@@ -49,6 +49,7 @@ struct Fixture(Movable):
     var ranges: List[FileRange]
     var total: Int
     var expected: UInt32
+    var histogram: List[Int]
 
     def __init__(
         out self,
@@ -82,6 +83,7 @@ struct Fixture(Movable):
         self.ranges = []
         self.total = 0
         self.expected = 0
+        self.histogram = []
         var sources = List[Sample](length=n, fill=Sample(0))
         var sizes = List[Int](length=n, fill=0)
         var data = List[Byte](length=width, fill=0)
@@ -154,12 +156,17 @@ struct Fixture(Movable):
         mode: ReadMethod,
         depth: Int,
         overlap: Bool,
+        *,
+        histogram: Bool = False,
     ) raises:
         var reader = BatchReader(self.paths.copy(), method=mode, depth=depth)
         var total: UInt32 = 0
         var begin = 0
+        var counts = List[Int](length=256 if histogram else 0, fill=0)
 
-        def check(batch: Batch[_]) raises {mut total, mut begin, imm}:
+        def check(
+            batch: Batch[_],
+        ) raises {mut total, mut begin, mut counts, imm}:
             var end = min(begin + group, len(self.requests))
             assert_equal(len(batch), end - begin)
             var pos = 0
@@ -184,6 +191,8 @@ struct Fixture(Movable):
                     if data[k] != expected:
                         raise Error(t"wrong record {record}, byte {k}")
                     total += UInt32(expected)
+                    if histogram:
+                        counts[Int(expected)] += 1
                 pos += len(data)
             assert_equal(pos, len(batch.bytes))
             begin = end
@@ -192,6 +201,7 @@ struct Fixture(Movable):
         assert_equal(begin, len(self.requests))
         if mode == .auto:
             self.expected = total
+            self.histogram = counts^
         else:
             assert_equal(total, self.expected)
 
@@ -251,6 +261,7 @@ def measure(
         evict(data.paths)
     var waits = List[Int](capacity=len(data.requests))
     var times = List[Int](capacity=len(data.requests))
+    var counts = List[Int](length=len(data.histogram), fill=0)
     var before = read_bytes()
     var t = perf_counter_ns()
     var method = ReadMethod.auto
@@ -291,9 +302,12 @@ def measure(
 
     def consume(
         bytes: ImmSpan[Byte, _]
-    ) {mut waits, mut times, mut sum, mut last}:
+    ) {mut waits, mut times, mut sum, mut last, mut counts}:
         waits.append(perf_counter_ns() - last)
         sum += checksum(bytes)
+        if len(counts):
+            for byte in bytes:
+                counts[Int(byte)] += 1
         var now = perf_counter_ns()
         times.append(now - last)
         last = now
@@ -340,6 +354,7 @@ def measure(
     var cpu_us = external_call["clock", Int]() - cpu
     var physical = read_bytes() - before
     assert_equal(sum, data.expected)
+    assert_equal(counts, data.histogram)
     var first = times[0]
     sort(Span(waits))
     sort(Span(times))
@@ -391,6 +406,7 @@ def main() raises:
     var args = argv()
     var overlap = False
     var reopen = False
+    var histogram = False
     var take: Optional[Int] = None
     var cycle: Optional[Int] = None
     var argc = len(args)
@@ -400,6 +416,8 @@ def main() raises:
             overlap = True
         elif arg == "--reopen" and not reopen:
             reopen = True
+        elif arg == "--histogram" and not histogram:
+            histogram = True
         elif arg.startswith("--take=") and not take:
             take = Int(arg.removeprefix("--take="))
         elif arg.startswith("--cycle=") and not cycle:
@@ -413,7 +431,8 @@ def main() raises:
         raise Error(
             "bench_batches DIR loose|packed|images|vision|tokens|robot|sparse N"
             " BYTES GROUP REPS [seq|stride|shuffle] [warm|cold] [depth]"
-            " [--overlap] [--reopen] [--take=RECORDS] [--cycle=RECORDS]"
+            " [--overlap] [--reopen] [--histogram] [--take=RECORDS]"
+            " [--cycle=RECORDS]"
         )
     var layout = String(args[2])
     var n = Int(args[3])
@@ -459,7 +478,9 @@ def main() raises:
         var data = Fixture(
             tmp.name, layout, n, width, order, take=take, cycle=cycle
         )
-        data.verify(width, layout, group, .auto, depth, overlap)
+        data.verify(
+            width, layout, group, .auto, depth, overlap, histogram=histogram
+        )
         data.verify(width, layout, group, .pread, depth, overlap)
         data.verify(width, layout, group, .mmap, depth, overlap)
         var ring = True
@@ -482,6 +503,8 @@ def main() raises:
         print("overlap", overlap)
         if reopen:
             print("reopen", reopen)
+        if histogram:
+            print("histogram", histogram)
         if take or cycle:
             var count = len(data.requests)
             print("take", count, "cycle", cycle.or_else(count))
