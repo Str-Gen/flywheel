@@ -1,13 +1,15 @@
 # Batch measurement notes
 
 Read [the four-host comparison](batch-results.md) for the machines,
-layouts, methods and commands. The following tables use the same runs.
-They keep a short first request separate from a long-lived reader.
+layouts, methods and commands. The startup, latency and resource tables
+use those runs. Additional tests below separate first use, method
+selection and CPU placement.
 
 ## Startup
 
-These are individual first observations, in **µs**. Each pair shows
-reader setup / first completed batch, including checksum in the latter.
+These are individual first observations, in **µs**, after the benchmark
+checked its fixtures with other readers. Each pair shows reader setup /
+first completed batch, including checksum in the latter.
 Reader setup includes moving a fresh catalogue into the reader after
 copying the benchmark paths. Staging, opening files and any deferred
 queue construction happen on demand. Tiny figures are sensitive to
@@ -15,14 +17,15 @@ allocator, scheduling and clock noise.
 
 | Fixture | A | B | Ryzen | Ultra |
 | --- | ---: | ---: | ---: | ---: |
-| loose warm | 1.3 / 9.1 | 1.5 / 10.5 | 1.3 / 27.8 | 1.8 / 102.5 |
-| packed warm | 0.5 / 11.7 | 1.5 / 13.3 | 1.1 / 22.9 | 3.2 / 167.6 |
-| vision warm | 0.9 / 112.5 | 0.7 / 107.5 | 1.3 / 258.3 | 2.8 / 316.5 |
-| vision cold | 0.6 / 480.5 | 0.8 / 643.1 | 1.8 / 1224.7 | 1.8 / 780.4 |
+| loose warm | 1.3 / 11.9 | 1.5 / 10.1 | 1.3 / 27.6 | 5.4 / 378.5 |
+| packed warm | 0.5 / 12.8 | 0.5 / 8.6 | 1.0 / 21.3 | 3.0 / 44.4 |
+| vision warm | 1.2 / 99.8 | 1.7 / 108.5 | 1.4 / 269.3 | 3.4 / 318.7 |
+| vision cold | 1.1 / 230.7 | 1.0 / 345.3 | 1.4 / 2988.3 | 1.5 / 291.1 |
 
 The first two cases use four 4 KiB samples in one call. The other two
-use 32 variable records up to 64 KiB in groups of eight. Each trial
-checks the entire fixture. Only the first invocation pays fresh setup.
+use 32 variable records up to 64 KiB in groups of eight. The first group
+pays for any deferred setup. The benchmark checks the whole fixture
+even in the rows that report only the first group.
 To reproduce the first and last rows, run
 
 ```sh
@@ -30,6 +33,47 @@ pixi run --locked build-batches
 build/batches build loose 4 4096 4 15 seq warm
 build/batches build vision 32 65536 8 9 shuffle cold
 ```
+
+### A reader in a new process
+
+The [first-use benchmark](batches.md#first-use-in-a-fresh-process)
+from `6302b70` times the reader before verification. With 64 warm
+files on A, the first pass took
+16.4 ms of wall time but just 0.15 ms of process CPU time. In all 16
+launches the Linux descriptor table grew from 64 to 128 entries. On
+Ryzen it started and stayed at 256. All four hosts recorded zero
+storage reads during these passes.
+
+Each cell gives the median **first / third pass in ms**, including the
+checksum and excluding reader construction. We ran 16 fresh processes
+per case, eight compiled from source and eight from the same precompiled
+packages, in repeating source, package, package, source order. The
+first-pass interquartile ranges for 64 files with the default limit
+were 3.15, 6.59, 0.01 and 13.77 ms respectively.
+
+| Files × KiB / group | A | B | Ryzen | Ultra |
+| --- | ---: | ---: | ---: | ---: |
+| 4 × 4 / 4 | 0.020 / 0.001 | 0.019 / 0.001 | 0.036 / 0.003 | 0.475 / 0.009 |
+| 64 × 4 / 64 | 16.408 / 0.048 | 15.400 / 0.044 | 0.284 / 0.046 | 27.630 / 0.053 |
+| 64 × 4 / 64, cap 32 | 0.137 / 0.066 | 0.128 / 0.065 | 0.296 / 0.176 | 0.784 / 0.232 |
+| 65 × 4 / 8 | 13.629 / 0.121 | 15.362 / 0.123 | 0.206 / 0.185 | 26.580 / 0.141 |
+| 1,024 × 4 / 32 | 14.130 / 0.993 | 16.666 / 0.969 | 3.352 / 2.810 | 31.208 / 2.625 |
+| 1,024 × 4 / 32, cap 32 | 1.502 / 1.082 | 1.637 / 1.169 | 3.297 / 2.792 | 2.981 / 1.398 |
+| 1,024 × 64 / 64, callback | 20.068 / 5.863 | 19.848 / 6.584 | 10.804 / 6.515 | 37.221 / 9.909 |
+| 1,024 × 64 / 64, callback, cap 32 | 11.081 / 7.707 | 11.790 / 10.393 | 11.550 / 7.515 | 8.149 / 6.850 |
+
+Separate traces placed long opens at descriptors 64, 128 and 256
+on A, B and Ultra. Opening then closing 300 temporary descriptors first
+moved these stalls out of the reader. A process can pay for growing
+its descriptor table regardless of read method.
+
+If the process reads a small file set just once, try `max_open=32`.
+This kept the table at 64 entries on A, B and Ultra. In the 64-file
+test the default opened no files on pass three. A limit of 32 required
+64 more opens. In a separate 15-pass comparison on A with the table
+already expanded, even reducing the limit from 64 to 60 cut throughput
+from 11.87 to 4.52 GB/s. A smaller cache can also force a queued batch
+to drain early.
 
 ## Wait and step time
 
@@ -47,34 +91,34 @@ can still depend on just a few waits.
 
 | Run | GB/s (IQR) | Samples/s | Setup / first | Wait p50 / p95 / p99 | Step p50 / p95 / p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Images A | 4.66 (0.09) | 94,723 | 28.9 / 1553.8 | 606 / 719 | 665 / 781 |
-| Images B | 4.54 (0.15) | 92,161 | 18.3 / 1528.7 | 609 / 747 | 671 / 812 |
-| Images Ryzen | 1.59 (0.01) | 32,303 | 34.4 / 3198.4 | 1897 / 2086 | 1984 / 2175 |
-| Images Ultra | 4.55 (1.31) | 92,461 | 26.4 / 1677.4 | 569 / 605 | 674 / 744 |
-| Vision A | 5.10 (0.02) | 103,809 | 3.0 / 1276.4 | 551 / 616 | 609 / 682 |
-| Vision B | 4.96 (0.02) | 100,836 | 2.3 / 1457.5 | 567 / 643 | 627 / 705 |
-| Vision Ryzen | 2.08 (0.03) | 42,385 | 4.0 / 2618.4 | 1747 / 2423 | 1830 / 2540 |
-| Vision Ultra | 4.51 (0.90) | 91,674 | 3.5 / 1930.7 | 583 / 689 | 701 / 812 |
-| Tokens A | 1.72 (0.14) | 558,439 | 3.0 / 564.5 | 220 / 345 / 425 | 228 / 352 / 432 |
-| Tokens B | 1.67 (0.13) | 544,876 | 3.0 / 559.4 | 218 / 384 / 414 | 225 / 391 / 422 |
-| Tokens Ryzen | 0.90 (0.06) | 292,877 | 2.5 / 1274.1 | 54 / 1299 / 2000 | 62 / 1308 / 2009 |
-| Tokens Ultra | 1.53 (0.02) | 496,773 | 1.9 / 587.7 | 245 / 354 / 402 | 259 / 367 / 415 |
-| Robot A | 3.36 (0.02) | 136,552 | 2.3 / 1045.3 | 415 / 479 / 539 | 466 / 533 / 595 |
-| Robot B | 4.03 (0.02) | 163,722 | 3.1 / 1114.7 | 340 / 375 / 413 | 390 / 429 / 467 |
-| Robot Ryzen | 1.82 (0.03) | 74,147 | 2.5 / 1811.5 | 911 / 1510 / 1801 | 956 / 1557 / 1847 |
-| Robot Ultra | 2.93 (0.68) | 119,295 | 3.7 / 1269.4 | 390 / 461 / 545 | 532 / 607 / 684 |
-| Sparse A | 0.65 (0.01) | 159,637 | 3.4 / 837.6 | 172 / 345 / 350 | 175 / 347 / 352 |
-| Sparse B | 0.62 (0.03) | 151,149 | 3.4 / 783.5 | 176 / 347 / 354 | 178 / 350 / 357 |
-| Sparse Ryzen | 0.30 (0.00) | 72,791 | 2.1 / 1509.4 | 427 / 531 / 597 | 430 / 534 / 601 |
-| Sparse Ultra | 0.81 (0.09) | 197,216 | 4.2 / 1655.1 | 154 / 178 / 233 | 158 / 182 / 238 |
-| Overlap A | 24.67 (7.70) | 501,943 | 2.8 / 727.6 | 19 / 207 | 107 / 286 |
-| Overlap B | 25.06 (5.84) | 509,838 | 2.0 / 583.7 | 31 / 177 | 104 / 255 |
-| Overlap Ryzen | 23.31 (0.97) | 474,193 | 1.8 / 1461.3 | 21 / 39 | 130 / 161 |
-| Overlap Ultra | 12.06 (0.19) | 245,361 | 3.0 / 1117.8 | 173 / 189 | 257 / 278 |
-| Million A | 1.66 (0.00) | 12,956,345 | 4.0 / 280.4 | 19 / 20 / 28 | 20 / 20 / 29 |
-| Million B | 1.66 (0.00) | 12,944,436 | 2.7 / 276.0 | 19 / 20 / 28 | 20 / 20 / 29 |
-| Million Ryzen | 1.98 (0.01) | 15,432,718 | 1.9 / 612.8 | 15 / 17 / 25 | 16 / 18 / 25 |
-| Million Ultra | 1.41 (0.05) | 10,995,901 | 2.4 / 855.3 | 21 / 24 / 28 | 23 / 26 / 30 |
+| Images A | 4.53 (0.11) | 92,074 | 15.4 / 1589.8 | 605 / 724 | 664 / 793 |
+| Images B | 4.71 (0.17) | 95,599 | 60.0 / 1416.4 | 599 / 697 | 658 / 758 |
+| Images Ryzen | 1.58 (0.01) | 32,150 | 32.7 / 3001.3 | 1900 / 2131 | 1992 / 2219 |
+| Images Ultra | 4.55 (2.29) | 92,479 | 48.5 / 2237.7 | 561 / 921 | 665 / 1059 |
+| Vision A | 5.03 (0.04) | 102,249 | 3.4 / 1444.3 | 555 / 644 | 614 / 710 |
+| Vision B | 5.00 (0.02) | 101,757 | 3.0 / 1526.1 | 570 / 625 | 629 / 686 |
+| Vision Ryzen | 2.06 (0.03) | 41,821 | 2.0 / 2293.0 | 1760 / 2456 | 1847 / 2572 |
+| Vision Ultra | 4.67 (0.07) | 95,075 | 4.0 / 1343.9 | 563 / 679 | 670 / 807 |
+| Tokens A | 1.73 (0.17) | 563,158 | 2.6 / 551.6 | 222 / 341 / 428 | 230 / 348 / 435 |
+| Tokens B | 1.75 (0.20) | 568,186 | 2.9 / 570.1 | 212 / 354 / 421 | 219 / 361 / 430 |
+| Tokens Ryzen | 1.51 (0.05) | 490,302 | 2.0 / 1247.5 | 32 / 1249 / 1425 | 41 / 1260 / 1437 |
+| Tokens Ultra | 1.51 (0.24) | 491,499 | 3.5 / 599.4 | 247 / 355 / 410 | 260 / 369 / 424 |
+| Robot A | 3.98 (0.04) | 161,767 | 2.6 / 1162.0 | 343 / 381 / 410 | 393 / 435 / 468 |
+| Robot B | 4.00 (0.02) | 162,706 | 2.7 / 1136.3 | 342 / 382 / 413 | 391 / 433 / 465 |
+| Robot Ryzen | 1.76 (0.02) | 71,421 | 2.8 / 1324.4 | 942 / 1532 / 1866 | 992 / 1575 / 1912 |
+| Robot Ultra | 3.65 (0.24) | 148,478 | 4.2 / 1263.5 | 358 / 462 / 494 | 425 / 530 / 558 |
+| Sparse A | 0.66 (0.01) | 160,455 | 3.5 / 839.5 | 173 / 345 / 348 | 175 / 348 / 350 |
+| Sparse B | 0.62 (0.02) | 151,714 | 3.8 / 947.7 | 176 / 349 / 364 | 179 / 351 / 369 |
+| Sparse Ryzen | 0.31 (0.00) | 76,664 | 2.0 / 1334.3 | 411 / 499 / 555 | 415 / 503 / 558 |
+| Sparse Ultra | 0.76 (0.13) | 185,720 | 2.9 / 1555.4 | 156 / 161 / 230 | 161 / 165 / 234 |
+| Overlap A | 25.71 (5.05) | 523,015 | 2.7 / 1034.8 | 27 / 123 | 103 / 214 |
+| Overlap B | 25.15 (8.88) | 511,627 | 3.3 / 821.6 | 20 / 123 | 97 / 206 |
+| Overlap Ryzen | 22.64 (1.00) | 460,717 | 2.5 / 754.9 | 21 / 47 | 128 / 162 |
+| Overlap Ultra | 12.04 (0.64) | 244,990 | 4.4 / 1437.4 | 174 / 186 | 258 / 281 |
+| Million A | 2.26 (0.01) | 17,618,172 | 3.1 / 293.9 | 14 / 15 / 17 | 14 / 15 / 17 |
+| Million B | 2.26 (0.00) | 17,650,729 | 3.1 / 282.5 | 14 / 14 / 16 | 14 / 15 / 17 |
+| Million Ryzen | 2.05 (0.02) | 16,027,926 | 2.0 / 626.2 | 15 / 16 / 20 | 16 / 17 / 21 |
+| Million Ultra | 1.75 (0.04) | 13,697,538 | 2.5 / 808.3 | 17 / 18 / 22 | 19 / 20 / 24 |
 
 ## Resources
 
@@ -83,7 +127,7 @@ It excludes work charged to other processes or kernel workers. RSS is
 the process high-water mark in MiB. The descriptor count is a snapshot
 of `/proc/self/fd` after the pass. Both include the fixture, benchmark
 plan, driver code and other readers the harness keeps for interleaving.
-An individual reader's [bounds](batches.md#limits) are smaller.
+See the [bounds for an individual reader](batches.md#limits).
 
 Opens and reads are per-pass counter deltas. A zero open count can
 mean all files were already open. Peak is the cumulative maximum
@@ -95,33 +139,33 @@ worker accounting can all affect this counter.
 
 | Run | CPU | MiB / FDs | Opens / reads / peak | Useful / storage MB |
 | --- | ---: | ---: | ---: | ---: |
-| Images A | 0.66 | 72 / 263 | 2048 / 2048 / 64 | 100.81 / 101.33 |
+| Images A | 0.67 | 72 / 263 | 2048 / 2048 / 64 | 100.81 / 101.33 |
 | Images B | 0.66 | 72 / 263 | 2048 / 2048 / 64 | 100.81 / 101.33 |
-| Images Ryzen | 0.62 | 72 / 263 | 2048 / 2048 / 64 | 100.81 / 104.87 |
+| Images Ryzen | 0.61 | 71 / 263 | 2048 / 2048 / 64 | 100.81 / 104.87 |
 | Images Ultra | 0.76 | 84 / 263 | 2048 / 2048 / 64 | 100.81 / 101.33 |
-| Vision A | 0.54 | 264 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
-| Vision B | 0.57 | 264 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
+| Vision A | 0.56 | 264 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
+| Vision B | 0.58 | 264 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
 | Vision Ryzen | 1.25 | 245 / 11 | 0 / 4094 / 64 | 201.32 / 201.33 |
-| Vision Ultra | 0.61 | 276 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
-| Tokens A | 0.93 | 92 / 11 | 0 / 16382 / 128 | 50.34 / 50.34 |
-| Tokens B | 0.92 | 91 / 11 | 0 / 16382 / 128 | 50.34 / 50.34 |
-| Tokens Ryzen | 0.81 | 92 / 10 | 4 / 16382 / 128 | 50.34 / 50.34 |
+| Vision Ultra | 0.58 | 276 / 11 | 0 / 4094 / 64 | 201.32 / 203.42 |
+| Tokens A | 0.91 | 91 / 11 | 0 / 16382 / 128 | 50.34 / 50.34 |
+| Tokens B | 0.92 | 92 / 11 | 0 / 16382 / 128 | 50.34 / 50.34 |
+| Tokens Ryzen | 1.73 | 93 / 10 | 4 / 16382 / 128 | 50.34 / 50.34 |
 | Tokens Ultra | 0.87 | 106 / 11 | 0 / 16382 / 128 | 50.34 / 50.34 |
-| Robot A | 0.39 | 63 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
-| Robot B | 0.46 | 63 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
-| Robot Ryzen | 1.28 | 48 / 23 | 0 / 8192 / 64 | 201.46 / 201.46 |
-| Robot Ultra | 0.47 | 74 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
+| Robot A | 0.46 | 63 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
+| Robot B | 0.45 | 63 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
+| Robot Ryzen | 1.26 | 48 / 23 | 0 / 8192 / 64 | 201.46 / 201.46 |
+| Robot Ultra | 0.28 | 74 / 23 | 0 / 8192 / 64 | 201.46 / 202.38 |
 | Sparse A | 0.31 | 313 / 11 | 0 / 4096 / 32 | 16.78 / 18.87 |
 | Sparse B | 0.31 | 313 / 11 | 0 / 4096 / 32 | 16.78 / 18.87 |
-| Sparse Ryzen | 0.55 | 312 / 11 | 0 / 4096 / 32 | 16.78 / 33.55 |
-| Sparse Ultra | 0.25 | 328 / 11 | 0 / 4096 / 32 | 16.78 / 18.87 |
-| Overlap A | 3.07 | 427 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
-| Overlap B | 3.39 | 426 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
-| Overlap Ryzen | 4.09 | 427 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
+| Sparse Ryzen | 0.67 | 312 / 11 | 0 / 4096 / 32 | 16.78 / 33.55 |
+| Sparse Ultra | 0.30 | 328 / 11 | 0 / 4096 / 32 | 16.78 / 18.87 |
+| Overlap A | 3.35 | 426 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
+| Overlap B | 3.47 | 427 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
+| Overlap Ryzen | 4.26 | 427 / 10 | 0 / 4094 / 64 | 201.32 / 0.00 |
 | Overlap Ultra | 1.00 | 624 / 9 | 0 / 4094 / 0 | 201.32 / 0.00 |
 | Million A | 1.00 | 492 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
-| Million B | 1.00 | 491 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
-| Million Ryzen | 1.00 | 492 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
+| Million B | 1.00 | 492 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
+| Million Ryzen | 1.00 | 490 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
 | Million Ultra | 1.00 | 500 / 9 | 0 / 1048575 / 0 | 134.22 / 0.00 |
 
 A separate streaming check generated only the next 256 requests at
@@ -133,32 +177,131 @@ The following rates include request generation in millions of records/s.
 
 | A | B | Ryzen | Ultra |
 | ---: | ---: | ---: | ---: |
-| 13.77 | 13.77 | 15.13 | 10.23 |
+| 19.26 | 19.37 | 14.32 | 11.27 |
 
 The regular benchmark retains the permutation
 to replay it across methods, so its process RSS also includes that plan.
 
+## Warm method selection
+
+A short comparison can choose the wrong method for the rest of the
+reader's life. On A, one nine-pass robot callback run switched to
+pread and delivered 11.44 GB/s against 24.22 with the buffered queue.
+To measure how often this happens, we launched 12 new processes per
+case and host, rotating the order of cases. Each process interleaved
+methods on one fixture and reused its readers across passes.
+
+The shuffled image and robot cases use `--overlap` in groups of 64.
+There are 4,096 image files up to 64 KiB, or 8,192 records up to
+32 KiB across four robot streams. Sparse reads take 4 KiB from each
+of 4,096 records of 128 KiB, in groups of 32 without overlap. Values
+are medians of the 12 process medians, in GB/s, for **auto / buffered
+queue / pread**. Parentheses count how many processes ended on pread.
+The others ended on the buffered queue.
+
+| Layout, passes | A | B | Ryzen | Ultra |
+| --- | ---: | ---: | ---: | ---: |
+| images, 9 | 14.93 / 14.74 / 9.23 (1) | 14.63 / 14.68 / 8.78 (0) | 9.82 / 9.87 / 7.25 (0) | 7.75 / 5.60 / 7.79 (12) |
+| images, 19 | 15.51 / 15.77 / 9.40 (0) | 15.67 / 15.70 / 9.02 (0) | 9.96 / 10.12 / 7.24 (0) | 7.78 / 5.48 / 7.79 (12) |
+| robot, 9 | 26.05 / 26.20 / 11.43 (0) | 25.28 / 25.26 / 10.85 (0) | 18.22 / 19.05 / 10.63 (0) | 9.83 / 6.72 / 9.74 (12) |
+| robot, 19 | 25.24 / 25.78 / 11.55 (0) | 25.90 / 26.18 / 11.09 (0) | 19.63 / 19.69 / 10.49 (0) | 9.93 / 6.87 / 9.84 (12) |
+| sparse, 9 | 8.63 / 7.76 / 9.44 (11) | 8.51 / 7.78 / 9.20 (11) | 4.95 / 5.00 / 4.29 (1) | 3.36 / 2.99 / 3.41 (12) |
+| sparse, 29 | 8.73 / 7.95 / 9.15 (11) | 8.76 / 8.07 / 9.22 (10) | 4.88 / 4.94 / 4.41 (1) | 3.37 / 3.00 / 3.42 (12) |
+
+For nine image passes, auto ended on pread once in 24 launches on the
+two Threadrippers. For nine robot passes, all 24 chose the queue. Even
+with the same final method, auto can spend more time on startup.
+Summing elapsed times within each process, then comparing auto with
+the fastest explicit total, gave median ratios of 1.008 on A and
+1.058 on B for the robot case. On Ultra the available worker budget
+kept these trials on pread. Its explicit queue was slower in every row.
+
+```sh
+build/batches build images 4096 65536 64 9 shuffle warm --overlap
+build/batches build robot 8192 32768 64 9 shuffle warm --overlap
+build/batches build sparse 4096 131072 32 29 shuffle warm
+```
+
 ## Processor placement
 
-On the Core Ultra system two cold runs could differ by more than 2×
-while using the same read path. To isolate this, we restricted only the
-test child with `taskset` and checked the CPU at each end of the timed
-region. An 11-pass control used 2,048 cold shuffled variable files,
-64 KiB maximum, batches of 64. Each reader produced the same bytes.
-The first number is auto and the second is explicit direct, in GB/s.
+The Core Ultra system can give very different results for the same
+method. We compared unrestricted execution with child processes limited
+by `taskset` to the six performance cores or the eight efficiency cores.
+We read the CPU masks from `/sys/bus/event_source/devices/cpu_core/cpus`
+and `cpu_atom/cpus`. On this host the masks were 0–5 and 6–13. Each
+timed pass started and ended inside its assigned mask. Those two samples
+do not establish where the caller ran between them or where kernel
+workers ran. Flywheel leaves the caller's affinity alone.
 
-| Affinity in this experiment | Depth 16 | 32 | 64 | 128 |
+Each cell compares **auto / explicit direct** in useful GB/s. The two
+short vision cases and the last three rows use `--reopen`. The last
+three also use `--overlap`, with `--histogram` on the rows marked
+“bins”. All are shuffled unless marked sequential.
+
+| Cold records × KiB / group | Trials | Auto ended on | Unrestricted | Six P cores | Eight E cores |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Images 2,048 × 64 / 64 | 19 | direct | 2.25 / 2.16 | 2.13 / 2.16 | 4.65 / 4.69 |
+| Robot 8,192 × 32 / 64 | 19 | direct | 3.46 / 3.60 | 3.01 / 3.23 | 3.70 / 3.71 |
+| Packed 4,096 × 4 / 64 | 21 | direct | 2.00 / 2.18 | 1.68 / 2.09 | 2.16 / 2.19 |
+| Vision 4,096 × 64 / 64, seq | 19 | direct | 5.67 / 5.67 | 6.16 / 5.65 | 7.35 / 7.38 |
+| Tokens 16,384 × 4 / 128 | 19 | uring | 1.57 / 1.60 | 1.60 / 1.66 | 1.56 / 1.62 |
+| Vision 32 × 64 / 8 | 29 | pread | 3.25 / 1.86 | 3.30 / 1.94 | 2.79 / 1.50 |
+| Vision 128 × 32 / 8 | 19 | pread | 1.20 / 1.14 | 1.22 / 1.13 | 1.46 / 1.22 |
+| Loose 4,096 × 4 / 64 | 19 | pread | 1.05 / 1.06 | 0.58 / 0.73 | 1.07 / 1.10 |
+| Images 1,537 × 4 / 63, bins | 17 | pread | 0.62 / 0.69 | 0.32 / 0.37 | 0.66 / 0.70 |
+| Loose 2,048 × 4 / 64, bins | 17 | pread | 0.76 / 0.92 | 0.40 / 0.47 | 0.80 / 0.97 |
+| Loose 2,048 × 4 / 32 | 17 | pread | 0.67 / 0.60 | 0.62 / 0.57 | 1.03 / 0.87 |
+
+For images, the placement effect was larger than the difference
+between methods. The shuffled packed row still showed a gap on the
+performance cores. Two additional launches per mask, alternating
+which mask ran first, gave 1.53 / 1.57 GB/s there and 2.15 / 2.17
+on the efficiency cores. For 4 KiB loose files in groups of 64 with
+a histogram, direct continued to win at 0.40 / 0.46 and 0.81 / 0.96.
+It took longer to return the first group. In the 17-pass comparison
+the unrestricted first groups took 564 / 1,160 µs. A forced direct
+reader also gives up cache reuse on a second pass.
+
+## Warm GPU scans
+
+The first Ryzen scan of a cached 256 MiB file reached 17.07 GB/s
+with auto and 19.72 GB/s with four requested pread workers. In two
+more 21-trial comparisons the rates were 17.36 / 18.91 and
+17.53 / 19.36. The default requested six workers. The other methods
+in the scan benchmark also ran cold, and each left the same file in
+a different state.
+
+To test how much the previous scan mattered, we ran the
+[matched comparison](batches.md#matching-the-preceding-scan) with
+`bench_scan_order.mojo` from `9948388`. The library and fixtures
+were unchanged. Each trial paired every preceding cold method with
+each of three warm methods, including the same method twice. Each
+warm reader started after a CPU checksum through a mapping. All
+timed warm passes recorded zero storage reads.
+
+Cells give median GB/s for **auto / pread with four workers / pread
+with six workers**. The first three rate columns cover 18 fresh warm
+readers per combination. The last covers 54 additional scans through
+those readers on Ryzen. A p followed by a number denotes pread with
+that many requested workers.
+
+| Cold method | A | B | Ryzen | Ryzen rescans |
 | --- | ---: | ---: | ---: | ---: |
-| Six performance cores | 1.77 / 1.77 | 1.95 / 1.94 | 2.08 / 2.06 | 2.04 / 2.05 |
-| Eight efficiency cores | 3.26 / 3.29 | 3.98 / 3.97 | 4.69 / 4.66 | 4.68 / 4.61 |
+| direct | 23.97 / 23.31 / 24.00 | 23.80 / 23.23 / 23.63 | 18.08 / 18.35 / 17.99 | 21.30 / 21.67 / 21.40 |
+| uring | 23.68 / 23.02 / 23.69 | 23.60 / 22.58 / 23.40 | 19.71 / 19.66 / 19.71 | 21.28 / 21.56 / 21.40 |
+| p1 | 24.09 / 23.25 / 23.81 | 23.44 / 22.83 / 23.48 | 19.68 / 19.99 / 19.79 | 21.28 / 21.43 / 21.35 |
+| p4 | 23.85 / 23.12 / 23.86 | 23.64 / 22.84 / 23.95 | 15.91 / 15.71 / 16.31 | 18.13 / 17.61 / 18.27 |
+| p6 | 23.85 / 23.17 / 23.80 | 23.69 / 22.75 / 23.62 | 15.79 / 15.78 / 16.11 | 18.29 / 17.42 / 18.11 |
+| p8 | 23.76 / 23.03 / 23.78 | 23.80 / 22.89 / 23.55 | 16.02 / 15.91 / 16.02 | 18.43 / 17.75 / 18.39 |
 
-In another 49 unrestricted passes at depth 128, the medians were
-3.75 / 2.11. Across the unrestricted depth sweep and repeat, grouping
-by the same start and end core class gave 2.05 / 2.07 for performance
-cores and 4.60 / 4.59 for efficiency cores. We did not measure placement
-between those two samples. This is a scheduling sensitivity on this
-system, with no universal ranking implied by the core labels. Do not
-copy CPU masks to a different machine.
+On Ryzen, matching the preceding method brought the four-worker
+advantage on the first scan below 2% in every row. The largest
+differences were between rows. After a cold parallel pread, even the
+rescans were slower. In the original rotation, each method had to
+follow a *different* method, so the four-worker case never followed
+itself. The test identifies an order effect without isolating its
+kernel or hardware cause. On A and B the six-worker default was
+consistently faster than four under these conditions.
 
 ## Source and precompiled consumers
 
@@ -182,24 +325,36 @@ both blocks.
 
 | Arguments after directory | A | B | Ryzen | Ultra |
 | --- | ---: | ---: | ---: | ---: |
-| `tokens 8192 4096 128 9 shuffle warm` | 14.40/14.96 (1.77/1.06) | 13.72/14.91 (0.98/1.13) | 11.69/11.57 (1.64/0.80) | 10.63/10.93 (3.89/0.25) |
-| `images 2048 65536 64 7 shuffle warm` | 10.55/11.36 (3.23/3.31) | 11.14/9.87 (2.51/2.00) | 8.53/6.85 (0.90/2.51) | 7.70/7.32 (1.87/2.00) |
-| `vision 4096 65536 64 5 shuffle cold` | 4.87/5.04 (0.24/0.05) | 4.91/4.96 (0.04/0.04) | 1.68/1.81 (0.02/0.04) | 4.61/4.23 (0.45/1.27) |
+| `tokens 8192 4096 128 9 shuffle warm` | 14.99/15.28 (1.67/1.06) | 15.07/14.65 (2.54/1.14) | 13.03/13.03 (1.52/0.64) | 11.10/11.06 (0.38/0.21) |
+| `images 2048 65536 64 7 shuffle warm` | 10.49/10.19 (2.53/2.18) | 11.90/10.55 (1.39/1.97) | 8.24/8.22 (1.99/1.38) | 7.83/7.90 (1.69/0.77) |
+| `vision 4096 65536 64 5 shuffle cold` | 5.03/4.98 (0.03/0.08) | 5.03/4.99 (0.02/0.03) | 1.77/1.94 (0.18/0.19) | 3.89/3.89 (1.21/1.22) |
+
+A further six launches per build and host repeated the image and
+vision rows, interleaving the two builds. On B, images reached
+10.78 / 10.37 GB/s with interquartile ranges of 3.22 / 2.58.
+On Ryzen, vision reached 2.05 / 1.75 with ranges of 0.37 / 0.35.
+The same processes measured 2.06 / 1.75 using explicit buffered
+queues. The difference between processes also affected the control.
 
 The checksum consumer widened 16 bytes into 16 lanes of UInt32 on
 the Threadrippers and eight on Ryzen and Ultra. Both builds showed
 the same widths in LLVM IR and `vpmovzxbd` with ZMM or YMM registers
-respectively. This checks consumer specialization. The engine's topology
-query remained a runtime call to `KGEN_CompilerRT_NumPerformanceCores`
-in both forms. Limiting the child to one core changed the observed core
-counts to one.
+respectively. This checks consumer specialization. Both builds retained calls to
+`KGEN_CompilerRT_NumPhysicalCores` and
+`KGEN_CompilerRT_AsyncRT_ParallelismLevel`. A separate test of
+the warm batch policy found the same core counts and worker limits
+in both builds. With a single CPU available, the policy saw a budget
+of one on each host. With unrestricted affinity the runtime reported
+16 physical cores and parallelism of 32 on A, B and Ryzen. Ultra
+reported 16 and six respectively. There the warm comparison stayed
+off because the worker limit was below half the physical core count.
 
-| Machine | Source s | Package s | Executable bytes |
-| --- | ---: | ---: | ---: |
-| A | 3.932 | 3.567 | 400,328 |
-| B | 3.916 | 3.582 | 400,328 |
-| Ryzen | 5.553 | 4.931 | 400,696 |
-| Ultra | 7.758 | 6.886 | 404,792 |
+| Machine | Source s | Package s | Source bytes | Package bytes |
+| --- | ---: | ---: | ---: | ---: |
+| A | 4.292 | 3.859 | 463,440 | 463,440 |
+| B | 4.332 | 3.844 | 463,440 | 463,440 |
+| Ryzen | 6.128 | 5.270 | 463,808 | 463,808 |
+| Ultra | 8.520 | 7.383 | 467,904 | 467,904 |
 
 Those are single compile timings in existing environments. They
 exclude dependency installation and precompiling the packages. Equal
@@ -210,33 +365,39 @@ Ultra, can also exceed the difference between builds.
 ## When the kernel refuses a queue
 
 A separate Linux worker with eight CPU threads, 32 GiB of RAM and
-overlay storage denied io_uring setup with EPERM. The required queue
-reported the error. Auto fell back to positioned reads. On a cold
-shuffled workload it could still use bounded `POSIX_FADV_WILLNEED`
-hints. Sending one hint per request also slowed down sequential scans.
+overlay storage denied io_uring setup with EPERM. Both required queue
+modes reported the error. The automatic reader could still hint cold
+ranges with `POSIX_FADV_WILLNEED` and map hot shards. This was the
+same Flywheel build as the four-host comparison. The backing storage
+of the overlay was unknown.
 
-We measured seven cold passes of each workload on that worker. The
-first column of rates predates the scan check in `2447975`. The other
-two use `0e4da1f`. They measure useful GB/s on this overlay filesystem.
-The physical backing device was unknown.
+Rates are medians in useful GB/s. The last three columns count
+accepted hints, the lengths passed to those hints and the process
+storage bytes for auto. Use those last two counters separately.
+Overlapping ranges can be hinted more than once, and the kernel can
+ignore advice.
 
-| Layout and order | Auto before | Auto after | Explicit pread |
-| --- | ---: | ---: | ---: |
-| Packed 4 KiB, sequential | 1.74 | 4.58 | 4.60 |
-| Robot 32 KiB, sequential | 1.43 | 3.70 | 3.66 |
-| Robot 32 KiB, shuffled | 2.85 | 2.84 | 0.53 |
+| Layout · count · KiB · group · order | Cache | Passes | Ended on | Auto | pread | mmap | Hints | Hint MB | Read MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| robot 2048 32 32 seq | cold | 7 | pread | 1.67 | 1.67 | 1.03 | 0 | 0.00 | 50.36 |
+| robot 2048 32 32 shuffle | cold | 7 | pread | 1.31 | 0.33 | 0.51 | 2,048 | 50.36 | 50.35 |
+| packed 8192 4 128 seq | cold | 7 | pread | 1.39 | 1.39 | 1.49 | 0 | 0.00 | 33.55 |
+| tokens 8192 4 128 shuffle | cold | 7 | pread | 0.70 | 0.13 | 0.55 | 8,192 | 25.17 | 25.17 |
+| vision 2048 64 64 shuffle | cold | 7 | pread | 1.52 | 0.43 | 0.73 | 2,048 | 100.81 | 100.81 |
+| images 2048 64 64 shuffle | cold | 7 | pread | 1.29 | 0.35 | 0.32 | 2,048 | 100.81 | 104.87 |
+| loose 2048 4 32 shuffle | cold | 7 | pread | 0.40 | 0.06 | 0.05 | 2,048 | 8.39 | 8.39 |
+| tokens 8192 4 128 shuffle | warm | 7 | mmap | 6.88 | 2.36 | 6.80 | 0 | 0.00 | 0.00 |
+| vision 4096 64 64 shuffle callback | warm | 9 | mmap | 6.33 | 4.31 | 6.33 | 0 | 0.00 | 0.00 |
+| tokens 16384 8 64 stride first 64 | cold | 5 | pread | 0.52 | 0.07 | 0.03 | 64 | 0.40 | 0.66 |
 
-Looking for a single nearby return to the first shard also suppressed
-some useful hints after a shuffle. The reader now examines up to two
-returns to that shard. In these runs the sequential robot pass issued
-zero hints and the shuffled pass issued 2,048.
+The sequential robot pass issued no hints and matched pread. On
+shuffled data the hints let the kernel work on several independent
+ranges before the corresponding reads. To repeat three of the cases
+on a Linux worker with these restrictions, use the commands below.
+On a host with a working ring they test a different policy.
 
 ```sh
-build/batches build packed 8192 4096 128 7 seq cold
 build/batches build robot 2048 32768 32 7 seq cold
 build/batches build robot 2048 32768 32 7 shuffle cold
+build/batches build vision 4096 65536 64 9 shuffle warm --overlap
 ```
-
-Running the same commands with a working ring measures a different
-policy. The benchmark reports unavailable methods and keeps the
-remaining controls.
