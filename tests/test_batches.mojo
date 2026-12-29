@@ -437,7 +437,32 @@ def cold_shuffle(path: String) raises:
     for blocks in [1, _Scatter.PER_GROUP]:
         check_shuffle(path, size, blocks * _Scatter.BLOCK)
         check_shuffle(path, size, blocks * _Scatter.BLOCK, subpage=True)
+    exact_hints(path, size)
     localized_shuffle(path, size)
+
+
+def exact_hints(path: String, size: Int) raises:
+    # Force the page-aligned policy even with smaller direct sectors.
+    var reader = BatchReader([path.copy()], method=.uring)
+    reader._io.scatter = _Scatter(size)
+    reader._io.alignment = _Scatter.PAGE
+    reader._io.advise = True
+    for group in range(2):
+        var requests = [
+            Sample(0, (i * 2 + group) * _Scatter.PAGE, 513)
+            for i in reversed(range(64))
+        ]
+        requests.append(Sample(0, size, 0))
+        check(reader.read(requests), requests)
+        var stats = reader.stats()
+        assert_true(stats.hints <= (group + 1) * 64)
+        assert_equal(stats.hint_bytes, stats.hints * 513)
+    var ranges = [Sample(0, 0, 17), Sample(0, 73, 1)]
+    var order = [0, 1]
+    var refused = reader.stats()
+    _Scatter.hint_ranges(-1, size, ranges, order, refused)
+    assert_equal(refused.hints, reader.stats().hints)
+    assert_equal(refused.hint_bytes, reader.stats().hint_bytes)
 
 
 def localized_shuffle(path: String, size: Int) raises:

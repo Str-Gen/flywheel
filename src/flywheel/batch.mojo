@@ -330,6 +330,43 @@ struct _Scatter(Movable):
             previous = start
         return jumps >= 4
 
+    @staticmethod
+    def hint_ranges(
+        fd: Int32,
+        size: Int,
+        requests: ImmSpan[Sample, _],
+        order: ImmSpan[Int, _],
+        mut stats: BatchStats,
+    ):
+        """Warm exact ranges of an open shard before queue submission."""
+        for i in order:
+            var r = requests[i]
+            var n = r.count.or_else(0)
+            if r.file != 0 or r.offset < 0 or not 0 <= n <= size - r.offset:
+                # Leave the error and its sample index to the ordinary read.
+                return
+        var accepted = Array[Tuple[Int, Int], 2](fill=(0, 0))
+        var results = Span(accepted)
+        var length = len(order)
+
+        def warm(part: Int) {imm}:
+            var calls = 0
+            var total = 0
+            for i in order[part * length // 2 : (part + 1) * length // 2]:
+                var r = requests[i]
+                var n = r.count.or_else(0)
+                # A zero length would ask Linux to read through EOF.
+                if n and _hint(fd, r.offset, n):
+                    total += n
+                    calls += 1
+            results[part] = (total, calls)
+
+        # Both halves borrow the same descriptor until the join. The
+        # reader alone owns the queue, file cache and cumulative counters.
+        parallelize(warm, 2, 2)
+        for count, calls in accepted:
+            stats._record_hint(count, calls=calls)
+
     def _budget(mut self, samples: ImmSpan[SampleInfo, _]) -> Tuple[Int, Int]:
         """Return the byte allowance and required start pages per area."""
         var spread: UInt64 = 0
@@ -1242,6 +1279,24 @@ struct _Engine(Movable):
             limit = min(limit, start + self.max_open)
         if limit - start < 2:
             return limit
+        if (
+            grouped
+            and self.scatter
+            and self.alignment == _Scatter.PAGE
+            and limit - start >= 32
+            and parallelism_level() >= 2
+        ):
+            # A scatter history is specific to one shard. Leave the first
+            # open on the ordinary path, then split the sorted ranges.
+            if case .some(ref entry) = self.files[0]:
+                _Scatter.hint_ranges(
+                    entry.handle.fd(),
+                    entry.size,
+                    requests,
+                    Span(self.order)[start:limit],
+                    self.stats,
+                )
+                return limit
         var left = self.capacity if grouped else self.capacity - used
         for i in range(start, limit):
             var r = requests[self.order[i] if grouped else i]

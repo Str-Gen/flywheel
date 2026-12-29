@@ -143,7 +143,10 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   tracks distinct start pages for ranges from 256 bytes to 12 KiB in
   the first 256 samples of each group. For sub-page records it can
   start with hints for just the requested ranges, stopping when few
-  new pages appear.
+  new pages appear. With 4 KiB direct alignment and an open shard, two
+  runtime workers can split a sorted group of at least 32 such hints.
+  They request the same bytes as a single worker. The reader submits
+  the group to the queue after both finish.
 
   After eight groups with fresh starts, a dense shuffle can qualify
   for larger hints. Each 512 KiB area must be requested in the
