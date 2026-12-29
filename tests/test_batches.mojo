@@ -520,6 +520,15 @@ def exact_hints(path: String, size: Int) raises:
         var stats = reader.stats()
         assert_true(stats.hints <= (group + 1) * 64)
         assert_equal(stats.hint_bytes, stats.hints * 513)
+        if group == 1:
+            # A short loop gets an early cache check just once.
+            reader._io.probe_in = 29
+            check(reader.read(requests), requests)
+            assert_equal(reader._io.probe_in, 0)
+            assert_true(not reader._io.advise)
+            reader._io.probe_in = 7
+            check(reader.read(requests), requests)
+            assert_equal(reader._io.probe_in, 7)
     var ranges = [Sample(0, 0, 17), Sample(0, 73, 1)]
     var order = [0, 1]
     var refused = reader.stats()

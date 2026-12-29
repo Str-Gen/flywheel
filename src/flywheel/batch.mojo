@@ -292,6 +292,7 @@ struct _Scatter(Movable):
     comptime PAGE = 4096
     comptime BLOCK = 128 * Self.PAGE
     comptime PER_GROUP = 8
+    comptime EARLY_GROUPS = 8
     var size: Int
     var subpage: Bool
     var areas: List[_Area]
@@ -401,7 +402,7 @@ struct _Scatter(Movable):
         # starts early in a pass. Also check the current group. A shuffle
         # can turn into a sparse stride or a loop over a small subset.
         if (
-            self.groups <= 8
+            self.groups <= Self.EARLY_GROUPS
             or Int(pop_count(spread)) <= min(32, len(samples) // 2)
             or self.near * 2 * pages < self.seen * self.seen
             or (
@@ -1541,10 +1542,14 @@ struct _Engine(Movable):
                         # short tail may never receive enough requests.
                         var left = history.size - history.hinted
                         self.probe_in = 2 if left < _Scatter.BLOCK else 31
-                    if history.groups == groups or (
-                        history.subpage and history.hinted
-                    ):
-                        # Repeated or already warmed pages need no hints.
+                    if history.groups == groups:
+                        # The first repeat can mean a small working set.
+                        # Check for cached ranges once when we stop
+                        # issuing exact hints, before widening any.
+                        if self.advise and 0 < groups <= _Scatter.EARLY_GROUPS:
+                            self.probe_in = 0
+                        self.advise = False
+                    elif history.subpage and history.hinted:
                         self.advise = False
         if self.method == .direct or self.advise:
             if case .some(ref history) = self.reuse:

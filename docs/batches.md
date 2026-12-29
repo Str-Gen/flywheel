@@ -158,7 +158,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   tracks distinct start pages for ranges from 256 bytes to 12 KiB in
   the first 256 samples of each group. For records up to 4 KiB and
   the aligned 8 KiB case above, it can start with hints for just the
-  requested ranges, stopping when few new pages appear. With 4 KiB
+  requested ranges, stopping when few new pages appear. If this
+  happens after one to eight groups with fresh starts, auto checks
+  the next group for a cached working set. With 4 KiB
   direct alignment and an open shard, two
   runtime workers can split a sorted group of at least 32 such hints.
   They request the same bytes as a single worker. The reader submits
