@@ -1,6 +1,7 @@
 """Verify every upload, including cancellation after enqueuing a copy."""
 
 from std.sys import argv
+from std.sys.info import CompilationTarget
 from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 from max.gpu.host import DeviceBuffer, DeviceContext
@@ -247,6 +248,54 @@ def mapped_input(ctx: DeviceContext[], paths: List[String], share: Bool) raises:
     check(reader.current(), first)
 
 
+def following_files(
+    ctx: DeviceContext[], paths: List[String], share: Bool
+) raises:
+    var reader = BatchReader(
+        paths.copy(), max_samples=2, max_bytes=32768, depth=4, max_open=4
+    )
+    reader._io._fallback(Error("ring denied"))
+    reader._io.probe_in = 8
+    # A previous feed warmed the reader's last cache probe.
+    reader._io.advise = False
+    var a = [Sample(1), Sample(2)]
+    var b = [Sample(3), Sample(4)]
+    var feed = BatchFeed(ctx, reader, slots=1, share=share)
+    var result = List[Byte](length=size(1) + size(2), fill=0)
+
+    def collect(
+        device: DeviceContext[],
+        parts: List[SampleInfo],
+        data: DeviceBuffer[.uint8],
+    ) raises {mut result}:
+        assert_equal(len(data), len(result))
+        assert_equal(parts[0].file, 1)
+        assert_equal(parts[1].file, 2)
+        # SAFETY: cancel drains this copy before inspecting the result.
+        device.enqueue_copy(Span(result), data)
+
+    feed.prepare(reader, a, following=b)
+    assert_equal(reader.stats().reads, 2)
+    comptime if CompilationTarget.is_linux():
+        assert_equal(reader.stats().opens, 4)
+    assert_true(reader.stats().hint_bytes <= size(3) + size(4))
+    b[1] = Sample(-1)
+    feed.consume(collect)
+    # A bad prediction cannot spoil this batch or hide the later error.
+    feed.prepare(reader, a, following=b)
+    feed.cancel()
+    assert_equal(reader.stats().reads, 4)
+    for i in range(len(result)):
+        if i < size(1):
+            assert_equal(result[i], byte_at(1, i))
+        else:
+            assert_equal(result[i], byte_at(2, i - size(1)))
+    with assert_raises(contains="sample 1"):
+        feed.prepare(reader, b, following=a)
+    feed.prepare(reader, a, following=Span(a)[:1])
+    feed.cancel()
+
+
 def reuse_busy_slot(
     ctx: DeviceContext[], paths: List[String], share: Bool
 ) raises:
@@ -308,11 +357,13 @@ def main() raises:
         drop_pending(ctx, paths)
         nested(ctx, paths)
         mapped_input(ctx, paths, False)
+        following_files(ctx, paths, False)
         reuse_busy_slot(ctx, paths, False)
         var modes: List[ReadMethod] = [.auto, .pread, .mmap]
         for arg in argv()[1:]:
             if arg == "share":
                 mapped_input(ctx, paths, True)
+                following_files(ctx, paths, True)
                 reuse_busy_slot(ctx, paths, True)
                 exercise(ctx, paths, .auto, 2, True)
             else:

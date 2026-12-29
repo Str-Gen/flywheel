@@ -463,7 +463,7 @@ original `file` and `offset`, the packed `start` and the byte `count`.
 | `submit(requests)`, `current()` | Start the next batch, then borrow the previous result again |
 | `finish()`, `cancel()` | Wait for the submission and publish or discard it |
 | `method()`, `fallback_reason()`, `max_bytes()` | Inspect read policy and slot capacity |
-| `stats()` | Get `BatchStats` with opens, reads, logical bytes, peak pending requests, hints and mapped bytes |
+| `stats()` | Get `BatchStats` with opens, reads, logical bytes, peak pending requests, hints, mapped copies and borrowed bytes |
 
 **`BatchFeed(ctx, reader, *, slots=2, share=False, overlap=True)`**
 
@@ -474,7 +474,7 @@ The callback receives `(ctx, samples, data)`. Its arguments are
 | --- | --- |
 | `for_each(reader, requests, batch_size, body)` | Deliver groups to the device and drain |
 | `send(reader, requests, body)` | Queue one batch and return after the callback |
-| `prepare(reader, requests)`, `consume(body)` | Split host preparation from device delivery |
+| `prepare(reader, requests)`, `consume(body)` | Split host preparation from device delivery. Pass `following=next_group` to `prepare` for optional whole-file read-ahead |
 | `synchronize()`, `cancel()` | Wait for queued work. Cancel also discards prepared input |
 | `overlaps()`, `transfer_kind(slot=0)` | Inspect the upload stream and registration policy |
 

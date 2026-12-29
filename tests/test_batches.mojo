@@ -272,6 +272,19 @@ def fallback(paths: List[String]) raises:
     tiny._io.probe_in = 1
     assert_true(not tiny._io.hint_files(Span(loose)[:2], after=2))
     assert_equal(tiny.stats().opens, 0)
+    var bounded = BatchReader(paths.copy(), max_samples=2)
+    bounded._io._fallback(Error("ring denied"))
+    bounded._io.hint_following(loose)
+    bounded._io.hint_following([Sample(1), Sample(2, 0, 3)])
+    tiny._io.hint_following(loose)
+    var before = reader.stats().opens
+    reader._io.hint_following([Sample(7), Sample(8), Sample(9)])
+    assert_equal(reader.stats().opens, before)
+    assert_equal(bounded.stats().opens, 0)
+    assert_equal(tiny.stats().opens, 0)
+    var explicit = BatchReader(paths.copy(), method=.pread)
+    explicit._io.hint_following(loose)
+    assert_equal(explicit.stats().opens, 0)
     comptime if CompilationTarget.is_linux():
         var upcoming = BatchReader(paths.copy(), max_open=4, depth=4)
         upcoming._io._fallback(Error("ring denied"))

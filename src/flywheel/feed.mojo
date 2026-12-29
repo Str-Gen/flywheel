@@ -156,10 +156,21 @@ struct BatchFeed(Movable):
         self.consume(body)
 
     def prepare(
-        mut self, mut reader: BatchReader, requests: ImmSpan[Sample, _]
+        mut self,
+        mut reader: BatchReader,
+        requests: ImmSpan[Sample, _],
+        *,
+        following: ImmSpan[Sample, _] = ImmSpan[Sample, ImmStaticOrigin](),
     ) raises:
-        """Fill one host slot for a later consume or cancel."""
+        """Fill one host slot for a later consume or cancel.
+
+        If the next group is known, following lets a reader without a
+        usable ring start fetching whole files. It borrows no slot and
+        does not validate or retain those requests.
+        """
         _ = self._prepare(reader, requests, requests[:0], hinted=False)
+        if len(following):
+            reader._io.hint_following(following)
 
     def _prepare(
         mut self,

@@ -1367,6 +1367,18 @@ struct _Engine(Movable):
                 self.stats._record_hint(n)
         return limit
 
+    def _hint_whole(mut self, requests: ImmSpan[Sample, _], after: Int) -> Bool:
+        if (
+            len(requests) > self.limit
+            or not 2 <= len(requests) <= min(self.depth, self.max_open) - after
+        ):
+            return False
+        for r in requests:
+            if r.count:
+                return False
+        _ = self._advise(requests, 0, 0, False)
+        return True
+
     def hint_files(
         mut self, requests: ImmSpan[Sample, _], *, after: Int = 0
     ) -> Bool:
@@ -1379,7 +1391,6 @@ struct _Engine(Movable):
             if (
                 self.method == .pread
                 and (not after or self.probe_in > 0)
-                and len(requests) <= min(self.depth, self.max_open) - after
                 and self._needs_hints(requests)
             ):
                 if after:
@@ -1388,12 +1399,17 @@ struct _Engine(Movable):
                     if case .some(ref history) = self.reuse:
                         if len(history.bits):
                             return False
-                for r in requests:
-                    if r.count:
-                        return False
-                _ = self._advise(requests, 0, 0, False)
-                return True
+                return self._hint_whole(requests, after)
         return False
+
+    def hint_following(mut self, requests: ImmSpan[Sample, _]):
+        """Hint one caller-supplied group after completing the current one."""
+        comptime if CompilationTarget.is_linux():
+            # Only on permanent fallback. An interleaved feed can observe
+            # a hit from its own earlier hints while the other feed is
+            # still cold. The caller knows which group it will need next.
+            if self.fallback:
+                _ = self._hint_whole(requests, 0)
 
     def _issue(
         mut self,

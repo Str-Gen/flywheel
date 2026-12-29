@@ -383,6 +383,20 @@ batch. Use `cancel()` to discard it and drain earlier work. A second
 `prepare` raises until the first is consumed or cancelled. Synchronizing
 alone preserves prepared input.
 
+When you know the next whole-file group, you can pass
+`feed.prepare(reader, requests, following=next_group)`. On Linux after a
+ring failure the reader can ask the page cache for these files as soon
+as it finishes the current reads. Each feed can name its own next group
+even when another feed uses the reader in between. The advice covers at
+most one batch per call, within `max_bytes`, `max_samples`, `max_open` and
+`depth`. A group with indexed ranges, fewer than two requests or too many
+requests for those limits gets no advice. Explicit methods ignore it.
+
+The reader keeps no reference to `next_group`. It may open files and
+warm pages even if you cancel or change your mind. Pass the requests
+again to actually read them. Input errors surface on that read. The
+reader can repeat a hint, including for a file already in cache.
+
 For example, prepare one feed on each of two devices, then call the
 second feed's `consume` inside the first callback. Both buffers are live
 in the inner callback. While the GPUs run, prepare the next inputs in
