@@ -151,8 +151,8 @@ def patterned(
         for i in range(m):
             host_y[i] = UInt32(194811 - i * 19 - rep)
         try:
-            a.enqueue_copy(x, host_x.unsafe_ptr())
-            b.enqueue_copy(y, host_y.unsafe_ptr())
+            a.enqueue_copy(x, host_x[:])
+            b.enqueue_copy(y, host_y[:])
             link.exchange(x, y, u, v)
         finally:
             try:
@@ -261,8 +261,8 @@ def large(
         u.enqueue_fill(UInt32.max)
         v.enqueue_fill(UInt32.max)
         try:
-            a.enqueue_copy(x, host_x.unsafe_ptr())
-            b.enqueue_copy(y, host_y.unsafe_ptr())
+            a.enqueue_copy(x, host_x[:])
+            b.enqueue_copy(y, host_y[:])
             link.exchange(
                 x.create_sub_buffer[.uint32](3, na),
                 y.create_sub_buffer[.uint32](3, nb),
@@ -320,11 +320,11 @@ def staging(ctx: DeviceContext[]) raises:
         for i in range(count):
             data[i] = UInt32(i + 73)
         try:
-            ctx.enqueue_copy(gpu, data.unsafe_ptr())
+            ctx.enqueue_copy(gpu, data)
             ctx.synchronize()
             for i in range(count):
                 data[i] = 0
-            ctx.enqueue_copy(data.unsafe_ptr(), gpu)
+            ctx.enqueue_copy(data, gpu)
         finally:
             ctx.synchronize()
         for i in range(count):
@@ -341,10 +341,18 @@ def staging(ctx: DeviceContext[]) raises:
     failed_wait(ctx, HostWindow[.uint32](_unregistered=ctx, count=_LARGE))
 
 
+def check_download(host: HostWindow[.uint32], count: Int) raises:
+    var data = host.span()
+    assert_equal(len(data), count)
+    for i in range(count):
+        assert_equal(data[i], UInt32(i ^ 0x5A5A))
+
+
 def owned_copies(
     ctx: DeviceContext[], var host: HostWindow[.uint32], count: Int
 ) raises:
     var gpu = ctx.enqueue_create_buffer[.uint32](count)
+    assert_equal(len(host.span()), count)
     for i in range(count):
         host.span()[i] = UInt32(i ^ 0x5A5A)
     host = host^.upload(ctx, gpu).wait()
@@ -357,8 +365,7 @@ def owned_copies(
         assert_equal(host.span()[i], UInt32(i ^ 0x5A5A) if i < part else 7)
     host = host^.upload(ctx, gpu, count=0).wait()
     host = host^.download(ctx, gpu).wait()
-    for i in range(count):
-        assert_equal(host.span()[i], UInt32(i ^ 0x5A5A))
+    check_download(host, count)
     for bad in [-1, count + 1, Int.max]:
         with assert_raises(contains="count"):
             var window = HostWindow[.uint32](ctx, count)
@@ -393,7 +400,7 @@ def failed_wait(ctx: DeviceContext[], var host: HostWindow[.uint32]) raises:
     # A raising call may not skip wait, so its error is handled here.
     var queued = True
     try:
-        ctx.enqueue_copy(witness.span().unsafe_ptr(), gpu)
+        ctx.enqueue_copy(witness.span(), gpu)
     except:
         queued = False
     with assert_raises(contains="Injected"):

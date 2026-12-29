@@ -1,9 +1,10 @@
 """First host allocation, explicit transfers and correctness in a fresh process."""
 
-from max.gpu.host import DeviceContext, DeviceBuffer
+from max.gpu.host import DeviceBuffer, DeviceContext
 from std.sys import argv
-from std.time import perf_counter
 from std.testing import assert_equal
+from std.time import perf_counter
+
 from flywheel import HostWindow
 
 
@@ -20,21 +21,21 @@ def exercise(
     # Borrow the same host range for all the copies. Drain on failure
     # before the owner can release its pages.
     try:
-        ctx.enqueue_copy(gpu, data.unsafe_ptr())
+        ctx.enqueue_copy(gpu, data)
         ctx.synchronize()
         for i in range(len(data)):
             data[i] = 0
-        ctx.enqueue_copy(data.unsafe_ptr(), gpu)
+        ctx.enqueue_copy(data, gpu)
         ctx.synchronize()
         for i in range(len(data)):
             assert_equal(data[i], UInt32(i) ^ 0x7ACE)
         var start = perf_counter()
         for _ in range(copies):
-            ctx.enqueue_copy(gpu, data.unsafe_ptr())
+            ctx.enqueue_copy(gpu, data)
         ctx.synchronize()
         var middle = perf_counter()
         for _ in range(copies):
-            ctx.enqueue_copy(data.unsafe_ptr(), gpu)
+            ctx.enqueue_copy(data, gpu)
         ctx.synchronize()
         var end = perf_counter()
         for i in range(len(data)):
@@ -70,11 +71,7 @@ def main() raises:
         var host = ctx.enqueue_create_host_buffer[.uint32](n)
         ctx.synchronize()
         var seconds = perf_counter() - start
-        var view = Span(unsafe_ptr=host.unsafe_ptr(), length=n)
-        try:
-            exercise(ctx, gpu, view, copies, seconds, False)
-        finally:
-            _ = host^
+        exercise(ctx, gpu, host.as_span(), copies, seconds, False)
     elif method == "pageable":
         var host = List[UInt32](unsafe_uninit_length=n)
         exercise(ctx, gpu, host[:], copies, perf_counter() - start, False)

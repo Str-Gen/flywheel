@@ -410,9 +410,11 @@ assign the result to the same variable.
 - The memory starts uninitialized. If registration fails, `HostWindow` uses a
   MAX host buffer and `registered()` returns false.
 
-To run several copies from one window at once, pass `span().unsafe_ptr()` to
-`ctx.enqueue_copy` yourself. Nothing is checked then. Synchronize every
-stream that uses the window before you reuse or drop it, even after an error.
+To queue several copies yourself, use `ctx.enqueue_copy(gpu, host.span())`
+or `ctx.enqueue_copy(host.span(), gpu)`. The device buffer sets the copy
+length, so the host span must be at least that long. These calls borrow the
+window only during submission. Keep it alive and synchronize every stream
+that uses it before reusing or dropping it, even after an error.
 
 ## Move buffers between two GPUs
 

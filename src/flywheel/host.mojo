@@ -41,7 +41,7 @@ struct HostWindow[dtype: DType](Movable, Sized):
 
     Use upload and download on the device buffer's own context. They keep
     the window out of reach until the copy is done. To run several copies
-    from one window, enqueue them with the span's pointer instead. The
+    from one window, pass its span to ctx.enqueue_copy directly. The
     caller must retain the window and fence every participating stream
     before reusing or dropping it.
     """
@@ -87,7 +87,6 @@ struct HostWindow[dtype: DType](Movable, Sized):
     ) -> Span[Scalar[Self.dtype], _WindowOrigin[origin_of(self)]]:
         """Borrow the current allocation with the mutability of this handle."""
         comptime origin = _WindowOrigin[origin_of(self)]
-        comptime Item = Pointer[Scalar[Self.dtype], origin]
         # SAFETY: the backing store lives as long as this handle, holds
         # _count elements and is page or runtime aligned. The device mapping
         # may use a different virtual address. The interior origin invalidates
@@ -102,12 +101,9 @@ struct HostWindow[dtype: DType](Movable, Sized):
                     length=self._count,
                 )
             case .buffer(ref buffer):
-                return Span(
-                    unsafe_ptr=Item(
-                        unsafe_from_address=Int(buffer.unsafe_ptr())
-                    ),
-                    length=self._count,
-                )
+                # The MAX buffer is the active backing of this window.
+                # Keep its span's length, element type and mutability.
+                return buffer.as_span().unsafe_origin_cast[origin]()
 
     def upload(
         deinit self,
