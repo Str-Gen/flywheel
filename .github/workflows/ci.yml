@@ -36,6 +36,7 @@ jobs:
       - run: pixi run --locked test --uring --direct
       - run: pixi run --locked test-reads
       - run: pixi run --locked test-batches uring direct
+      - run: pixi run --locked app tests/test_large_offsets.mojo uring direct
       - run: pixi run --locked test-package
       - run: pixi run --locked test-compile-fail
       - run: pixi run --locked check-docs
