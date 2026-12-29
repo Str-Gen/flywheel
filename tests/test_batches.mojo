@@ -332,6 +332,25 @@ def callback_hints(paths: List[String]) raises:
     check(tiny.read(group[:2]), group[:2])
 
 
+def hint_eviction(paths: List[String]) raises:
+    # File 1 is the next eviction candidate. The second group of
+    # hints opens file 2 before the last read of file 1. Its handle
+    # can now occupy the cache slot used for the previous two reads.
+    var reader = BatchReader(paths.copy(), max_open=2, depth=2)
+    reader._io._fallback(Error("ring denied"))
+    reader._io.probe_in = 8
+    var prime = [Sample(1), Sample(3)]
+    check(reader.read(prime), prime)
+    var requests = [
+        Sample(1, 0, 3),
+        Sample(1, 17, 3),
+        Sample(1, 34, 3),
+        Sample(2, 51, 3),
+    ]
+    check(reader.read(requests), requests)
+    assert_equal(reader.stats().opens, 4)
+
+
 def fallback(paths: List[String]) raises:
     # Exercise the restricted-container path even on machines with rings.
     var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
@@ -1090,6 +1109,7 @@ def main() raises:
         hint_budget()
         comptime if CompilationTarget.is_linux():
             callback_hints(paths)
+            hint_eviction(paths)
         fallback(paths)
         cold_ranges(paths)
         reuse_history()

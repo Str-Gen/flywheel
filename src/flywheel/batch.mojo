@@ -1035,6 +1035,69 @@ struct _Engine(Movable):
             if self.fallback and self.method == .pread:
                 _ = self._hint_whole(requests, 0)
 
+    def _open_sample(mut self, sample: Int, file: Int) raises -> Int:
+        if file < 0 or file >= len(self.paths):
+            raise Error(t"sample {sample}: invalid file index {file}")
+        try:
+            return self._open(file)
+        except e:
+            # Eviction can force an earlier completion. Keep its file
+            # identity and retry decision, even on a buffered queue.
+            if self.retry or self.poisoned:
+                raise e^
+            self.retry = self.method == .direct
+            raise Error(
+                t"sample {sample}, file {file} ({self.paths[file]}): {e}"
+            )
+
+    def _merge(
+        self,
+        mut slot: _Slot,
+        requests: ImmSpan[Sample, _],
+        mut at: Int,
+        first: Int,
+        size: Int,
+        *,
+        grouped: Bool,
+    ) raises -> SampleInfo:
+        """Consume one contiguous run, preserving every sample boundary."""
+        var file = requests[first].file
+        var start = slot.samples[first].start if grouped else slot.used
+        var n = 0
+        var offset = requests[first].offset
+        # Merge only exact neighbours in both source and output.
+        while at < len(requests):
+            var i = self.order[at] if grouped else at
+            ref part = requests[i]
+            if part.file != file or part.offset != offset + n:
+                break
+            if grouped and slot.samples[i].start != start + n:
+                break
+            var count = part.count.or_else(size)
+            if (
+                part.offset < 0
+                or part.offset > size
+                or count < 0
+                or count > size - part.offset
+            ):
+                raise Error(
+                    t"sample {i}, file {file}: offset {part.offset}, count"
+                    t" {count}, size {size}"
+                )
+            if not grouped:
+                if count > self.capacity - slot.used:
+                    raise Error(
+                        t"sample {i}, file {file} needs {count} bytes after"
+                        t" {slot.used}, max_bytes={self.capacity}"
+                    )
+                slot.samples.append(
+                    SampleInfo(file, part.offset, slot.used, count)
+                )
+                slot.used += count
+            n += count
+            at += 1
+        return SampleInfo(file, offset, start, n)
+
     def _issue(
         mut self,
         mut slot: _Slot,
@@ -1045,65 +1108,29 @@ struct _Engine(Movable):
         var hints = not hinted and self._needs_hints(requests)
         var grouped = self._group(slot, requests, hints)
         var at = 0
+        # A run of requests on the same shard shares an open file.
+        # Only a new open, including one for a hint, can evict it.
+        var current = -1
+        var index = -1
         var checked = -1
         var advised = 0 if hints else len(requests)
         while at < len(requests):
             comptime if CompilationTarget.is_linux():
                 if at >= advised:
                     advised = self._advise(requests, at, slot.used, grouped)
+                    index = -1
             var i = self.order[at] if grouped else at
-            var request = requests[i]
-            var file = request.file
-            if file < 0 or file >= len(self.paths):
-                raise Error(t"sample {i}: invalid file index {file}")
-            var index: Int
-            try:
-                index = self._open(file)
-            except e:
-                # Eviction can force an earlier completion. Keep its file
-                # identity and retry decision, even on a buffered queue.
-                if self.retry or self.poisoned:
-                    raise e^
-                self.retry = self.method == .direct
-                raise Error(
-                    t"sample {i}, file {file} ({self.paths[file]}): {e}"
-                )
+            var file = requests[i].file
+            if file != current or index < 0:
+                index = self._open_sample(i, file)
+                current = file
             guard case .some(ref entry) = self.files[index] else:
                 raise Error("Missing file cache entry")
-            var start = slot.samples[i].start if grouped else slot.used
-            var n = 0
-            var offset = request.offset
-            # Merge only exact neighbours in both source and output.
-            while at < len(requests):
-                i = self.order[at] if grouped else at
-                var part = requests[i]
-                if part.file != file or part.offset != offset + n:
-                    break
-                if grouped and slot.samples[i].start != start + n:
-                    break
-                var count = part.count.or_else(entry.size)
-                if (
-                    part.offset < 0
-                    or part.offset > entry.size
-                    or count < 0
-                    or count > entry.size - part.offset
-                ):
-                    raise Error(
-                        t"sample {i}, file {file}: offset {part.offset}, count"
-                        t" {count}, size {entry.size}"
-                    )
-                if not grouped:
-                    if count > self.capacity - slot.used:
-                        raise Error(
-                            t"sample {i}, file {file} needs {count} bytes after"
-                            t" {slot.used}, max_bytes={self.capacity}"
-                        )
-                    slot.samples.append(
-                        SampleInfo(file, part.offset, slot.used, count)
-                    )
-                    slot.used += count
-                n += count
-                at += 1
+            var run = self._merge(
+                slot, requests, at, i, entry.size, grouped=grouped
+            )
+            var n = run.count
+            var offset = run.offset
             if not n:
                 continue
             self.stats.reads += 1
@@ -1116,7 +1143,7 @@ struct _Engine(Movable):
                     handle,
                     offset,
                     slot.storage,
-                    start,
+                    run.start,
                     n,
                     submit=False,
                     file_index=file,
@@ -1164,11 +1191,12 @@ struct _Engine(Movable):
                     self.stats.borrowed_bytes += n
                 else:
                     mapped.read(
-                        offset, slot.storage[].bytes()[start : start + n]
+                        offset,
+                        slot.storage[].bytes()[run.start : run.start + n],
                     )
                     self.stats.mapped_bytes += n
             else:
-                var dst = slot.storage[].bytes()[start : start + n]
+                var dst = slot.storage[].bytes()[run.start : run.start + n]
                 var rc = pread_all(entry.handle.fd(), dst, offset, n)
                 if rc:
                     raise Error(
