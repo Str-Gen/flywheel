@@ -892,6 +892,8 @@ struct _Engine(Movable):
         start: Int,
         used: Int,
         grouped: Bool,
+        *,
+        skip: Int = 0,
     ) -> Int:
         # Ask Linux to cache this group before the actual reads. No
         # userspace storage is lent. Failure costs only overlap.
@@ -941,11 +943,14 @@ struct _Engine(Movable):
             if not n:
                 continue
             left -= n
-            if hint_pages(f.handle.fd(), r.offset, n):
+            # A previously hinted prefix still counts against max_bytes.
+            if i >= skip and hint_pages(f.handle.fd(), r.offset, n):
                 self.stats._record_hint(n)
         return limit
 
-    def _hint_whole(mut self, requests: ImmSpan[Sample, _], after: Int) -> Bool:
+    def _hint_whole(
+        mut self, requests: ImmSpan[Sample, _], after: Int, *, skip: Int = 0
+    ) -> Bool:
         if (
             len(requests) > self.limit
             or not 2 <= len(requests) <= min(self.depth, self.max_open) - after
@@ -954,16 +959,21 @@ struct _Engine(Movable):
         for r in requests:
             if r.count:
                 return False
-        _ = self._advise(requests, 0, 0, False)
+        _ = self._advise(requests, 0, 0, False, skip=skip)
         return True
 
     def hint_files(
-        mut self, requests: ImmSpan[Sample, _], *, after: Int = 0
+        mut self,
+        requests: ImmSpan[Sample, _],
+        *,
+        after: Int = 0,
+        skip: Int = 0,
     ) -> Bool:
         """Start a whole group in the page cache without borrowing a slot.
 
         Include the preceding group in both budgets. Never warm a file
-        that the next decision will probe for page residency.
+        that the next decision will probe for page residency. A CPU
+        callback loop can have already hinted a prefix of this group.
         """
         comptime if CompilationTarget.is_linux():
             if (
@@ -977,8 +987,36 @@ struct _Engine(Movable):
                     if case .some(ref history) = self.reuse:
                         if len(history.bits):
                             return False
-                return self._hint_whole(requests, after)
+                return self._hint_whole(requests, after, skip=skip)
         return False
+
+    def hint_prefix(
+        mut self,
+        requests: ImmSpan[Sample, _],
+        following: ImmSpan[Sample, _],
+        hinted: Int,
+    ) -> Tuple[Bool, Int]:
+        """Finish this group's hints, then start some of the next one."""
+        var n = len(requests)
+        if hinted < n and not self.hint_files(requests, skip=hinted):
+            return False, 0
+        # Opening a full second group at once can double a callback's
+        # wait. Grow the lead as earlier hints free up time on this one.
+        var take = min(
+            len(following),
+            min(self.depth, self.max_open) - n,
+            hinted + max(2, n // 4),
+        )
+        if take < 2:
+            return True, 0
+        # A mixed group will use its own hint order. Don't advise a
+        # leading run of whole files twice.
+        for r in following[take:]:
+            if r.count:
+                return True, 0
+        if self.hint_files(following[:take], after=n):
+            return True, take
+        return True, 0
 
     def hint_following(mut self, requests: ImmSpan[Sample, _]):
         """Hint one caller-supplied group after completing the current one."""
@@ -1314,16 +1352,25 @@ struct BatchReader(Movable):
         keep: Bool = False,
         overlap: Bool = False,
         remaining: Int = Int.max,
-    ) raises:
+        following: ImmSpan[Sample, _] = ImmSpan[Sample, ImmStaticOrigin](),
+        hinted: Int = 0,
+    ) raises -> Int:
         self._idle()
         if not keep:
             self._release()
         self._io.plan(requests, overlap=overlap)
+        var advised = False
+        var ahead = 0
+        if self._io.advise and (hinted or len(following)):
+            advised, ahead = self._io.hint_prefix(requests, following, hinted)
         var index = self._next_slot()
         if index == len(self._slots):
             self._slots.append(_Slot(self._io.capacity, allow_view=True))
-        self._io.start(self._slots[index], requests, remaining=remaining)
+        self._io.start(
+            self._slots[index], requests, remaining=remaining, hinted=advised
+        )
         self._pending = True
+        return ahead
 
     def submit(mut self, requests: ImmSpan[Sample, _]) raises:
         """Starts one batch while preserving the previous result.
@@ -1340,7 +1387,7 @@ struct BatchReader(Movable):
             Error: If another group is pending, a request exceeds the
                 limits or the read cannot start.
         """
-        self._start(requests, keep=True, overlap=True)
+        _ = self._start(requests, keep=True, overlap=True)
 
     def cancel(mut self) raises:
         """Drains and discards a pending batch, preserving `current()`.
@@ -1427,7 +1474,7 @@ struct BatchReader(Movable):
                 exceeds a limit or a read fails. No partial result is
                 published.
         """
-        self._start(requests)
+        _ = self._start(requests)
         return self.finish()
 
     def for_each(
@@ -1438,7 +1485,9 @@ struct BatchReader(Movable):
     ) raises:
         """Visits ordered groups, reading one ahead when a queue is active.
 
-        A final group may be short. Each batch is borrowed for one call.
+        For cold whole files, automatic positioned reads can also hint
+        the next group before a callback. A final group may be short.
+        Each batch is borrowed for one call.
         Earlier complete groups are delivered even if the next one fails.
         Raising in `body` discards any prefetched group and ends the loop.
 
@@ -1456,13 +1505,18 @@ struct BatchReader(Movable):
         if not 1 <= batch_size <= self._io.limit:
             raise Error("batch_size must be positive and within max_samples")
         var consumer_ns = 0
+        var hinted = 0
         for i in range(0, len(requests), batch_size):
             var end = i + min(batch_size, len(requests) - i)
+            var limit = end + min(batch_size, len(requests) - end)
             if not self._pending:
-                self._start(
+                # Extra opens would delay the first callback.
+                hinted = self._start(
                     requests[i:end],
                     overlap=end < len(requests),
                     remaining=len(requests) - end,
+                    following=requests[end:limit] if i else requests[:0],
+                    hinted=hinted,
                 )
             if self._io.cached.measuring:
                 # The previous callback is on the path to this result. A
@@ -1470,10 +1524,9 @@ struct BatchReader(Movable):
                 # slower even when little time remains in finish().
                 self._io.cached.submit_ns += consumer_ns
             _ = self.finish()
-            if self._io.queue and end < len(requests):
-                var limit = end + min(batch_size, len(requests) - end)
+            if self._io.queue and end < limit:
                 try:
-                    self._start(
+                    hinted = self._start(
                         requests[end:limit],
                         keep=True,
                         overlap=True,

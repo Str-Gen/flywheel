@@ -233,6 +233,70 @@ def evicted_sizes(paths: List[String], mode: ReadMethod) raises:
     check(reader.read(mixed), mixed)
 
 
+def callback_hints(paths: List[String]) raises:
+    # After the first group the hint window grows from two files to
+    # four. Leave the only slot intact on early exit. Never prefetch a
+    # group due for a cache probe or exceed either budget.
+    var requests = [Sample(i) for i in range(1, 17)]
+    for stop, probe, files, depth, opens in [
+        (4, 3, 8, 8, 4),
+        (8, 2, 8, 8, 8),
+        (8, 3, 8, 8, 10),
+        (12, 3, 8, 8, 12),
+        (12, 4, 8, 8, 16),
+        (12, 4, 6, 8, 14),
+        (12, 4, 8, 6, 14),
+        (12, 4, 4, 8, 12),
+    ]:
+        var reader = BatchReader(paths.copy(), max_open=files, depth=depth)
+        reader._io._fallback(Error("ring denied"))
+        reader._io.probe_in = probe
+        var seen = 0
+
+        def consume(batch: Batch[_]) raises {imm requests, imm stop, mut seen}:
+            check(batch, Span(requests)[seen : seen + 4])
+            seen += 4
+            if seen == stop:
+                raise Error("enough samples")
+
+        with assert_raises(contains="enough samples"):
+            reader.for_each(requests, 4, consume)
+        assert_equal(seen, stop)
+        assert_equal(len(reader._slots), 1)
+        assert_equal(reader.stats().reads, stop)
+        assert_equal(reader.stats().opens, opens)
+        assert_true(reader.stats().hints <= opens)
+        check(reader.current(), Span(requests)[stop - 4 : stop])
+        var next = Span(requests)[stop : stop + 4]
+        check(reader.read(next), next)
+
+    # A mixed next group keeps the ordinary hint order, even when
+    # only whole files would fit the early prefix.
+    var reader = BatchReader(paths.copy(), max_open=8, depth=8)
+    reader._io._fallback(Error("ring denied"))
+    reader._io.probe_in = 8
+    requests[7] = Sample(8, 0, 3)
+    var group = Span(requests)[:4]
+    var current, ahead = reader._io.hint_prefix(group, Span(requests)[4:8], 0)
+    assert_true(current)
+    assert_equal(ahead, 0)
+    assert_equal(reader.stats().opens, 4)
+
+    # Account for the prefix against max_bytes when hinting the rest.
+    var tiny = BatchReader(
+        paths.copy(), max_open=4, depth=4, max_bytes=size(1) + size(2)
+    )
+    tiny._io._fallback(Error("ring denied"))
+    assert_true(tiny._io.hint_files(group[:2]))
+    var before = tiny.stats().hint_bytes
+    _ = tiny._io.hint_files(group, skip=2)
+    assert_equal(tiny.stats().hint_bytes, before)
+    assert_equal(tiny.stats().opens, 3)
+    with assert_raises(contains="sample 2"):
+        _ = tiny.read(group)
+    check(tiny.read(group[:2]), group[:2])
+
+
 def fallback(paths: List[String]) raises:
     # Exercise the restricted-container path even on machines with rings.
     var reader = BatchReader(paths.copy(), max_open=3, depth=2, max_bytes=32768)
@@ -989,6 +1053,8 @@ def main() raises:
         short_shuffle(1)
         short_shuffle(2)
         hint_budget()
+        comptime if CompilationTarget.is_linux():
+            callback_hints(paths)
         fallback(paths)
         cold_ranges(paths)
         reuse_history()

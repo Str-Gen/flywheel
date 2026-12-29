@@ -16,9 +16,11 @@ Use `for_each(requests, batch_size, body)` for a sequence of groups,
 including any short tail. Define `body(batch: Batch[_]) raises`. Only
 the current callback can borrow its payload and metadata. A queued
 reader starts the following group while the current one is live.
-The synchronous reader needs only one slot. A failing read still
-delivers the previous complete groups. If the callback raises, the reader
-drains any lookahead and propagates the callback error.
+Synchronous reads use one slot. After the first group, automatic
+positioned reads can ask Linux to start fetching whole files for the
+next callback. A failing read still delivers the previous complete
+groups. If the callback raises, the reader drains any queued reads and
+propagates the callback error. Hinted pages can remain in cache.
 
 For an incremental sampler, call `submit(next_requests)` **before** borrowing `current()`.
 Process that batch while the ring works, then call `finish()` to advance.
@@ -116,7 +118,11 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   hint asks Linux to
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint
-  is harmless. With pread, a GPU feed can hint a whole-file group before
+  is harmless. After the first callback a CPU reader can gradually
+  extend hints into one more group of whole files. Both groups together
+  must fit the depth and file limits up to the last hint. A pending
+  cache probe stops this lookahead.
+  With pread, a GPU feed can hint a whole-file group before
   waiting for a slot. Its `for_each` can also hint the following group
   if both fit the depth and file limits and no cache probe is due.
   This can warm pages for one more batch even if the callback stops.
