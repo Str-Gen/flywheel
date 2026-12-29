@@ -351,7 +351,7 @@ but a program runs without kernel support unless you ask for `uring` or
   batches. Linux choices depend on cache residency, order, alignment and
   measured delivery time. Check `reader.method()` after a read, and
   `reader.fallback_reason()` for a failed automatic selection.
-  [Batch scheduling and limits](docs/batches.md#limits)
+  [Batch method selection](docs/batch-policy.md) · [Limits](docs/batches.md#limits)
 - `uring` and `direct` raise an error instead of falling back. They need
   Linux 5.6 or newer.
 
@@ -525,8 +525,10 @@ All three print as the plain name, such as `mmap`. `ReadMethod` and
 
 ## More documentation
 
-- [Ordered batches](docs/batches.md) covers ownership, limits, automatic
-  selection, multi-device input and benchmark commands.
+- [Ordered batches](docs/batches.md) covers ownership, limits,
+  multi-device input and benchmark commands.
+- [Automatic batch selection](docs/batch-policy.md) explains what the
+  reader observes and when it changes methods.
 - [Batch measurements](docs/batch-results.md) compare auto with explicit
   methods on four hosts, including latency and storage traffic.
 - [Where the bytes go](docs/batch-storage.md) describes copies, queue

@@ -22,8 +22,9 @@ next callback. A failing read still delivers the previous complete
 groups. If the callback raises, the reader drains any queued reads and
 propagates the callback error. Hinted pages can remain in cache.
 
-For an incremental sampler, call `submit(next_requests)` **before** borrowing `current()`.
-Process that batch while the ring works, then call `finish()` to advance.
+For an incremental sampler, call `submit(next_requests)` **before**
+borrowing `current()`. Process that batch while the ring works, then
+call `finish()` to advance.
 This adds at most one more host slot. A synchronous method finishes the
 reads in submit. A ring may need progress during submit when a batch
 exceeds the queue or file limit. `cancel()` waits for outstanding work
@@ -40,7 +41,7 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
 ## Limits
 
 - `max_bytes` defaults to 8 MiB per slot, up to 1 GiB. Even one oversized
-  sample raises. Split it explicitly or use FileWindows. No padding
+  sample raises. Split it explicitly or use `FileWindows`. No padding
   appears between samples. Reads go to disjoint final positions. Adjacent
   ranges with adjacent output merge without reading gaps.
 - `max_samples` defaults to 4,096 per slot, up to 1,048,576. The boundary
@@ -53,12 +54,12 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   bytes, saving a size check on reopen. Mapped reads still check the
   length before touching the file. Eviction skips handles still in use.
   The reader waits when every slot is busy. Larger catalogues and
-  batches using read-ahead hints sort an
-  extra index per sample by file and offset for groups of at least four
-  explicit ranges. Only the issue order changes.
+  batches using read-ahead hints can sort a separate list of indices by
+  file and offset for groups of at least four explicit ranges. Only issue
+  order changes.
   Allow room for the ring, one transient alignment probe on the first cold
-  shard in auto and other users of descriptors. An open
-  failure raises with file identity.
+  shard in auto and other users of descriptors. An open failure raises
+  with file identity.
   Synchronous opens keep the path terminator in the catalogue. A ring
   miss still allocates a shared file handle and converts its path.
 - `depth` defaults to 128, up to 1,024. It bounds pending requests and
@@ -81,206 +82,111 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   for the lifetime of the reader.** Truncating a live mapping can cause
   SIGBUS. Choose `.pread` or a queued method to avoid file mappings
   for payload access.
-- `method=.auto` starts with synchronous positioned reads. Require a path
-  with `.pread`, `.uring`, `.direct` or `.mmap`.
-  On Linux, auto normally checks the first requested page with `mincore`
-  every 32 batches, skipping small jobs. It checks up to 256 pages from
-  that position for compact shards and when leaving a queue or hinted reads.
-  Before mapping a compact shard it also checks both extremes and the
-  middle request among the first 64 samples. A group of eight or more
-  scattered ranges can keep revisiting a cached subset with cold gaps.
-  When the wider region has holes, auto can check eight requests spread
-  across that prefix, sampling up to 256 pages apiece. It skips promotion
-  if Linux hides residency. These probes read no file contents.
-  The next group gets a fresh check in case a header precedes scattered
-  reads. Later probes can use the live mapping and the interval can grow
-  to 128 batches. For a mapping opened on several disjoint reads,
-  auto asks Linux to suppress read-ahead on
-  page faults. Explicit `.mmap` keeps the kernel's usual read-ahead.
-  Cold large requests favor direct I/O. The first cold indexed file can
-  supply an alignment estimate through `DirectFile`. Page-sized alignment
-  favors buffered I/O for unaligned ranges, adjacent runs and scattered
-  aligned 4 KiB pages. This also applies to aligned 8 KiB records in
-  a compact shard when groups and queue depth are both at least 32
-  and the reader can track scattered requests as described below.
-  Each direct read still respects
-  the target file's own constraints. Small scattered ranges favor buffered
-  io_uring, sometimes with read-ahead hints above 1 KiB. Merged small sequential ranges
-  favor pread below 512 KiB. For larger merged reads, the first
-  sample alone can be misleading. Auto estimates the contiguous prefix
-  up to one direct piece and considers the file's alignment. A sampler
-  sending one range per call gets buffered readahead for consecutive
-  ranges shorter than 256 KiB. Cold whole files up to 4 KiB and scattered
-  cold batches after ring fallback use pread with `POSIX_FADV_WILLNEED`.
-  After fallback, the reader checks up to two returns to the first shard.
-  Nearby forward steps (each within twice the initial range length) leave
-  readahead to the kernel for sequential or interleaved scans. An explicit
-  hint asks Linux to
-  start fetching the requested bytes into its page cache in groups of at
-  most `depth` samples, also observing the open-file budget. A refused hint
-  is harmless. After the first callback a CPU reader can gradually
-  extend hints into one more group of whole files. It uses spare
-  descriptors and depth first. More become available as soon as the
-  current reads finish. A pending cache probe stops this lookahead.
-  With pread, a GPU feed can hint a whole-file group before
-  waiting for a slot. Its `for_each` can also hint the following group
-  if both fit the depth and file limits and no cache probe is due.
-  This can warm pages for one more batch even if the callback stops.
-  It adds no staging slot. No payload or metadata in the busy slot
-  changes until the previous upload or shared consumer has finished.
-  `stats().hints` counts accepted hints. `hint_bytes` sums their requested
-  lengths, including repeated ranges. Neither counter says how many pages
-  the kernel actually fetched. Explicit pread skips hints.
 
-  A cold shuffle in one shard can finish before a queue pays off. If
-  the file fits in one slot and at most 8 MiB, auto can use pread with
-  exact range hints for groups of 8–32 within the depth limit when the
-  first record is at least 16 KiB and starts or ends off a 4 KiB
-  boundary. It also checks for two adjacent records at the start of
-  a shuffle in any mappable shard. In both cases at least
-  half the first 64 requests (or the group if shorter) must start
-  independent runs, with at least three runs. The requests must span
-  more than twice their estimated length at the first record's size
-  (at least 4 KiB), or make four jumps of at least a quarter of the
-  file in the first 16 gaps. This leaves local swaps to kernel
-  read-ahead. For groups of eight or more, the reuse history below
-  can trigger an early cache check.
+## Which method ran?
 
-  Direct reads bypass the cache, so the same shuffle could otherwise
-  read from disk on every pass. For groups of at least four samples
-  starting at 4–128 KiB and depth four or more, auto can read the first
-  group through the cache. This applies to whole files with room for at
-  least four open files in catalogues of at most 65,536 paths, and to
-  scattered groups of at least eight ranges in one mappable shard up to
-  256 MiB.
+Start with `BatchReader(paths^)`. On Linux the default can change
+methods between batches. A cold shuffle can benefit from a queue.
+A cached shard can let the CPU borrow a whole batch in place. Small
+jobs often need just synchronous reads. See [automatic
+selection](batch-policy.md) for the cache checks, read-ahead limits
+and timed comparisons.
 
-  On one such shard, a short loop can revisit several groups before
-  bypassing the cache pays off. If the first range starts and ends on
-  4 KiB boundaries, auto can keep up to eight groups on the buffered
-  path. It estimates the number of groups from the first range and
-  group size, allowing for up to 256 samples and half a slot. With
-  direct alignment of at least 4 KiB the estimate allows two slots'
-  worth of bytes. The estimate uses at most 8 MiB per slot and always
-  permits the first group. It doesn't allocate more slots or issue
-  requests for later groups.
+Use `reader.method()` after a read to see the active method. An
+unavailable ring, failed direct open or failed mapping can leave a
+diagnostic in `reader.fallback_reason()`. A ring failure still permits
+a cached mapping. To require a method, set `method=.pread`, `.uring`,
+`.direct` or `.mmap`. The two queued methods require Linux.
 
-  A bitset of at most 8 KiB records file indices or starting
-  4 KiB blocks for up to 256 samples per group. If at least three
-  quarters of the first 32 requests (or the whole group if shorter)
-  revisit those locations, auto checks whether
-  the first cached page survived. If so it tries buffered reads again.
-  Observed eviction can end the trial. Sharing a start block only informs
-  the method choice. Each request still gets its own exact bytes.
+`reader.stats()` takes a snapshot shared across CPU and device calls.
+The counters include failed, retried and cancelled work. They count
+logical requests and transfers. Use operating system counters for
+physical I/O.
 
-  On Linux with 4 KiB pages, a cold buffered queue
-  can also warm nearby ranges in one compact shard of 4–256 MiB. This
-  needs at least 32 samples, depth 16 and 512 KiB per slot. The reader
-  tracks distinct start pages for ranges from 256 bytes to 12 KiB in
-  the first 256 samples of each group. For records up to 4 KiB and
-  the aligned 8 KiB case above, it can start with hints for just the
-  requested ranges, stopping when few new pages appear. If this
-  happens after one to eight groups with fresh starts, auto checks
-  the next group for a cached working set. With 4 KiB
-  direct alignment and an open shard, two
-  runtime workers can split a sorted group of at least 32 such hints.
-  They request the same bytes as a single worker. The reader submits
-  the group to the queue after both finish.
+| Counter | What it counts |
+| --- | --- |
+| `opens` | Successful file opens, including the direct alignment probe |
+| `reads` and `bytes` | Nonempty intervals after merging and the sum of their requested lengths |
+| `peak_pending` | Maximum queued requests awaiting collection |
+| `hints` and `hint_bytes` | Accepted page hints and the sum of their requested lengths, including repeats |
+| `mapped_bytes` | Bytes copied from a mapping into a host slot |
+| `borrowed_bytes` | CPU result bytes borrowed directly from a mapping |
 
-  After eight groups with fresh starts, a dense shuffle can qualify
-  for larger hints. Each 512 KiB area must be requested in the
-  current group and have at least two observed start pages.
+The reader never keeps an epoch plan. When you already have several
+groups of requests, pass them to `for_each`. The reader can use the
+number of requests left in that call to limit speculative read-ahead
+on a partially consumed shard.
 
-  - With 4 KiB direct alignment, the reader looks for requests covering
-    over an eighth of the file by byte count, or starts on at least a
-    third of its pages (a quarter for records averaging at most 1 KiB
-    per new start page). Below both thresholds, a dense region within
-    a larger shard needs at least 48 of its own 128 start pages.
-    The same local threshold applies for the first 16 groups if
-    requests average at most 4 KiB per new start page and cover at
-    most a quarter of the pages.
-    In both CPU and device `for_each`, each remaining request can add
-    at most one new start page. When even that many starts plus the
-    observed ones cover at most a quarter of the pages, the reader
-    keeps the local threshold. Between a quarter and three eighths of the
-    pages, the total allowance for broader hints increases linearly
-    from zero to the file size. The per-group limits still apply.
-    This uses only the count of remaining requests. Individual `read`,
-    `submit` and `prepare` calls leave the length of the pass unknown.
-    For aligned 8 KiB records, neighbouring starts are two pages apart.
-    The local threshold applies until starts cover more than a quarter
-    of the pages, which takes half the records in a packed file.
-  - With finer direct alignment, the first range must be 256 bytes to
-    1 KiB. Initial per-record hints need at least four jumps of a quarter
-    of the shard or more in the first 16 gaps. Larger hints wait for
-    starts on three quarters of the pages, averaging at most 1 KiB per
-    new start page. The reader splits those hints into pieces of up to
-    128 KiB because some drives fetched only that much on larger requests.
+## Device delivery
 
-  Short loops and isolated strides rarely qualify. Within one history
-  each area gets at most one round of accepted hints. These extra hints
-  cover at most the smaller of 4 MiB and one slot per group. They can
-  increase physical reads if the job stops partway through the file.
-  Large hints can block, so up to two runtime workers can issue them
-  together. They share the open file and finish before returning to the
-  caller. Only the reader thread submits to the queue. While more than
-  one area remains after a hint, cache probes include neighbouring pages
-  inside the requested range unless the eight sample ranges are warm.
-  Once every full area has an accepted hint, auto gives the reads two
-  more groups to finish before checking for a cached shard. Even one
-  missing full area keeps the usual 31-group interval. A shorter tail
-  may never get enough requests to qualify.
-  The history uses at most 512 entries (12 KiB on x86-64). It borrows
-  no payload and disappears when the reader changes methods.
+Create a `BatchFeed(ctx, reader)` once per device. Its two alternating
+slots each reserve `reader.max_bytes()` bytes of host memory and up to
+that many device bytes, plus sample boundaries. Set `slots` from 1 to 16.
+Each feed borrows the same reader for individual calls. It does not own
+another ring or file cache. A reader used only for GPU delivery allocates
+no CPU result slots.
 
-  On one cached shard that fits the mapping limit, batches of at least
-  four ranges starting at 128 KiB or smaller favor a mapping, even
-  when the ranges merge. Otherwise a cold buffered queue waits for two
-  observations of cached pages before switching to synchronous reads.
-  A cached region near the end of a pass can precede many cold reads.
-  Other cached requests favor pread.
+`feed.for_each(reader, requests, batch_size, body)` calls the body on
+consecutive groups including a final short group, then waits for queued
+work. Empty samples still appear. For an unbounded sampler, use
+`feed.send(reader, requests, body)` once per batch. Call
+`feed.synchronize()` before inspecting results or releasing resources
+used by queued work. Dropping the feed drains outstanding work. Do not
+interleave this with an unfinished CPU submit.
 
-  CPU lookahead (`submit` or `for_each`) can use buffered io_uring
-  from the first group on a cached shard larger than a slot. The first
-  range must exceed 16 KiB and be at most 64 KiB. More than 32 independent
-  reads must fit in the queue among the first 64 ranges after merging.
-  This path needs eight available workers. For other groups starting
-  above 16 KiB with room for eight independent reads, the reader can
-  compare a mapping with the queue once. It waits for a shard's worth
-  of mapped copies first to reduce the effect of initial page faults.
+For a training step that waits for several devices, split `send` into
+`feed.prepare(reader, requests)` and `feed.consume(body)`. The first
+call completes the disk reads and returns the reader. The second enqueues
+the upload and invokes the callback. A feed holds at most one prepared
+batch. Use `cancel()` to discard it and drain earlier work. A second
+`prepare` raises until the first is consumed or cancelled. Synchronizing
+alone preserves prepared input.
 
-  The pread comparison covers loose files starting at 16 KiB when the
-  catalogue exceeds the file budget, and separate indexed reads starting
-  at 1 KiB. It needs at least eight requests and depth four.
+When you know the next whole-file group, you can pass
+`feed.prepare(reader, requests, following=next_group)`. On Linux after a
+ring failure the reader can ask the page cache for these files as soon
+as it finishes the current reads. Each feed can name its own next group
+even when another feed uses the reader in between. The advice covers at
+most one batch per call, within `max_bytes`, `max_samples`, `max_open` and
+`depth`. A group with indexed ranges, fewer than two requests or too many
+requests for those limits gets no advice. Explicit methods ignore it.
 
-  The comparison skips the first two synchronous batches and times the
-  next six. It lets the ring settle for twenty batches before timing
-  twenty more. The reader checks the Mojo runtime's worker count once,
-  capped at the number of physical cores. It skips cached queue selection
-  if that budget is less than half the physical cores or below two
-  workers (three for a mapped shard).
-  The timing includes the preceding callback in `for_each`, where workers
-  can slow down the consumer. It excludes arbitrary delays between manual
-  `submit` and `finish` calls. A losing first group gets a second check
-  to account for worker startup. When the median cost per byte stays
-  within 25% of the baseline, the reader allows up to four groups for
-  the workers to settle. A ring that improves
-  median time per byte by about 5% gets up to seven further groups of
-  twenty real batches to confirm that it keeps up. Two consecutive
-  groups averaging more than 15% above the synchronous baseline (ignoring the
-  single slowest batch in each) restore that method. This catches sustained
-  worker stalls even when most individual reads are quick. No extra
-  payload is read. Cache sampling is advisory and mixed workloads can
-  defeat it.
-  A failed queue setup or direct open falls back to pread. A failed
-  completion can retry only after draining all loans. After fallback
-  the reader never tries another ring. A cached shard can still use
-  a mapping after the usual residency checks. A failed mapping leaves
-  the reader on pread.
-  Inspect `method()`, `fallback_reason()` and `stats()`. Counts cover attempts,
-  including failed and discarded requests. They count logical bytes,
-  independent of physical storage and cache hits. `mapped_bytes` counts
-  bytes copied from a mapped file into the packed destination.
-  `borrowed_bytes` counts bytes provided directly from a file mapping.
+The reader keeps no reference to `next_group`. It may open files and
+warm pages even if you cancel or change your mind. Pass the requests
+again to actually read them. Input errors surface on that read. The
+reader can repeat a hint, including for a file already in cache.
+
+For example, prepare one feed on each of two devices, then call the
+second feed's `consume` inside the first callback. Both buffers are live
+in the inner callback. While the GPUs run, prepare the next inputs in
+another pair of one-slot feeds using the same reader. Swap the feed
+handles after the outer callback returns. This uses two host slots and
+at most two device slots per device. Drain each feed before inspecting
+output. All four feeds share one descriptor budget and one queue.
+
+Keep the stream exclusive. Queue all uses on the supplied context before
+returning. Do not retain, modify or send the device buffer to other streams.
+MAX does not check this lifetime. The callback's metadata is a borrow.
+When copying to a host span, keep its storage alive and untouched through
+the drain, including exceptional exits. `for_each` drains before returning
+and retries a failed wait. See [terminal failures](file-windows.md#terminal-failures).
+With `send` or `consume`, wait for a successful `synchronize` or drop the
+feed before reusing that storage.
+
+`transfer_kind(slot)` reports the actual registration. A pinned or pageable
+slot copies the packed bytes once to the device. Its upload event releases
+the host pages for refill. With multiple slots on a discrete GPU the feed
+tries a separate upload stream. An event after each callback orders the
+next write to that device slot. The consumer waits on the upload event
+without blocking the host. Inspect `overlaps()` or set `overlap=False` for
+one stream. With a single stream, stream order alone protects the device
+storage. Shared slots skip the copy and move the reuse event after the
+callback. Require sharing with `share=True`.
+
+This is host staging, including with O_DIRECT. A failed read publishes
+no partial batch. Earlier callbacks may already have run. After a
+terminal disk wait failure reopen both the reader and feed. An
+outstanding kernel loan prevents reuse even by another reader.
 
 ## Reproduce the synthetic CPU benchmark
 
@@ -350,12 +256,14 @@ the timer.
 
 First and elapsed include the checksum and any histogram work. The
 first three percentiles cover batch waits. The next three include CPU
-work. Reading borrowed bytes can trigger page faults. The final columns count
-accepted read-ahead hints, bytes copied from a mapping, bytes borrowed
-in place and bytes covered by accepted hints. Use enough
-batches for the requested tail. CPU time is
-process time. High-water memory and open descriptors include the whole
-process, including other readers held for reuse. Cold runs call fsync
+work. Use enough batches for the requested tail. Reading borrowed
+bytes can trigger page faults. The final columns count accepted
+read-ahead hints, bytes copied from a mapping, bytes borrowed in place
+and bytes covered by accepted hints.
+
+CPU time, high-water memory and open descriptors cover the whole
+process, including other readers held for reuse. The peak queue count
+is cumulative over one reader's lifetime. Cold runs call `fsync`
 and request eviction of only these fixtures. Check Linux process
 `read_bytes` before drawing conclusions about physical I/O. Kernel
 worker accounting and readahead can make it differ from requested bytes.
@@ -395,73 +303,3 @@ The last columns give useful GB/s, Linux storage bytes, process CPU
 microseconds and the active pread worker limit. One-window repeats can
 reuse the staged bytes. For a file up to 8 MiB, this includes the
 device upload.
-
-## Device delivery
-
-Create a `BatchFeed(ctx, reader)` once per device. Its two alternating
-slots each reserve `reader.max_bytes()` bytes of host memory and up to
-that many device bytes, plus sample boundaries. Set `slots` from 1 to 16.
-Each feed borrows the same reader for individual calls. It does not own
-another ring or file cache. A reader used only for GPU delivery allocates
-no CPU result slots.
-
-`feed.for_each(reader, requests, batch_size, body)` calls the body on
-consecutive groups including a final short group, then waits for queued
-work. Empty samples still appear. For an unbounded sampler, use
-`feed.send(reader, requests, body)` once per batch. Call
-`feed.synchronize()` before inspecting results or releasing resources
-used by queued work. Dropping the feed drains outstanding work. Do not
-interleave this with an unfinished CPU submit.
-
-For a training step that waits for several devices, split `send` into
-`feed.prepare(reader, requests)` and `feed.consume(body)`. The first
-call completes the disk reads and returns the reader. The second enqueues
-the upload and invokes the callback. A feed holds at most one prepared
-batch. Use `cancel()` to discard it and drain earlier work. A second
-`prepare` raises until the first is consumed or cancelled. Synchronizing
-alone preserves prepared input.
-
-When you know the next whole-file group, you can pass
-`feed.prepare(reader, requests, following=next_group)`. On Linux after a
-ring failure the reader can ask the page cache for these files as soon
-as it finishes the current reads. Each feed can name its own next group
-even when another feed uses the reader in between. The advice covers at
-most one batch per call, within `max_bytes`, `max_samples`, `max_open` and
-`depth`. A group with indexed ranges, fewer than two requests or too many
-requests for those limits gets no advice. Explicit methods ignore it.
-
-The reader keeps no reference to `next_group`. It may open files and
-warm pages even if you cancel or change your mind. Pass the requests
-again to actually read them. Input errors surface on that read. The
-reader can repeat a hint, including for a file already in cache.
-
-For example, prepare one feed on each of two devices, then call the
-second feed's `consume` inside the first callback. Both buffers are live
-in the inner callback. While the GPUs run, prepare the next inputs in
-another pair of one-slot feeds using the same reader. Swap the feed
-handles after the outer callback returns. This uses two host slots and
-at most two device slots per device. Drain each feed before inspecting
-output. All four feeds share one descriptor budget and one queue.
-
-Keep the stream exclusive. Queue all uses on the supplied context before
-returning. Do not retain, modify or send the device buffer to other streams.
-MAX does not check this lifetime. The callback's metadata is a borrow.
-When copying to a host span, keep its storage alive and untouched through
-the drain, including exceptional exits. `for_each` drains before returning
-and retries a failed wait. See [terminal failures](file-windows.md#terminal-failures).
-With `send` or `consume`, wait for a successful `synchronize` or drop the
-feed before reusing that storage.
-
-`transfer_kind(slot)` reports the actual registration. A pinned or pageable
-slot copies the packed bytes once to the device. Its upload event releases
-the host pages for refill. With multiple slots on a discrete GPU the feed
-tries a separate upload stream. An event after each callback orders the
-next write to that device slot. The consumer waits on the upload event
-without blocking the host. Inspect `overlaps()` or set `overlap=False` for one stream.
-With a single stream, stream order alone protects the device storage.
-Shared slots skip the copy and move the reuse event after the callback. Require sharing with `share=True`.
-This is host staging, including with O_DIRECT. A read failure never delivers
-an incomplete batch. Earlier callbacks may already have run. Callback errors
-drain both streams before propagating. A failed fence must succeed before
-the next refill. After a terminal disk wait failure reopen both the reader
-and feed. An outstanding kernel loan prevents reuse even by another reader.
