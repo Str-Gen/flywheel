@@ -95,7 +95,10 @@ struct _CachedReads(Movable):
         else:
             # A fast median can hide frequent long waits for a worker.
             # Check sustained cost, ignoring a single outlier per group.
-            # Only a repeated slowdown overturns an initial win.
+            # Start a new streak on the first winning median. Earlier
+            # startup comparisons did not measure this average.
+            if not self.checks:
+                self.slow = 0
             var cost: Float64 = 0
             for i in range(len(self.costs) - 1):
                 cost += self.costs[i]

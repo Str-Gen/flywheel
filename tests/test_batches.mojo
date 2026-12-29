@@ -174,6 +174,19 @@ def cached_choice() raises:
     assert_equal(late.choose(.pread), ReadMethod.uring)
     late.workers = 3
     assert_equal(late.choose(.mmap), ReadMethod.uring)
+    # A close startup loss under the sustained limit must not count
+    # as a slow average. After the median wins it takes two expensive
+    # groups in a row to overturn it.
+    var noisy = _CachedReads()
+    for turn in range(4):
+        var n = noisy.samples() - noisy.sample
+        for i in range(n):
+            var ns = 100 if turn == 0 else 110
+            if turn >= 2:
+                ns = 400 if i % 5 == 0 else 80
+            _ = noisy.observe(100, ns)
+        assert_equal(noisy.queued, turn < 3)
+
     # A queue can initially win, then stall on a minority of requests.
     # Its median stays favourable even as overall throughput drops.
     var trial = _CachedReads()
