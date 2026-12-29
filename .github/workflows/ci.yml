@@ -38,6 +38,7 @@ jobs:
       - run: pixi run --locked test-batches uring direct
       - run: pixi run --locked test-package
       - run: pixi run --locked test-compile-fail
+      - run: pixi run --locked check-docs
       - run: pixi run --locked test-readme --cpu
       # Nothing here runs on a Mac. This only keeps the code compiling for it.
       - run: pixi run --locked check-macos

@@ -82,6 +82,11 @@ description = "Check that stale views and other misuse do not compile"
 cmd = "python tests/check_compile_fail.py"
 depends-on = ["deps"]
 
+[tasks.check-docs]
+description = "Check public Mojo documentation against the exported signatures"
+cmd = "mojo doc --diagnose-missing-doc-strings --Werror -I deps/io_uring src/flywheel -o /dev/null"
+depends-on = ["deps"]
+
 [tasks.check-macos]
 description = "Compile the CPU tests for Apple silicon on any host, without running them"
 cmd = """

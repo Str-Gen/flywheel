@@ -552,6 +552,7 @@ pixi run --locked test-batch-feed-package
 pixi run --locked test-link       # DeviceLink, needs a GPU
 pixi run --locked test-readme     # every example above, needs a GPU
 pixi run --locked test-compile-fail  # misuse the compiler must reject
+pixi run --locked check-docs      # public Mojo docstrings and signatures
 pixi run --locked check-macos     # compile for Apple silicon, without running
 pixi run --locked -e packaging conda-build  # build and test the Conda package
 pixi run --locked bench /path/to/file gpu
