@@ -1,6 +1,12 @@
 """Exercise both sides of each allocation and verify every returned byte."""
 
-from flywheel import DeviceConsumer, FileWindows, HostWindow, ReadMethod
+from flywheel import (
+    DeviceConsumer,
+    DeviceWindow,
+    FileWindows,
+    HostWindow,
+    ReadMethod,
+)
 from max.gpu import WARP_SIZE, global_idx
 from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.host.info import try_default_accelerator_succeeds
@@ -121,9 +127,9 @@ struct Collect(DeviceConsumer):
         self.received = 0
         self.stop = True
 
-    def consume(
-        mut self, ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
-    ) raises:
+    def consume(mut self, ctx: DeviceContext[], window: DeviceWindow) raises:
+        var offset = window.offset
+        ref data = window.bytes
         assert_equal(offset, self.received)
         assert_equal(len(data), min(_WIDTH, len(self.bytes) - offset))
         ctx.enqueue_copy(Span(self.bytes)[offset : offset + len(data)], data)
@@ -221,8 +227,10 @@ def closures(path: String, mode: ReadMethod, share: Bool) raises:
     var stop = True
 
     def collect(
-        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ctx: DeviceContext[], window: DeviceWindow
     ) raises {mut bytes, mut received, imm stop}:
+        var offset = window.offset
+        ref data = window.bytes
         assert_equal(offset, received)
         assert_true(len(data) <= _WIDTH)
         ctx.enqueue_copy(Span(bytes)[offset : offset + len(data)], data)
@@ -265,8 +273,10 @@ def cached_stream(path: String, mode: ReadMethod) raises:
     var stop = True
 
     def collect(
-        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ctx: DeviceContext[], window: DeviceWindow
     ) raises {mut bytes, imm stop}:
+        var offset = window.offset
+        ref data = window.bytes
         assert_equal(offset, 0)
         assert_equal(len(data), _SIZE)
         ctx.enqueue_copy(Span(bytes), data)
@@ -313,8 +323,10 @@ def parallel_stream(path: String, width: Int) raises:
         var pos = 0
 
         def part(
-            ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+            ctx: DeviceContext[], window: DeviceWindow
         ) raises {mut bytes, mut pos}:
+            var offset = window.offset
+            ref data = window.bytes
             assert_equal(offset, pos)
             assert_true(len(data) <= _SIZE - pos)
             ctx.enqueue_copy(Span(bytes)[pos : pos + len(data)], data)
@@ -341,8 +353,10 @@ def backpressure(path: String, mode: ReadMethod, share: Bool = False) raises:
     var lag = width if share else 2 * width
 
     def collect(
-        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ctx: DeviceContext[], window: DeviceWindow
     ) raises {mut host, imm lag}:
+        var offset = window.offset
+        ref data = window.bytes
         if offset >= lag:
             var start = offset - lag
             check(host.span()[start : start + width], start)
@@ -389,8 +403,10 @@ def rotating(path: String, mode: ReadMethod) raises:
     var seen = 0
 
     def collect(
-        stream: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        stream: DeviceContext[], window: DeviceWindow
     ) raises {mut host, mut seen, imm}:
+        var offset = window.offset
+        ref data = window.bytes
         assert_equal(offset, seen * width)
         assert_equal(len(data), min(width, _SIZE - offset))
         assert_true(

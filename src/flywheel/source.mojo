@@ -41,22 +41,19 @@ comptime _MAX_READERS = 256
 trait DeviceConsumer:
     """A consumer of read-only device windows in file order."""
 
-    def consume(
-        mut self, ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
-    ) raises:
+    def consume(mut self, ctx: DeviceContext[], window: DeviceWindow) raises:
         """Enqueues work on one contiguous part of the file.
 
         Args:
             ctx: The only context on which to enqueue work.
-            offset: File offset in bytes of this window's first byte.
-            data: The read-only device bytes without lookahead or padding.
+            window: The file offset and the read-only device bytes.
 
         Raises:
             Error: If the consumer cannot process this window.
 
         Safety:
-            Queue every use on `ctx` before returning. Do not retain the
-            buffer or any view of it.
+            Queue every use on `ctx` before returning. Do not retain
+            `window.bytes` or any view of it.
         """
         ...
 
@@ -109,6 +106,41 @@ struct Window[origin: ImmOrigin](Copyable, Sized):
             The first `len(self)` bytes with the original lifetime.
         """
         return self.bytes[: self._count]
+
+
+struct DeviceWindow(Copyable, Sized):
+    """One window of a file on a device, without lookahead.
+
+    This is the device counterpart of `Window`. The compiler cannot end
+    the borrow of a device buffer.
+
+    Safety:
+        Queue every use of `bytes` on the callback's context before
+        returning. Never write to or retain it.
+    """
+
+    var offset: Int
+    """File offset of the first byte."""
+    var bytes: DeviceBuffer[.uint8]
+    """The read-only window, without lookahead or padding."""
+
+    def __init__(out self, offset: Int, bytes: DeviceBuffer[.uint8]):
+        """Describes device bytes by their position in the file.
+
+        Args:
+            offset: Absolute file offset of the first byte.
+            bytes: The device copy or shared view of the window.
+        """
+        self.offset = offset
+        self.bytes = bytes
+
+    def __len__(self) -> Int:
+        """Measures the window.
+
+        Returns:
+            The byte count. The last window can be shorter.
+        """
+        return len(self.bytes)
 
 
 def _can_map(ctx: DeviceContext[]) raises -> Bool:
@@ -1017,18 +1049,16 @@ struct FileWindows(Movable):
         """
 
         def deliver(
-            ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+            ctx: DeviceContext[], window: DeviceWindow
         ) raises {mut consumer}:
-            consumer.consume(ctx, offset, data)
+            consumer.consume(ctx, window)
 
         self.for_each(ctx, deliver)
 
     def for_each(
         mut self,
         ctx: DeviceContext[],
-        body: Some[
-            def(DeviceContext[], Int, DeviceBuffer[.uint8]) raises -> None
-        ],
+        body: Some[def(DeviceContext[], DeviceWindow) raises -> None],
     ) raises:
         """Scans the whole file from zero and waits for device work.
 
@@ -1038,8 +1068,8 @@ struct FileWindows(Movable):
         Args:
             ctx: The attached context. If there is no attachment, this
                 call attaches `ctx` with the default policy.
-            body: Receives the context, absolute file offset and up to
-                `window_bytes()` read-only bytes, without lookahead.
+            body: Receives the context and a `DeviceWindow` of up to
+                `window_bytes()` bytes.
 
         Raises:
             Error: If a different context is attached, attachment fails,
@@ -1061,9 +1091,7 @@ struct FileWindows(Movable):
 
     def _deliver(
         mut self,
-        body: Some[
-            def(DeviceContext[], Int, DeviceBuffer[.uint8]) raises -> None
-        ],
+        body: Some[def(DeviceContext[], DeviceWindow) raises -> None],
     ) raises:
         guard case .some(ref device) = self._device else:
             raise Error("Call attach before streaming to a device")
@@ -1123,7 +1151,7 @@ struct FileWindows(Movable):
                 if case .some(ref pair) = uploads:
 
                     def consume(dst: Bytes) raises {imm}:
-                        body(ctx, pos, dst)
+                        body(ctx, DeviceWindow(pos, dst))
 
                     pair.send(ctx, self.view(pos)[:count], consume)
                 else:
@@ -1131,7 +1159,7 @@ struct FileWindows(Movable):
                     if kind != .shared:
                         if case .some(ref event) = released:
                             ctx.stream().record_event(event)
-                    body(ctx, pos, data)
+                    body(ctx, DeviceWindow(pos, data))
                     if kind == .shared:
                         if case .some(ref event) = released:
                             # The kernel still reads the host pages.

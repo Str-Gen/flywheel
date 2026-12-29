@@ -168,7 +168,9 @@ the next kernel is queued. A call to `ctx.synchronize()` alone does not
 keep `src` alive.
 
 `for_each(ctx, body)` and `stream(ctx, consumer)` do all of this for a whole file,
-at most `window_bytes()` at a time, even with `mmap`.
+at most `window_bytes()` at a time, even with `mmap`. The callback receives
+`(ctx: DeviceContext[], window: DeviceWindow)`, with the file position in
+`window.offset` and the device buffer in `window.bytes`.
 When a file fits in one window and is at most 8 MiB, the first
 scan keeps its upload for repeat scans. This retains one file's worth
 of device memory until the selection changes, the device is reattached

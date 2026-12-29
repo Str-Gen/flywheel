@@ -9,7 +9,7 @@ from max.gpu import WARP_SIZE, global_idx, thread_idx
 from max.gpu.primitives import block
 from max.gpu.host import DeviceContext, DeviceBuffer
 from _checksum import checksum
-from flywheel import FileWindows, DeviceConsumer, ReadMethod
+from flywheel import DeviceConsumer, DeviceWindow, FileWindows, ReadMethod
 
 comptime _THREADS = WARP_SIZE * 4
 comptime _LOAD = 16
@@ -46,14 +46,13 @@ struct Checksum(DeviceConsumer):
     def consume(
         mut self,
         ctx: DeviceContext[],
-        offset: Int,
-        data: DeviceBuffer[DType.uint8],
+        window: DeviceWindow,
     ) raises:
         ctx.enqueue_function[checksum_kernel](
-            data,
-            UInt32(len(data)),
+            window.bytes,
+            UInt32(len(window)),
             self.result,
-            grid_dim=ceildiv(len(data), _THREADS * _LOAD),
+            grid_dim=ceildiv(len(window), _THREADS * _LOAD),
             block_dim=_THREADS,
         )
 

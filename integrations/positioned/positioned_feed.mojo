@@ -4,7 +4,7 @@ from std.io import FileHandle
 from std.sys import size_of
 from max.gpu.host import DeviceContext, DeviceEvent, DeviceBuffer
 from io_uring import DirectFile, FileRange, PositionedReader
-from flywheel import DeviceConsumer, HostWindow
+from flywheel import DeviceConsumer, DeviceWindow, HostWindow
 
 # Ranges packed into one slot. The reader keeps 32 reads in flight and takes
 # the next as each finishes, so small ranges need many more than 32 per call.
@@ -177,7 +177,7 @@ struct PositionedFeed(Movable):
             var data = slot.device.create_sub_buffer[DType.uint8](0, count)
             self._ctx.enqueue_copy(data, dst.unsafe_ptr())
             stream.record_event(slot.uploaded)
-            consumer.consume(self._ctx, offset, data)
+            consumer.consume(self._ctx, DeviceWindow(offset, data))
             offset += count
             batch += 1
 

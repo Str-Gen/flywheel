@@ -233,9 +233,9 @@ byte once, in order, and waits for the device before returning. This program
 converts a file to uppercase on the GPU and copies the result back:
 
 ```mojo
-from flywheel import FileWindows
+from flywheel import DeviceWindow, FileWindows
 from max.gpu import global_idx
-from max.gpu.host import DeviceBuffer, DeviceContext
+from max.gpu.host import DeviceContext
 from std.math import ceildiv
 
 comptime BLOCK = 256
@@ -257,14 +257,15 @@ def main() raises:
     var result = List[Byte](length=src.size(), fill=0)
 
     def convert(
-        ctx: DeviceContext[], offset: Int, data: DeviceBuffer[.uint8]
+        ctx: DeviceContext[], window: DeviceWindow
     ) raises {imm output, mut result}:
-        var n = len(data)                # the last window can be shorter
+        var n = len(window)              # the last window can be shorter
         ctx.enqueue_function[upper](
-            data, output, UInt32(n), grid_dim=ceildiv(n, BLOCK), block_dim=BLOCK
+            window.bytes, output, UInt32(n),
+            grid_dim=ceildiv(n, BLOCK), block_dim=BLOCK,
         )
         ctx.enqueue_copy(
-            Span(result)[offset : offset + n],
+            Span(result)[window.offset : window.offset + n],
             output.create_sub_buffer[.uint8](0, n),
         )
 
@@ -296,7 +297,7 @@ upload the next window while the GPU processes this one. Call
 `src.overlaps()` reports whether the last scan used a second stream.
 
 If the work has its own reusable state, put it in a struct that implements
-`DeviceConsumer`. It has one method, `consume(mut self, ctx, offset, data)`,
+`DeviceConsumer`. It has one method, `consume(mut self, ctx, window)`,
 with the same argument types as `convert`. Then call
 `src.stream(ctx, consumer)`, which attaches the GPU like `for_each`. [The checksum example](examples/throughput.mojo) does
 this.
@@ -312,7 +313,7 @@ Neither call includes lookahead. If records can cross windows, use `select`,
    similar calls end the borrow. Using stale data gives the compile error
    `use of invalidated interior reference`. Copy what you need to keep.
 2. **Device data lasts until your function returns.** Queue all work on the
-   `ctx` you were given and don't keep `data`. The compiler does not catch
+   `ctx` you were given and don't keep `window.bytes` or `batch.bytes`. The compiler does not catch
    this one.
 3. **Don't modify the file while it is open.**
 
@@ -495,7 +496,7 @@ The callback receives `(ctx, batch)`. Declare them as `DeviceContext[]` and
 | `view_at(offset, count)` | Borrow exactly this range without changing `tell()` |
 | `read_into(offset, span)` | Fill your own buffer without changing the window |
 | `use_mapping()` | Switch to `mmap` for sparse access |
-| `for_each(ctx, body)` | Call `body(ctx, offset, data)` for every window |
+| `for_each(ctx, body)` | Call `body(ctx, window)` for every window |
 | `attach(ctx, *, share=False, overlap=True)` | Connect a GPU |
 | `stream(ctx, consumer)` | Do the same with a `DeviceConsumer` struct |
 | `prefetch(pos)` | Select a window and start uploading it when it is pinned |
@@ -506,6 +507,8 @@ The callback receives `(ctx, batch)`. Declare them as `DeviceContext[]` and
 | `overlaps()` | Whether the last device scan used a separate upload stream |
 
 **`Window`**: `offset`, `bytes`, `body()`, `len()`
+
+**`DeviceWindow`**: `offset`, `bytes` (a `DeviceBuffer[.uint8]` without lookahead), `len()`
 
 **`HostWindow[dtype](ctx, count)`**: `span()`, `len()`, `registered()`,
 `upload(ctx, dst, count=None)`, `download(ctx, src, count=None)`. The last two

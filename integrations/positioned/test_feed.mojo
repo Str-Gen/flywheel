@@ -6,7 +6,7 @@ from std.tempfile import TemporaryDirectory
 from std.testing import assert_equal, assert_raises, assert_true
 from max.gpu.host import DeviceContext, DeviceBuffer
 from io_uring import DirectFile, FileRange, PositionedReader
-from flywheel import DeviceConsumer
+from flywheel import DeviceConsumer, DeviceWindow
 from positioned_feed import PositionedFeed
 
 
@@ -25,17 +25,17 @@ struct Collect(DeviceConsumer):
     def consume(
         mut self,
         ctx: DeviceContext[],
-        offset: Int,
-        data: DeviceBuffer[DType.uint8],
+        window: DeviceWindow,
     ) raises:
+        var offset = window.offset
         assert_equal(offset, self.received)
-        assert_true(0 < len(data) <= len(self.result) - 2 - offset)
+        assert_true(0 < len(window) <= len(self.result) - 2 - offset)
         # SAFETY: this test keeps the output alive through stream(), including
         # its exceptional exit. Guard bytes surround the output range.
         ctx.enqueue_copy(
-            self.result.unsafe_ptr().unsafe_offset(1 + offset), data
+            self.result.unsafe_ptr().unsafe_offset(1 + offset), window.bytes
         )
-        self.received += len(data)
+        self.received += len(window)
         self.calls += 1
         if self.stop and self.received >= self.stop:
             raise Error("Consumer cancelled with a queued copy")

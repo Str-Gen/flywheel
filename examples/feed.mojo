@@ -5,7 +5,7 @@ from std.sys import argv
 from std.time import perf_counter
 from max.algorithm import parallelize
 from max.gpu.host import DeviceContext
-from flywheel import FileWindows, ReadMethod, TransferKind
+from flywheel import DeviceWindow, FileWindows, ReadMethod, TransferKind
 from throughput import Checksum
 
 
@@ -57,7 +57,7 @@ struct Range(Movable):
                 self.file.prefetch(pos)
                 var n = min(self.stop, self.file.limit()) - pos
                 var bytes = self.file.enqueue(pos, n)
-                sink.consume(self.ctx, pos, bytes)
+                sink.consume(self.ctx, DeviceWindow(pos, bytes))
                 pos += n
                 if pos < self.stop:
                     self.file.prepare_next()
