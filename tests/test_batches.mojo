@@ -257,9 +257,12 @@ def callback_hints(paths: List[String]) raises:
         (8, 3, 8, 8, 10),
         (12, 3, 8, 8, 12),
         (12, 4, 8, 8, 16),
-        (12, 4, 6, 8, 14),
-        (12, 4, 8, 6, 14),
-        (12, 4, 4, 8, 12),
+        (12, 4, 6, 8, 16),
+        (12, 4, 8, 6, 16),
+        (12, 4, 4, 8, 16),
+        (12, 3, 4, 4, 12),
+        (12, 4, 3, 8, 12),
+        (12, 4, 8, 3, 12),
     ]:
         var reader = BatchReader(paths.copy(), max_open=files, depth=depth)
         reader._io._fallback(Error("ring denied"))
@@ -276,12 +279,28 @@ def callback_hints(paths: List[String]) raises:
             reader.for_each(requests, 4, consume)
         assert_equal(seen, stop)
         assert_equal(len(reader._slots), 1)
+        assert_true(len(reader._io.files) <= files)
         assert_equal(reader.stats().reads, stop)
         assert_equal(reader.stats().opens, opens)
         assert_true(reader.stats().hints <= opens)
         check(reader.current(), Span(requests)[stop - 4 : stop])
         var next = Span(requests)[stop : stop + 4]
         check(reader.read(next), next)
+
+    # The next four files can open only as capacity becomes available.
+    # The current four are still needed at this point.
+    for files, depth, spare in [(4, 8, 0), (6, 8, 2), (8, 6, 2), (8, 8, 4)]:
+        var partial = BatchReader(paths.copy(), max_open=files, depth=depth)
+        partial._io._fallback(Error("ring denied"))
+        partial._io.probe_in = 1
+        assert_true(partial._io.hint_files(Span(requests)[:2]))
+        var covered, first, total = partial._io.hint_prefix(
+            Span(requests)[:4], Span(requests)[4:8], 2
+        )
+        assert_true(covered)
+        assert_equal(first, spare)
+        assert_equal(total, 4)
+        assert_equal(partial.stats().opens, 4 + spare)
 
     # A mixed next group keeps the ordinary hint order, even when
     # only whole files would fit the early prefix.
@@ -290,8 +309,11 @@ def callback_hints(paths: List[String]) raises:
     reader._io.probe_in = 8
     requests[7] = Sample(8, 0, 3)
     var group = Span(requests)[:4]
-    var current, ahead = reader._io.hint_prefix(group, Span(requests)[4:8], 0)
+    var current, early, ahead = reader._io.hint_prefix(
+        group, Span(requests)[4:8], 0
+    )
     assert_true(current)
+    assert_equal(early, 0)
     assert_equal(ahead, 0)
     assert_equal(reader.stats().opens, 4)
 

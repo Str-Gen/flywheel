@@ -119,9 +119,9 @@ a terminal wait failure. See [terminal failures](file-windows.md#terminal-failur
   start fetching the requested bytes into its page cache in groups of at
   most `depth` samples, also observing the open-file budget. A refused hint
   is harmless. After the first callback a CPU reader can gradually
-  extend hints into one more group of whole files. Both groups together
-  must fit the depth and file limits up to the last hint. A pending
-  cache probe stops this lookahead.
+  extend hints into one more group of whole files. It uses spare
+  descriptors and depth first. More become available as soon as the
+  current reads finish. A pending cache probe stops this lookahead.
   With pread, a GPU feed can hint a whole-file group before
   waiting for a slot. Its `for_each` can also hint the following group
   if both fit the depth and file limits and no cache probe is due.

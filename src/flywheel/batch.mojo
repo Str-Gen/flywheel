@@ -962,6 +962,14 @@ struct _Engine(Movable):
         _ = self._advise(requests, 0, 0, False, skip=skip)
         return True
 
+    def _may_hint_next(self) -> Bool:
+        # A repeat in the group in progress can itself trigger a cache
+        # probe. Leave that observation unbiased too.
+        if case .some(ref history) = self.reuse:
+            if len(history.bits):
+                return False
+        return self.probe_in > 0
+
     def hint_files(
         mut self,
         requests: ImmSpan[Sample, _],
@@ -978,15 +986,9 @@ struct _Engine(Movable):
         comptime if CompilationTarget.is_linux():
             if (
                 self.method == .pread
-                and (not after or self.probe_in > 0)
+                and (not after or self._may_hint_next())
                 and self._needs_hints(requests)
             ):
-                if after:
-                    # The group in progress can itself complete a
-                    # repeat. Leave the next cache observation unbiased.
-                    if case .some(ref history) = self.reuse:
-                        if len(history.bits):
-                            return False
                 return self._hint_whole(requests, after, skip=skip)
         return False
 
@@ -995,28 +997,34 @@ struct _Engine(Movable):
         requests: ImmSpan[Sample, _],
         following: ImmSpan[Sample, _],
         hinted: Int,
-    ) -> Tuple[Bool, Int]:
-        """Finish this group's hints, then start some of the next one."""
+    ) -> Tuple[Bool, Int, Int]:
+        """Return current coverage and the next prefix before and after I/O."""
         var n = len(requests)
         if hinted < n and not self.hint_files(requests, skip=hinted):
-            return False, 0
+            return False, 0, 0
+        if not 2 <= len(following) <= n or not self._may_hint_next():
+            return True, 0, 0
+        # A mixed group will use its own hint order. Don't advise a
+        # leading run of whole files twice.
+        for r in following:
+            if r.count:
+                return True, 0, 0
         # Opening a full second group at once can double a callback's
-        # wait. Grow the lead as earlier hints free up time on this one.
-        var take = min(
+        # wait. Before reading, use only spare depth and file handles.
+        var early = min(
             len(following),
             min(self.depth, self.max_open) - n,
             hinted + max(2, n // 4),
         )
-        if take < 2:
-            return True, 0
-        # A mixed group will use its own hint order. Don't advise a
-        # leading run of whole files twice.
-        for r in following[take:]:
-            if r.count:
-                return True, 0
-        if self.hint_files(following[:take], after=n):
-            return True, take
-        return True, 0
+        if early >= 2:
+            _ = self._advise(following[:early], 0, 0, False)
+        else:
+            early = 0
+        # Once the current reads finish, even a full group frees up
+        # its budget. Grow more slowly here since these opens cannot
+        # overlap the current reads.
+        var lead = min(len(following), hinted + max(2, n // 8))
+        return True, early, max(early, lead)
 
     def hint_following(mut self, requests: ImmSpan[Sample, _]):
         """Hint one caller-supplied group after completing the current one."""
@@ -1360,15 +1368,21 @@ struct BatchReader(Movable):
             self._release()
         self._io.plan(requests, overlap=overlap)
         var advised = False
+        var early = 0
         var ahead = 0
         if self._io.advise and (hinted or len(following)):
-            advised, ahead = self._io.hint_prefix(requests, following, hinted)
+            advised, early, ahead = self._io.hint_prefix(
+                requests, following, hinted
+            )
         var index = self._next_slot()
         if index == len(self._slots):
             self._slots.append(_Slot(self._io.capacity, allow_view=True))
         self._io.start(
             self._slots[index], requests, remaining=remaining, hinted=advised
         )
+        if early < ahead:
+            # Only positioned reads have a lead. They finished in start.
+            _ = self._io.hint_files(following[:ahead], skip=early)
         self._pending = True
         return ahead
 
