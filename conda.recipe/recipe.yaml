@@ -20,7 +20,7 @@ source:
     - NOTICE
 
 build:
-  number: 2
+  number: 0
   # macOS is not supported yet, and mojo-io-uring is a Linux package.
   skip:
     - not linux

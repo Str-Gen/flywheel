@@ -31,8 +31,21 @@ Flywheel gives you bytes. Parsing and decompression are up to you.
 ## Install
 
 You need Linux on x86-64 or AArch64, Mojo 1.3 and MAX 26.8. macOS is
-[not supported yet](#what-about-macos). Clone the source and add it to your
-include path:
+[not supported yet](#what-about-macos).
+
+Create a [Pixi](https://pixi.sh) project with the Modular and modular-community
+channels, then add the package:
+
+```sh
+pixi init my-project -c https://conda.modular.com/max -c https://repo.prefix.dev/modular-community -c conda-forge
+cd my-project
+pixi add mojo mojo-flywheel
+```
+
+The package is named `mojo-flywheel` and the import is `flywheel`. Pixi installs
+`mojo-io-uring` with it.
+
+To use the source instead, clone it and add it to your include path:
 
 ```sh
 git clone --recurse-submodules https://github.com/Str-Gen/flywheel.git
